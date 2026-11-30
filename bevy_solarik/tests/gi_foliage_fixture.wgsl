@@ -9,6 +9,11 @@ const RAY_T_MIN = 0.001;
 const RAY_T_MAX = 100000.0;
 fn ray_max_distance() -> f32 { return RAY_T_MAX; }
 fn ray_epsilon(p: vec3<f32>) -> f32 { return RAY_T_MIN; }
+// (production's pixel ray start, its corner rule left out here: the oracle below
+// is the plain offset along the normal from RAY_T_MIN)
+fn pixel_ray_origin(p: vec3<f32>, n: vec3<f32>, c: vec3<f32>, o: f32, thin: bool) -> vec3<f32> { return p + n * o; }
+var<private> gi_pixel_keep: bool = false;
+const PIXEL_GI_RAY_T_MIN = RAY_T_MIN;
 const RAY_FLAG_NONE = 0u;
 const RAY_QUERY_INTERSECTION_NONE = 0u;
 const SKY_SAMPLE_DISTANCE = 10000.0;

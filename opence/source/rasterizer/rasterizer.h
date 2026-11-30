@@ -828,6 +828,13 @@ void rasterizer_transparent_geometry_dispose(
 	void);
 void rasterizer_transparent_geometry_draw(
 	boolean water);
+/* port: rasterizer_transparent_geometry.c, rasterizer_xbox_transparent_geometry.c */
+void rasterizer_transparent_geometry_first_person_depth(
+	void);
+boolean rasterizer_transparent_geometry_group_viewer_drawn(
+	struct transparent_geometry_group const *group);
+void rasterizer_transparent_geometry_group_draw_depth(
+	struct transparent_geometry_group const *group);
 
 /* ---------- prototypes/RASTERIZER_DEBUG.C */
 

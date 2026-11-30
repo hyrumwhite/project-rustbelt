@@ -22,6 +22,8 @@ impl Plugin for OptionsPlugin {
             .add_systems(Startup, spawn_panel)
             .add_systems(Update, (toggle_panel, test_options, press_buttons, log_test_options, label_rows, apply_saved, show_stats).chain())
             .add_systems(Last, save_settings);
+        #[cfg(feature = "nrc")]
+        app.add_systems(Update, sync_nrc.after(press_buttons));
     }
 }
 
@@ -36,11 +38,143 @@ pub struct OptionsPanel {
     /// Whether a lit fog row was pressed this run (with
     /// `fog::lit_fog_override`, only then is its value saved).
     lit_fog_pressed: bool,
+    /// Whether the NRC row was pressed this run (with [`nrc_override`], only
+    /// then is its value saved).
+    nrc_pressed: bool,
 }
 
 impl Default for OptionsPanel {
     fn default() -> Self {
-        OptionsPanel { open: false, show_stats: stats_override().unwrap_or(true), stats_pressed: false, lit_fog_pressed: false }
+        OptionsPanel {
+            open: false,
+            show_stats: stats_override().unwrap_or(true),
+            stats_pressed: false,
+            lit_fog_pressed: false,
+            nrc_pressed: false,
+        }
+    }
+}
+
+/// NVIDIA's Neural Radiance Cache answering the GI (F10's NRC row; Solarik's
+/// `SolarikNrcEnabled`, which [`sync_nrc`] keeps to it): whether it's on.
+/// Present in every build; it switches nothing without the `nrc` feature.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct NrcToggle {
+    pub on: bool,
+}
+
+impl NrcToggle {
+    /// The run's start: [`nrc_override`] if given, else the saved choice
+    /// (none saved, off: NRC is opt-in).
+    pub fn starting(saved: Option<bool>) -> Self {
+        NrcToggle { on: nrc_override().unwrap_or(saved.unwrap_or(false)) }
+    }
+}
+
+/// NRC for this run whatever the saved options say (`SOLARIK_NRC=1` on from
+/// the start; `=0` off, and not initialized at all, so the panel can't turn
+/// it on; unset, the saved choice). The panel can still turn it, but the
+/// value given is not saved as the user's choice (see [`save_settings`]).
+/// Read once.
+pub fn nrc_override() -> Option<bool> {
+    static NRC: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *NRC.get_or_init(|| match std::env::var("SOLARIK_NRC").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    })
+}
+
+/// `HALO_RT_NRC_AT_START=1`, the old: NRC on at start is switched on at the
+/// first frame, its pipelines queued then ahead of the start's own, the
+/// lighting waiting for them and the loading cover with it (its text and
+/// bar showed late, the reveal near 2700 frames rather than 1700). Unset,
+/// NRC on at start waits for the first level's reveal and is then switched
+/// on as the panel does at run time, compiling in the background while the
+/// world cache serves. Read once.
+pub fn nrc_at_start() -> bool {
+    static AT_START: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AT_START.get_or_init(|| std::env::var("HALO_RT_NRC_AT_START").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether NRC may be switched on yet: once the process's first cover has
+/// lifted (always with [`nrc_at_start`]; with no reveal plugin, at once).
+fn nrc_released(first_reveal: Option<&crate::reveal::FirstReveal>) -> bool {
+    nrc_at_start() || first_reveal.is_none_or(|r| r.0)
+}
+
+/// Why the NRC row can't be turned, or `None` when it can.
+#[cfg(feature = "nrc")]
+fn nrc_unavailable(availability: Option<&bevy_solarik::SolarikNrcAvailability>) -> Option<&'static str> {
+    use bevy_solarik::NrcAvailability;
+    match availability.map(bevy_solarik::SolarikNrcAvailability::get) {
+        None => Some("not initialized (SOLARIK_NRC=0)"),
+        Some(NrcAvailability::Unavailable) => Some("unavailable (the SDK or the GPU; the log says why)"),
+        Some(NrcAvailability::Starting | NrcAvailability::Ready) => None,
+    }
+}
+
+#[cfg(not(feature = "nrc"))]
+fn nrc_unavailable(_: Option<&()>) -> Option<&'static str> {
+    Some("not built (--features nrc)")
+}
+
+/// What NRC is doing, as the render world last said (Solarik's
+/// `NrcStatus`, present in every build for the row's text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "nrc"), allow(dead_code))]
+enum NrcPhase {
+    /// On, waiting for the first level's reveal ([`nrc_released`]).
+    AfterLoading,
+    Off,
+    Compiling,
+    WaitingForScene,
+    WarmingUp,
+    Serving,
+}
+
+#[cfg(feature = "nrc")]
+fn nrc_phase(availability: Option<&bevy_solarik::SolarikNrcAvailability>) -> NrcPhase {
+    use bevy_solarik::NrcStatus;
+    match availability.map(bevy_solarik::SolarikNrcAvailability::status) {
+        None | Some(NrcStatus::Off) => NrcPhase::Off,
+        Some(NrcStatus::Compiling) => NrcPhase::Compiling,
+        Some(NrcStatus::WaitingForScene) => NrcPhase::WaitingForScene,
+        Some(NrcStatus::WarmingUp) => NrcPhase::WarmingUp,
+        Some(NrcStatus::Serving) => NrcPhase::Serving,
+    }
+}
+
+/// The NRC row's value: the switch, and while it is on what NRC is doing
+/// until it serves (the world cache serves meanwhile).
+fn nrc_value(on: bool, phase: NrcPhase) -> &'static str {
+    if !on {
+        return "off";
+    }
+    match phase {
+        NrcPhase::AfterLoading => "on (after loading)",
+        // (switched on this frame, the render world not told yet)
+        NrcPhase::Off => "on (starting...)",
+        NrcPhase::Compiling => "on (compiling shaders...)",
+        NrcPhase::WaitingForScene => "on (waiting for a level)",
+        NrcPhase::WarmingUp => "on (warming up)",
+        NrcPhase::Serving => "on",
+    }
+}
+
+/// Solarik's switch kept to the panel's, held off until the first level's
+/// reveal ([`nrc_released`]).
+#[cfg(feature = "nrc")]
+fn sync_nrc(
+    toggle: Res<NrcToggle>,
+    first_reveal: Option<Res<crate::reveal::FirstReveal>>,
+    enabled: Option<ResMut<bevy_solarik::SolarikNrcEnabled>>,
+) {
+    let on = toggle.on && nrc_released(first_reveal.as_deref());
+    if let Some(mut enabled) = enabled
+        && enabled.0 != on
+    {
+        enabled.0 = on;
     }
 }
 
@@ -57,6 +191,8 @@ pub struct SavedSettings {
     /// aren't saved).
     pub lit_fog: bool,
     pub lit_fog_strength: f32,
+    /// NRC on ([`NrcToggle`]).
+    pub nrc: bool,
 }
 
 /// Lit fog's strength before any is chosen.
@@ -98,6 +234,7 @@ impl SavedSettings {
             show_stats: true,
             lit_fog: false,
             lit_fog_strength: LIT_FOG_STRENGTH,
+            nrc: false,
         }
     }
 
@@ -126,6 +263,7 @@ impl SavedSettings {
                 "stats" => settings.show_stats = flag,
                 "lit_fog" => settings.lit_fog = flag,
                 "lit_fog_strength" => settings.lit_fog_strength = number.filter(|s| *s > 0.0).unwrap_or(settings.lit_fog_strength),
+                "nrc" => settings.nrc = flag,
                 _ => {}
             }
         }
@@ -136,8 +274,8 @@ impl SavedSettings {
     fn text(&self) -> String {
         let l = &self.lighting;
         format!(
-            "# halo_rt's options (F10 in the viewer)\nemissive = {}\nsun = {}\nsky = {}\nexposure = {}\nrestir = {}\ndlss_rr = {}\ndlss_quality = {}\nstats = {}\nlit_fog = {}\nlit_fog_strength = {}\n",
-            l.emissive_scale, l.sun_scale, l.sky_scale, l.exposure_ev100, self.restir, self.dlss_rr, self.dlss_quality, self.show_stats, self.lit_fog, self.lit_fog_strength
+            "# halo_rt's options (F10 in the viewer)\nemissive = {}\nsun = {}\nsky = {}\nexposure = {}\nrestir = {}\ndlss_rr = {}\ndlss_quality = {}\nstats = {}\nlit_fog = {}\nlit_fog_strength = {}\nnrc = {}\n",
+            l.emissive_scale, l.sun_scale, l.sky_scale, l.exposure_ev100, self.restir, self.dlss_rr, self.dlss_quality, self.show_stats, self.lit_fog, self.lit_fog_strength, self.nrc
         )
     }
 
@@ -176,6 +314,7 @@ enum Row {
     Exposure,
     LitFog,
     LitFogStrength,
+    Nrc,
     Stats,
     Reset,
 }
@@ -205,6 +344,7 @@ fn spawn_panel(mut commands: Commands) {
         Row::Exposure,
         Row::LitFog,
         Row::LitFogStrength,
+        Row::Nrc,
         Row::Stats,
         Row::Reset,
     ];
@@ -216,7 +356,7 @@ fn spawn_panel(mut commands: Commands) {
                 position_type: PositionType::Absolute,
                 left: percent(50),
                 top: percent(50),
-                margin: UiRect { left: px(-210.0), top: px(-170.0), ..default() },
+                margin: UiRect { left: px(-210.0), top: px(-185.0), ..default() },
                 width: px(420.0),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(6.0),
@@ -316,10 +456,11 @@ fn flip_panel(panel: &mut OptionsPanel, root: &mut Node, cursor: &mut bevy::wind
 struct PressedButtons(Vec<OptionButton>, Vec<&'static str>);
 
 /// The buttons `HALO_RT_TEST_OPTIONS` names, by name.
-const TEST_BUTTONS: [(&str, OptionButton); 4] = [
+const TEST_BUTTONS: [(&str, OptionButton); 5] = [
     ("lit_fog", OptionButton(Row::LitFog, 0)),
     ("lit_fog_strength+", OptionButton(Row::LitFogStrength, 1)),
     ("lit_fog_strength-", OptionButton(Row::LitFogStrength, -1)),
+    ("nrc", OptionButton(Row::Nrc, 0)),
     ("stats", OptionButton(Row::Stats, 0)),
 ];
 
@@ -344,7 +485,7 @@ fn parse_test_press(entry: &str) -> Result<(u32, &'static str, TestPress), Strin
 
 /// `HALO_RT_TEST_OPTIONS="<frame>:<name>[;<frame>:<name>...]"`: the panel's
 /// buttons pressed by script at frames of Bevy's `FrameCount` (names
-/// `lit_fog`, `lit_fog_strength+`, `lit_fog_strength-`, `stats`), and
+/// `lit_fog`, `lit_fog_strength+`, `lit_fog_strength-`, `nrc`, `stats`), and
 /// `panel` the panel opened or closed as F10 does; an entry that doesn't
 /// parse is left out with a warning. Read once.
 fn test_presses() -> &'static [(u32, &'static str, TestPress)] {
@@ -391,6 +532,7 @@ fn log_test_options(
     mut pressed: ResMut<PressedButtons>,
     panel: Res<OptionsPanel>,
     lit_fog: Option<Res<LitFog>>,
+    nrc: Res<NrcToggle>,
 ) {
     if pressed.1.is_empty() {
         return;
@@ -400,9 +542,10 @@ fn log_test_options(
         format!("lit fog {}, strength {}", if lit.on { "on" } else { "off" }, strength_text(lit.strength))
     });
     info!(
-        "test options at frame {}: pressed {names}: panel {}, {lit}, stats text {}",
+        "test options at frame {}: pressed {names}: panel {}, {lit}, NRC {}, stats text {}",
         frames.0,
         if panel.open { "open" } else { "closed" },
+        if nrc.on { "on" } else { "off" },
         if panel.show_stats { "on" } else { "off" }
     );
 }
@@ -412,12 +555,18 @@ fn press_buttons(
     mut panel: ResMut<OptionsPanel>,
     mut lighting: ResMut<LightingSettings>,
     mut lit_fog: Option<ResMut<LitFog>>,
+    mut nrc: ResMut<NrcToggle>,
+    #[cfg(feature = "nrc")] nrc_availability: Option<Res<bevy_solarik::SolarikNrcAvailability>>,
     #[cfg(feature = "dlss")] camera: Query<(Entity, Option<&mut Dlss<DlssRayReconstructionFeature>>), With<SolarikLighting>>,
     #[cfg(feature = "dlss")] dlss_supported: Option<Res<DlssRayReconstructionSupported>>,
     mut commands: Commands,
 ) {
     #[cfg(feature = "dlss")]
     let mut camera = camera;
+    #[cfg(feature = "nrc")]
+    let nrc_blocked = nrc_unavailable(nrc_availability.as_deref());
+    #[cfg(not(feature = "nrc"))]
+    let nrc_blocked = nrc_unavailable(None);
     for OptionButton(row, direction) in std::mem::take(&mut pressed.0) {
         let step = if direction < 0 { 1.0 / 1.25 } else { 1.25 };
         match row {
@@ -441,6 +590,14 @@ fn press_buttons(
                 if let Some(lit) = lit_fog.as_deref_mut() {
                     lit.strength = step_lit_fog_strength(lit.strength, direction);
                     panel.lit_fog_pressed = true;
+                }
+            }
+            // (none where NRC can't run: not built, not initialized, or
+            // failed)
+            Row::Nrc => {
+                if nrc_blocked.is_none() {
+                    nrc.on = !nrc.on;
+                    panel.nrc_pressed = true;
                 }
             }
             #[cfg(feature = "dlss")]
@@ -487,6 +644,9 @@ fn label_rows(
     panel: Res<OptionsPanel>,
     lighting: Res<LightingSettings>,
     lit_fog: Option<Res<LitFog>>,
+    nrc: Res<NrcToggle>,
+    first_reveal: Option<Res<crate::reveal::FirstReveal>>,
+    #[cfg(feature = "nrc")] nrc_availability: Option<Res<bevy_solarik::SolarikNrcAvailability>>,
     #[cfg(feature = "dlss")] dlss: Query<Option<&Dlss<DlssRayReconstructionFeature>>, With<SolarikLighting>>,
     #[cfg(feature = "dlss")] dlss_supported: Option<Res<DlssRayReconstructionSupported>>,
     mut labels: Query<(&RowLabel, &mut Text)>,
@@ -495,6 +655,15 @@ fn label_rows(
         return;
     }
     let on_off = |on: bool| if on { "on" } else { "off" };
+    #[cfg(feature = "nrc")]
+    let nrc_blocked = nrc_unavailable(nrc_availability.as_deref());
+    #[cfg(not(feature = "nrc"))]
+    let nrc_blocked = nrc_unavailable(None);
+    #[cfg(feature = "nrc")]
+    let phase = nrc_phase(nrc_availability.as_deref());
+    #[cfg(not(feature = "nrc"))]
+    let phase = NrcPhase::Off;
+    let phase = if nrc_released(first_reveal.as_deref()) { phase } else { NrcPhase::AfterLoading };
     #[cfg(feature = "dlss")]
     let (rr, quality) = match (dlss_supported.is_some(), dlss.iter().next().flatten()) {
         (false, _) => ("not supported on this GPU".to_string(), "-".to_string()),
@@ -518,6 +687,10 @@ fn label_rows(
             Row::LitFogStrength => match lit_fog.as_deref() {
                 Some(lit) => format!("Lit fog strength: {}", strength_text(lit.strength)),
                 None => "Lit fog strength: -".to_string(),
+            },
+            Row::Nrc => match nrc_blocked {
+                None => format!("NRC (neural radiance cache): {}", nrc_value(nrc.on, phase)),
+                Some(why) => format!("NRC: - ({why})"),
             },
             Row::Stats => format!("Stats text: {}", on_off(panel.show_stats)),
             Row::Reset => "Light levels".to_string(),
@@ -611,6 +784,7 @@ fn save_settings(
     panel: Res<OptionsPanel>,
     lighting: Res<LightingSettings>,
     lit_fog: Option<Res<LitFog>>,
+    nrc: Res<NrcToggle>,
     #[cfg(feature = "dlss")] dlss: Query<Option<&Dlss<DlssRayReconstructionFeature>>, With<SolarikLighting>>,
     #[cfg(feature = "dlss")] dlss_supported: Option<Res<DlssRayReconstructionSupported>>,
 ) {
@@ -657,6 +831,9 @@ fn save_settings(
         show_stats: if stats_override().is_some() && !panel.stats_pressed { last.show_stats } else { panel.show_stats },
         lit_fog,
         lit_fog_strength,
+        // (given by SOLARIK_NRC and not turned in the panel: the file's
+        // value kept; the panel turns it only where NRC can run)
+        nrc: if nrc_override().is_some() && !panel.nrc_pressed { last.nrc } else { nrc.on },
     };
     if *last == current {
         return;
@@ -679,6 +856,8 @@ mod tests {
         let settings = SavedSettings::parse(old);
         assert!(!settings.lit_fog);
         assert_eq!(settings.lit_fog_strength, LIT_FOG_STRENGTH);
+        // (and NRC off: opt-in)
+        assert!(!settings.nrc);
         assert_eq!(settings.dlss_quality, "Quality");
         assert!(!settings.show_stats);
         for bad in ["0", "-2", "nan", "inf", "bright"] {
@@ -696,8 +875,10 @@ mod tests {
         settings.lit_fog_strength = 0.5;
         settings.dlss_quality = "Dlaa".into();
         settings.lighting.exposure_ev100 = 8.25;
+        settings.nrc = true;
         let text = settings.text();
         assert!(text.contains("\nlit_fog = true\n") && text.contains("\nlit_fog_strength = 0.5\n"));
+        assert!(text.contains("\nnrc = true\n"));
         assert!(SavedSettings::parse(&text) == settings);
         assert!(SavedSettings::parse(&SavedSettings::defaults().text()) == SavedSettings::defaults());
     }
@@ -726,10 +907,35 @@ mod tests {
         assert_eq!(parse_test_press(" 5 : lit_fog_strength+"), Ok((5, "lit_fog_strength+", button(Row::LitFogStrength, 1))));
         assert_eq!(parse_test_press("6:lit_fog_strength-"), Ok((6, "lit_fog_strength-", button(Row::LitFogStrength, -1))));
         assert_eq!(parse_test_press("7:stats"), Ok((7, "stats", button(Row::Stats, 0))));
+        assert_eq!(parse_test_press("3000:nrc"), Ok((3000, "nrc", button(Row::Nrc, 0))));
         assert_eq!(parse_test_press("9: panel"), Ok((9, "panel", TestPress::Panel)));
         assert!(parse_test_press("9:Panel").is_err());
         assert!(parse_test_press("lit_fog").is_err());
         assert!(parse_test_press("x:lit_fog").is_err());
         assert!(parse_test_press("8:sun").is_err());
+    }
+
+    #[test]
+    fn nrc_row_says_what_nrc_does() {
+        for phase in [NrcPhase::AfterLoading, NrcPhase::Off, NrcPhase::Compiling, NrcPhase::Serving] {
+            assert_eq!(nrc_value(false, phase), "off");
+        }
+        assert_eq!(nrc_value(true, NrcPhase::AfterLoading), "on (after loading)");
+        assert_eq!(nrc_value(true, NrcPhase::Compiling), "on (compiling shaders...)");
+        assert_eq!(nrc_value(true, NrcPhase::WaitingForScene), "on (waiting for a level)");
+        assert_eq!(nrc_value(true, NrcPhase::WarmingUp), "on (warming up)");
+        assert_eq!(nrc_value(true, NrcPhase::Serving), "on");
+        assert_eq!(nrc_value(true, NrcPhase::Off), "on (starting...)");
+    }
+
+    #[test]
+    fn nrc_waits_for_the_first_reveal() {
+        // (HALO_RT_NRC_AT_START unset in the tests)
+        if nrc_at_start() {
+            return;
+        }
+        assert!(!nrc_released(Some(&crate::reveal::FirstReveal(false))));
+        assert!(nrc_released(Some(&crate::reveal::FirstReveal(true))));
+        assert!(nrc_released(None));
     }
 }

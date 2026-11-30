@@ -516,7 +516,11 @@ static const struct config_setting config_settings[] =
 	{ "debug.test_input", _config_string, "\"\"", "HALO_TEST_INPUT", _environment_value, _platform_all,
 		"\"bot:<seed>\" plays controller 1 with a scripted pattern (automated\n"
 		"network tests); \"look:<seed>\" stands still, only turning and looking\n"
-		"up and down; empty for none." },
+		"up and down; \"walk:<seed>\" walks forward and back; \"drive:<seed>\"\n"
+		"drives a seated vehicle; \"throw[:<seconds>]\" stands still throwing a\n"
+		"grenade every four seconds; \"fire:<from>,<to>[,<period>,<held>]\"\n"
+		"stands still holding the trigger from game tick <from> to <to>, for\n"
+		"<held> ticks of every <period> when given; empty for none." },
 	{ "debug.update_answer", _config_string, "\"\"", "HALO_UPDATE_ANSWER", _environment_value, _platform_desktop,
 		"The answer to the new version question, for automated tests: \"yes\",\n"
 		"\"no\" or \"never\" (do not ask again, confirmed); empty asks." },

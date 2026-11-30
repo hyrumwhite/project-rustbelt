@@ -22,6 +22,16 @@ import bevy_solarik::scene::raytracing_scene_bindings::MATERIAL_FLAG_DIFFUSE_BLE
 import bevy_solarik::scene::raytracing_scene_bindings::MATERIAL_FLAG_REFRACT;
 import bevy_solarik::scene::raytracing_scene_bindings::MATERIAL_FLAG_NEAREST_LAYER;
 import bevy_solarik::scene::raytracing_scene_bindings::resolve_material_alpha;
+import bevy_solarik::scene::raytracing_scene_bindings::load_vertices;
+import bevy_solarik::scene::raytracing_scene_bindings::transform_positions;
+import bevy_solarik::scene::raytracing_scene_bindings::ray_uv_width;
+import bevy_solarik::scene::raytracing_scene_bindings::sample_texture_rgba_filtered;
+import bevy_solarik::scene::raytracing_scene_bindings::geometry_ids;
+import bevy_solarik::scene::raytracing_scene_bindings::transforms;
+import bevy_solarik::scene::raytracing_scene_bindings::TEXTURE_MAP_NONE;
+import bevy_solarik::scene::raytracing_scene_bindings::MATERIAL_FLAG_GRIME;
+import bevy_solarik::scene::scene_hit::scene_hit_is_triangle;
+import bevy_solarik::scene::scene_hit::SceneHit;
 import bevy_solarik::scene::raytracing_scene_bindings::resolve_ray_hit_full;
 import bevy_solarik::scene::raytracing_scene_bindings::RAY_T_MIN;
 import bevy_solarik::scene::raytracing_scene_bindings::ray_epsilon;
@@ -139,10 +149,16 @@ fn primary_glass(@builtin(global_invocation_id) id: vec3<u32>) {
     var reflection = vec3(0.0);
 @if(!(GLASS_NO_REFLECTION)) {
 @if(GLASS_UNGUARDED) {
-    let reflection_chosen = reflection_sum > 0.0;
+    var reflection_chosen = reflection_sum > 0.0;
 }
 @if(!(GLASS_UNGUARDED)) {
-    let reflection_chosen = reflection_sum > 0.0 && reflection_luminance > 0.0;
+    var reflection_chosen = reflection_sum > 0.0 && reflection_luminance > 0.0;
+}
+    // (SOLARIK_SHADER_DEFS=GLASS_NEAR_NO_REFLECTION, a diagnostic: none for
+    // a first-person pane)
+@if(GLASS_NEAR_NO_REFLECTION) {
+    let near_rays = sky_light.near_rays;
+    if near_rays.w > 0.0 && length(reflection_surface.world_position - near_rays.xyz) < near_rays.w { reflection_chosen = false; }
 }
     if reflection_chosen {
         let reflected = trace_glossy_path(id.xy, reflection_surface, ray_epsilon(reflection_surface.world_position), reflection_distance, reflection_wi, 1.0, true, &rng);
@@ -262,8 +278,13 @@ fn composite_primary_glass(pixel_id: vec2u, initial_origin: vec3f, direction: ve
             nearest_layer_met = true;
         }
 }
-        let hit = resolve_ray_hit_filtered(ray, direction, cone);
+        var hit = resolve_ray_hit_filtered(ray, direction, cone);
         let near = sky_light.near_rays;
+        // (a first-person pane's grime, the needler's needles', filtered by
+        // its footprint: see near_pane_grime)
+        if near.w > 0.0 && length(hit.world_position - near.xyz) < near.w {
+            hit.material.grime = near_pane_grime(ray, direction, cone, hit.uv, hit.material.grime);
+        }
         if has_glass == 0.0 && near.w > 0.0 && distance(hit.world_position, near.xyz) < near.w {
             near_pane = vec4(hit.world_position, 1.0);
         }
@@ -333,10 +354,21 @@ fn composite_primary_glass(pixel_id: vec2u, initial_origin: vec3f, direction: ve
         let grime = hit.material.grime;
         if grime.a > 0.0 {
             let grime_ray_t = length(hit.world_position - initial_origin);
-            var irradiance = grime_irradiance(hit.world_position, facing, grime_ray_t, rng);
+            // (a first-person pane's, the needler's needles: see
+            // near_grime_irradiance)
+            let near_grime = near.w > 0.0 && distance(hit.world_position, near.xyz) < near.w;
+            var irradiance = vec3(0.0);
+            if near_grime {
+                irradiance = near_grime_irradiance(hit.world_position, facing, grime_ray_t, rng);
 @if(!(GLASS_GRIME_ONE_SIDED)) {
-            irradiance += grime_irradiance(hit.world_position, -facing, grime_ray_t, rng);
+                irradiance += near_grime_irradiance(hit.world_position, -facing, grime_ray_t, rng);
 }
+            } else {
+                irradiance = grime_irradiance(hit.world_position, facing, grime_ray_t, rng);
+@if(!(GLASS_GRIME_ONE_SIDED)) {
+                irradiance += grime_irradiance(hit.world_position, -facing, grime_ray_t, rng);
+}
+            }
             radiance += transmission * grime.a * grime.rgb / PI * irradiance;
             transmission *= 1.0 - grime.a;
         }
@@ -359,6 +391,44 @@ fn composite_primary_glass(pixel_id: vec2u, initial_origin: vec3f, direction: ve
     return vec4(radiance, has_glass);
 }
 
+// (a first-person pane's grime layer sampled by the footprint of its pixel's
+// ray: the rays' materials are read at
+// their finest level unless SOLARIK_RAY_MATERIAL_FILTERING is on, and the
+// needler's needles' grime (b30's glass map) is a speckle finer than a
+// render pixel, so the camera's jitter put another sample of it in each
+// pixel each frame; standing still the denoiser averaged it out, but a
+// pane's pixel's history follows the world seen through it (its guides and
+// motion are the background's), so in motion the needles boiled (29 November
+// 2026). Filtered it is the speckle's mean with its larger marks.
+// The footprint's stretch on a slanted facet is capped at NEAR_PANE_SLANT
+// times, the filter being round: the needles' bright facet edges are such
+// facets, and blurred by their full stretch they were lost.
+// SOLARIK_SHADER_DEFS=GLASS_NEAR_FOOTPRINT_OLD the old, the finest level as
+// any pane's; GLASS_NEAR_FOOTPRINT_2 twice as wide, uncapped)
+@if(GLASS_NEAR_FOOTPRINT_2)
+const NEAR_PANE_FOOTPRINT: f32 = 2.0;
+@if(!GLASS_NEAR_FOOTPRINT_2)
+const NEAR_PANE_FOOTPRINT: f32 = 1.0;
+@if(GLASS_NEAR_FOOTPRINT_2)
+const NEAR_PANE_SLANT: f32 = 10000.0;
+@if(!GLASS_NEAR_FOOTPRINT_2)
+const NEAR_PANE_SLANT: f32 = 2.0;
+fn near_pane_grime(ray: SceneHit, direction: vec3f, cone: vec2f, uv: vec2f, grime: vec4f) -> vec4f {
+@if(GLASS_NEAR_FOOTPRINT_OLD) {
+    return grime;
+}
+@if(!GLASS_NEAR_FOOTPRINT_OLD) {
+    if !scene_hit_is_triangle(ray) { return grime; }
+    let material = materials[material_ids[ray.triangle.slot]];
+    if material.base_color_texture_id == TEXTURE_MAP_NONE || (material.flags & MATERIAL_FLAG_GRIME) == 0u { return grime; }
+    let vertices = load_vertices(geometry_ids[ray.triangle.slot], ray.triangle.primitive);
+    let world = transform_positions(transforms[ray.triangle.slot], vertices);
+    let face = normalize(cross(world[1] - world[0], world[2] - world[0]));
+    let footprint = cone.x * NEAR_PANE_FOOTPRINT / max(abs(dot(face, direction)), 1.0 / NEAR_PANE_SLANT);
+    return sample_texture_rgba_filtered(material.base_color_texture_id, uv, ray_uv_width(vertices, world, footprint));
+}
+}
+
 // (the world cache's irradiance for a pane's grime on one side: one cell,
 // query_world_cache; GLASS_GRIME_SPREAD the four cells around the point,
 // query_world_cache_spread, as the pane reflections read it: 0.29 ms at
@@ -369,6 +439,31 @@ fn grime_irradiance(position: vec3f, normal: vec3f, ray_t: f32, rng: ptr<functio
 }
 @if(!(GLASS_GRIME_SPREAD)) {
     return query_world_cache(position, normal, view.world_position, ray_t, WORLD_CACHE_CELL_LIFETIME, rng);
+}
+}
+
+// (a first-person pane's grime's light: as any pane's, its own cells, unless
+// SOLARIK_SHADER_DEFS=GLASS_NEAR_GRIME_ANCHORED, an option tried for the
+// needles' boil in motion (29 November 2026): every such pixel reads the same
+// few cells round the camera, of the level of detail NEAR_GRIME_CELL_DISTANCE
+// away (1.2 m), with a fixed jitter, the light round the player under the
+// pixel's facet's normal; it measured no steadier than the pane's own cells
+// once the grime's texture was filtered (near_pane_grime), the boil being
+// the texture's. GLASS_NEAR_GRIME_OFF, a diagnostic: none)
+const NEAR_GRIME_CELL_DISTANCE: f32 = 105.0;
+fn near_grime_irradiance(position: vec3f, normal: vec3f, ray_t: f32, rng: ptr<function, u32>) -> vec3f {
+@if(GLASS_NEAR_GRIME_OFF) {
+    return vec3(0.0);
+}
+@if(GLASS_NEAR_GRIME_ANCHORED && !GLASS_NEAR_GRIME_OFF) {
+    // (the same lookups for every pixel and frame: a fixed seed for the
+    // spread's angle, the jitter and the level's dither)
+    var fixed = 0x2545f491u;
+    let anchor = view.world_position;
+    return query_world_cache_spread(anchor, normal, anchor + normal * NEAR_GRIME_CELL_DISTANCE, max(ray_t, NEAR_GRIME_CELL_DISTANCE), WORLD_CACHE_CELL_LIFETIME, &fixed);
+}
+@if(!(GLASS_NEAR_GRIME_ANCHORED || GLASS_NEAR_GRIME_OFF)) {
+    return grime_irradiance(position, normal, ray_t, rng);
 }
 }
 

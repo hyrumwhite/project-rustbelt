@@ -92,6 +92,7 @@ symbols in this file:
 #include "rasterizer/xbox/rasterizer_xbox_state.h"
 #include "shaders/shader_definitions.h"
 #include "shaders/shaders.h"
+#include <stdlib.h> /* port: getenv */
 
 /* ---------- constants */
 
@@ -617,6 +618,62 @@ void rasterizer_transparent_geometry_draw(
 		}
 	}
 	rasterizer_profile_end((short)profile);
+
+	return;
+}
+
+/* port: under the Bevy bridge's overlay, the first-person weapon's
+transparent parts that bevy-rt-test's viewer draws itself (the needler's
+needles) put in the depth buffer before the detail objects, the grass: the
+viewer lays the overlay over its whole picture, the weapon's parts
+included, so grass behind the needles, drawn here against a depth without
+them, showed over them (26 November play feedback, "grass decals are drawn
+on top of needler needles"), where the game draws the weapon's transparent
+parts after the grass. Grass behind them is now left out of the overlay,
+the needles showing the viewer's world behind them. HALO_FIRST_PERSON_PANE_DEPTH=0
+the old. */
+void rasterizer_transparent_geometry_first_person_depth(
+	void)
+{
+	static int enabled = -1;
+	long group_index;
+	boolean first_person_flag = FALSE;
+
+	if (enabled < 0)
+	{
+		char const *value = getenv("HALO_FIRST_PERSON_PANE_DEPTH");
+
+		enabled = !(value && value[0] == '0' && value[1] == '\0');
+	}
+	if (!enabled ||
+		!halo_screen_overlay() ||
+		global_window_parameters.rasterizer_target != _rasterizer_target_render_primary)
+	{
+		return;
+	}
+
+	for (group_index = 0; group_index < transparent_geometry_group_count; group_index++)
+	{
+		struct transparent_geometry_group const *group = transparent_geometry_groups + group_index;
+
+		if (!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) ||
+			!rasterizer_transparent_geometry_group_viewer_drawn(group))
+		{
+			continue;
+		}
+		if (!first_person_flag)
+		{
+			rasterizer_set_frustum_z(
+				rasterizer_globals.first_person_weapon_near_clip_distance,
+				rasterizer_globals.first_person_weapon_far_clip_distance);
+			first_person_flag = TRUE;
+		}
+		rasterizer_transparent_geometry_group_draw_depth(group);
+	}
+	if (first_person_flag)
+	{
+		rasterizer_set_frustum_z(0.0f, 0.0f);
+	}
 
 	return;
 }

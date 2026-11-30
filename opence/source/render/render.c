@@ -430,6 +430,9 @@ static void render_window(
 		render_decals_draw_clusters();
 		rasterizer_decals_end();
 
+		/* port: the viewer's first-person panes' depth, before the grass
+		(rasterizer_transparent_geometry_first_person_depth) */
+		rasterizer_transparent_geometry_first_person_depth();
 		structure_render_detail_objects();
 		rasterizer_transparent_geometry_draw(FALSE);
 		rasterizer_transparent_geometry_stop();

@@ -164,7 +164,7 @@ impl Plugin for FogPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "shaders/halo_fog.wesl");
         app.add_plugins((ExtractComponentPlugin::<HaloFog>::default(), ExtractComponentPlugin::<FogScreenMaps>::default()))
-            .add_systems(Update, (follow_fog, fog_transparent_surfaces));
+            .add_systems(Update, (follow_fog.after(crate::bridge::SyncObjects), fog_transparent_surfaces));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
             .add_systems(RenderStartup, init_pipeline)
@@ -510,9 +510,13 @@ fn follow_fog(
     lit_fog: Option<Res<LitFog>>,
     mut ray_fog: ResMut<bevy_solarik::scene::SolarikRayFog>,
     mut camera_sky: ResMut<crate::bridge::CameraSky>,
+    game_fog: Option<Res<crate::bridge::GameFog>>,
 ) {
     let (entity, current) = *camera;
     let Some(snapshot) = link.latest.as_ref() else { return };
+    // (the fog taken for the frame: the game's, or with the game's camera in
+    // solid the one seen last from a cluster; crate::bridge::GameFog)
+    let taken_fog = crate::bridge::GameFog::for_snapshot(game_fog.as_deref(), snapshot);
     // (each fog the game changes to, in the log)
     if let Some(fog) = snapshot.fog.filter(|fog| {
         logged.is_none_or(|old| {
@@ -546,8 +550,7 @@ fn follow_fog(
         }
         *logged_screen = screen.map(|s| s.map);
     }
-    let fog = snapshot
-        .fog
+    let fog = taken_fog
         .as_ref()
         .zip(snapshot.camera.as_ref())
         .and_then(|(fog, camera)| HaloFog::new(fog, screen, camera.position))
@@ -555,7 +558,7 @@ fn follow_fog(
             // (the fog plane the water's surface, as b30's sea: not c10's
             // mist above its swamps, under which its land was fogged as if
             // seen through water whenever the eye was over the plane)
-            let on_water = snapshot.fog.as_ref().is_some_and(|shared| {
+            let on_water = taken_fog.as_ref().is_some_and(|shared| {
                 let [i, j, k, d] = shared.plane;
                 k > 0.99 && i.abs() < 0.01 && j.abs() < 0.01
                     && level.as_deref().is_some_and(|level| level.builder.water_heights.iter().any(|height| (height - d).abs() < WATER_PLANE_TOLERANCE))

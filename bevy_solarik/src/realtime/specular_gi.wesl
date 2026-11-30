@@ -22,6 +22,7 @@ import bevy_solarik::scene::brdf::CLEARCOAT_MIN_PERCEPTUAL_ROUGHNESS;
 import bevy_solarik::scene::brdf::sample_glossy_lobes;
 import bevy_solarik::realtime::surface_path::shade_surface_scattering_vertices;
 import bevy_solarik::realtime::gbuffer_utils::gpixel_resolve;
+import bevy_solarik::realtime::gbuffer_utils::pixel_keeps_side;
 import bevy_solarik::realtime::gbuffer_utils::ResolvedGPixel;
 import bevy_solarik::realtime::gbuffer_utils::pixel_ray_offset;
 import bevy_solarik::realtime::gbuffer_utils::gpixel_sharp_coat;
@@ -34,6 +35,9 @@ import bevy_solarik::scene::ray_fog::fog_ray_segment;
 import bevy_solarik::scene::raytracing_scene_bindings::sky_light;
 import bevy_solarik::scene::sampling::shade_gi_connection;
 import bevy_solarik::scene::sampling::sample_random_light_transmitted;
+import bevy_solarik::scene::sampling::shade_gi_connection_from;
+import bevy_solarik::scene::raytracing_scene_bindings::pixel_ray_origin;
+import bevy_solarik::scene::raytracing_scene_bindings::PIXEL_GI_RAY_T_MIN;
 import bevy_solarik::scene::sampling::random_emissive_light_solid_angle_pdf;
 import bevy_solarik::scene::sampling::sample_ggx_vndf;
 import bevy_solarik::scene::sampling::ggx_vndf_pdf;
@@ -91,6 +95,7 @@ import bevy_solarik::realtime::tuning::SPECULAR_SHARP_COATS;
 @if((NRC_SPECULAR)) import bevy_solarik::realtime::nrc::NrcPackedQueryPathInfo;
 @if((NRC_SPECULAR)) import bevy_solarik::realtime::nrc::nrc_encode_log_luv_hdr;
 @if((NRC_SPECULAR)) import bevy_solarik::realtime::nrc::nrc_write_query_path_info;
+@if((NRC_SPECULAR)) import bevy_solarik::realtime::nrc::nrc_specular_bound;
 @if((NRC_SPECULAR)) import bevy_solarik::realtime::nrc_query::write_nrc_query_record;
 @if((NRC_SPECULAR)) import bevy_solarik::scene::ray_fog::fog_ray_segment_transmittance;
 
@@ -124,6 +129,15 @@ var<private> nrc_specular_slot_open: bool = false;
 var<private> nrc_specular_query_index: u32 = 0xffffffffu;
 @if((NRC_SPECULAR))
 var<private> nrc_specular_prefix: vec3<f32> = vec3(0.0);
+// (SOLARIK_NRC_CLAMP, pad1's high 16 bits, 0 off: what the world cache path
+// would have added for the query, as a factor of the prefix, in the answer's
+// own units: the hit's base_color / PI times the touched cell's irradiance,
+// exposed, over the hit's albedo + F0. The factors the path applies after the
+// termination (the fog's transmittance, 1 / pdf, the surface's BRDF) are the
+// prefix's and the cache path's alike, so the bound holds as the prefix
+// grows. To the resolve in nrc_specular_bound, LogLuv, a word a pixel.)
+@if((NRC_SPECULAR))
+var<private> nrc_specular_bound_factor: vec3<f32> = vec3(0.0);
 
 @compute @workgroup_size(8, 8, 1)
 fn specular_gi(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -177,6 +191,9 @@ fn specular_gi(@builtin(global_invocation_id) global_id: vec3<u32>) {
         // exposure: the answer is exposed radiance already.
         let prefix = nrc_specular_prefix * evaluate_base_specular_brdf(wo, lobe.wi, surface.world_normal, surface.material);
         nrc_write_query_path_info(nrc_slot, NrcPackedQueryPathInfo(nrc_encode_log_luv_hdr(max(prefix, vec3(0.0))), nrc_specular_query_index));
+        if (nrc_constants.pad1 >> 16u) != 0u {
+            nrc_specular_bound[pixel_index] = nrc_encode_log_luv_hdr(max(nrc_specular_bound_factor, vec3(0.0)));
+        }
     }
 }
     // A clear coat's reflection: its own path, as a surface of the coat's roughness.
@@ -362,7 +379,9 @@ fn glossy_lobe(pixel_id: vec2<u32>, pixel_index: u32, surface: ResolvedGPixel, c
         // Surface is very rough, reuse the ReSTIR GI reservoir
         let gi_reservoir = gi_reservoirs_a[pixel_index];
         wi = normalize(gi_reservoir.sample_point_world_position - surface.world_position);
-        radiance = shade_gi_connection(surface.world_position, surface.world_normal, ray_offset,
+        // (from the pixel's point drawn back toward the camera, and from
+        // PIXEL_GI_RAY_T_MIN: raytracing_scene_bindings' pixel_ray_origin)
+        radiance = shade_gi_connection_from(pixel_ray_origin(surface.world_position, surface.world_normal, view.world_position, ray_offset, pixel_keeps_side(pixel_id, textureLoad(depth_buffer, pixel_id, 0), surface.world_position, surface.world_normal, surface.material.diffuse_transmission > 0.0, view.world_position, view.main_pass_viewport.zw, view.world_from_clip, depth_buffer)), PIXEL_GI_RAY_T_MIN,
             gi_reservoir.sample_point_world_position, gi_reservoir.radiance, gi_reservoir.unbiased_contribution_weight);
     } else {
         // Surface is glossy or mirror-like, trace a new path
@@ -442,10 +461,18 @@ fn trace_glossy_path(pixel_id: vec2<u32>, primary_surface: ResolvedGPixel, initi
 // for none)
 fn trace_unfogged_glossy_path(pixel_id: vec2<u32>, primary_surface: ResolvedGPixel, initial_ray_offset: f32, initial_ray_t: f32, initial_wi: vec3<f32>, initial_p_bounce: f32, pane_reflection: bool, rng: ptr<function, u32>, first_hit: ptr<function, vec4<f32>>) -> vec3<f32> {
     var first_ray = true;
+    // (the very first ray alone leaves the surface's point: PIXEL_GI_RAY_T_MIN)
+    var from_surface = true;
     var radiance = vec3(0.0);
     var throughput = vec3(1.0);
 
-    var ray_origin = primary_surface.world_position + (primary_surface.world_normal * initial_ray_offset);
+    // (the first ray from the surface's point drawn back toward the camera,
+    // and from PIXEL_GI_RAY_T_MIN: raytracing_scene_bindings'
+    // pixel_ray_origin; a pane's reflection's surface is on the camera's ray
+    // too)
+    var ray_origin = pixel_ray_origin(primary_surface.world_position, primary_surface.world_normal, view.world_position, initial_ray_offset,
+        select(pixel_keeps_side(pixel_id, textureLoad(depth_buffer, pixel_id, 0), primary_surface.world_position, primary_surface.world_normal, primary_surface.material.diffuse_transmission > 0.0, view.world_position, view.main_pass_viewport.zw, view.world_from_clip, depth_buffer),
+            primary_surface.material.diffuse_transmission > 0.0, pane_reflection));
     var wi = initial_wi;
     var p_bounce = initial_p_bounce;
     var previous_scatter_position = primary_surface.world_position;
@@ -475,7 +502,8 @@ fn trace_unfogged_glossy_path(pixel_id: vec2<u32>, primary_surface: ResolvedGPix
     // Three opaque bounces; thin panes have their own bounded budget.
     for (var i = 0u; i < 3u;) {
         // Trace ray
-        let ray = trace_glass_ray_seeing(ray_origin, wi, RAY_T_MIN, ray_max_distance(), select(0u, RAY_MASK_REFLECTED, sees_reflected_glows));
+        let ray = trace_glass_ray_seeing(ray_origin, wi, select(RAY_T_MIN, PIXEL_GI_RAY_T_MIN, from_surface), ray_max_distance(), select(0u, RAY_MASK_REFLECTED, sees_reflected_glows));
+        from_surface = false;
         sees_reflected_glows = false;
         if first_ray {
             first_ray = false;
@@ -641,10 +669,16 @@ fn trace_unfogged_glossy_path(pixel_id: vec2<u32>, primary_surface: ResolvedGPix
                 // (the cell at the hit made or renewed as the cache read
                 // below would, the value unused: ReSTIR DI's cell lights
                 // need the cells this read kept alive)
-                _ = query_world_cache(ray_hit.world_position, cell_key_normal(ray_hit.geometric_world_normal, ray_hit.triangle_world_normal), view.world_position, ray.t, WORLD_CACHE_CELL_LIFETIME, rng);
+                // (and with SOLARIK_NRC_CLAMP its value the bound of the
+                // answer; nrc_specular_bound_factor)
+                let touched = query_world_cache(ray_hit.world_position, cell_key_normal(ray_hit.geometric_world_normal, ray_hit.triangle_world_normal), view.world_position, ray.t, WORLD_CACHE_CELL_LIFETIME, rng);
                 let record = write_nrc_query_record(ray_hit, wo, throughput);
                 nrc_specular_query_index = record.query_index;
                 nrc_specular_prefix = record.prefix_throughput;
+                if (nrc_constants.pad1 >> 16u) != 0u {
+                    nrc_specular_bound_factor = ray_hit.material.base_color / PI * touched * view.exposure
+                        / max(record.albedo_specular, vec3(1e-6));
+                }
                 break;
             }
 }

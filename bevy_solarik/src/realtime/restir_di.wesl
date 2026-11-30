@@ -11,6 +11,7 @@ import bevy_solarik::scene::brdf::evaluate_base_specular_brdf;
 import bevy_solarik::scene::brdf::evaluate_clearcoat_brdf;
 import bevy_solarik::scene::brdf::clearcoat_roughness;
 import bevy_solarik::realtime::gbuffer_utils::gpixel_resolve;
+import bevy_solarik::realtime::gbuffer_utils::pixel_keeps_side;
 import bevy_solarik::realtime::gbuffer_utils::pixel_dissimilar;
 import bevy_solarik::realtime::gbuffer_utils::temporal_pixel_dissimilar;
 import bevy_solarik::realtime::gbuffer_utils::permute_pixel;
@@ -36,7 +37,7 @@ import bevy_solarik::scene::sampling::resolve_emissive_light_sample;
 import bevy_solarik::realtime::light_triangles::load_light_triangle;
 import bevy_solarik::scene::raytracing_scene_bindings::LightSource;
 import bevy_solarik::scene::raytracing_scene_bindings::light_source_is_emissive_mesh;
-import bevy_solarik::scene::sampling::trace_light_transmission;
+import bevy_solarik::scene::sampling::trace_surface_light_transmission;
 import bevy_solarik::scene::sampling::balance_heuristic;
 import bevy_solarik::scene::sampling::power_heuristic;
 import bevy_solarik::scene::sampling::ggx_vndf_pdf;
@@ -58,7 +59,7 @@ import bevy_pbr::render::utils::rand_u;
 import bevy_solarik::scene::raytracing_scene_bindings::previous_frame_light_id_translations;
 import bevy_solarik::scene::raytracing_scene_bindings::LIGHT_NOT_PRESENT_THIS_FRAME;
 import bevy_solarik::scene::raytracing_scene_bindings::RAY_T_MIN;
-import bevy_solarik::scene::raytracing_scene_bindings::offset_surface_ray;
+import bevy_solarik::scene::raytracing_scene_bindings::surface_ray_origin;
 import bevy_solarik::realtime::specular_gi::SPECULAR_GI_FOR_DI_ROUGHNESS_THRESHOLD;
 import bevy_solarik::realtime::specular_gi::DIFFUSE_GI_REUSE_ROUGHNESS_THRESHOLD;
 import bevy_solarik::realtime::realtime_bindings::view_output;
@@ -190,6 +191,10 @@ fn sun_soft_faces_view(pixel_id: vec2<u32>, depth: f32, world_position: vec3<f32
 // sun candidate's; NO_FINAL_RAY: the shading's; NO_TEMPORAL and NO_SPATIAL:
 // the reuse, the canonical reservoir kept.)
 
+// (whether the pixel's ray origins keep to its normal's side, gbuffer_utils'
+// pixel_keeps_side; set where each entry point resolves its pixel)
+var<private> di_pixel_keep: bool = false;
+
 @compute @workgroup_size(8, 8, 1)
 fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
@@ -204,6 +209,7 @@ fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin
         return;
     }
     let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
+    di_pixel_keep = pixel_keeps_side(global_id.xy, depth, surface.world_position, surface.world_normal, surface.material.diffuse_transmission > 0.0, view.world_position, view.main_pass_viewport.zw, view.world_from_clip, depth_buffer);
 
     let lobe = target_lobe(surface.material, surface.world_position);
     let initial_reservoir = generate_initial_reservoir(surface.world_position, surface.world_normal, lobe, workgroup_id.xy, global_id.xy, depth, &rng);
@@ -239,6 +245,7 @@ fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
     let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
+    di_pixel_keep = pixel_keeps_side(global_id.xy, depth, surface.world_position, surface.world_normal, surface.material.diffuse_transmission > 0.0, view.world_position, view.main_pass_viewport.zw, view.world_from_clip, depth_buffer);
 
     let lobe = target_lobe(surface.material, surface.world_position);
     let input_reservoir = load_reservoir_b(global_id.xy);
@@ -321,7 +328,7 @@ fn shade_di_reservoir(result: ReservoirMergeResult, world_position: vec3<f32>, w
     if !reservoir_valid(result.merged_reservoir) { return vec3(0.0); }
     var transmission = vec4(1.0);
 @if((!(DI_TIME_NO_FINAL_RAY))) {
-    transmission = trace_light_transmission(offset_surface_ray(world_position, world_normal, view.world_position, raster_error),
+    transmission = trace_surface_light_transmission(surface_ray_origin(world_position, world_normal, view.world_position, raster_error, di_pixel_keep),
         result.selected_light_world_position);
 }
     return result.selected_sample_radiance * result.merged_reservoir.unbiased_contribution_weight * transmission.rgb;
@@ -334,12 +341,12 @@ fn shade_di_reservoir_soft(result: ReservoirMergeResult, world_position: vec3<f3
     if !reservoir_valid(result.merged_reservoir) { return vec3(0.0); }
     var transmission = vec4(1.0);
 @if((!(DI_TIME_NO_FINAL_RAY))) {
-    let origin = offset_surface_ray(world_position, world_normal, view.world_position, raster_error);
+    let origin = surface_ray_origin(world_position, world_normal, view.world_position, raster_error, di_pixel_keep);
     if result.selected_light_world_position.w == LIGHT_SAMPLE_DIRECTIONAL {
         transmission = di_sun_transmission(origin, world_position, world_normal, result.selected_light_world_position,
             result.merged_reservoir.sample.seed, pixel_id, depth);
     } else {
-        transmission = trace_light_transmission(origin, result.selected_light_world_position);
+        transmission = trace_surface_light_transmission(origin, result.selected_light_world_position);
     }
 }
     return result.selected_sample_radiance * result.merged_reservoir.unbiased_contribution_weight * transmission.rgb;
@@ -355,7 +362,7 @@ const GBUFFER_SHADOW_RECEIVER: u32 = 0x04000000u;
 @if(SUN_SOFT)
 fn di_sun_transmission(origin: vec3<f32>, world_position: vec3<f32>, world_normal: vec3<f32>, light_position: vec4<f32>, seed: u32, pixel_id: vec2<u32>, depth: f32) -> vec4<f32> {
     let gbuffer_a = textureLoad(gbuffer, pixel_id, 0).a;
-    if (gbuffer_a & GBUFFER_SHADOW_RECEIVER) != 0u { return trace_light_transmission(origin, light_position); }
+    if (gbuffer_a & GBUFFER_SHADOW_RECEIVER) != 0u { return trace_surface_light_transmission(origin, light_position); }
     let geometric_normal = pixel_geometric_normal(pixel_id, depth, world_normal, view.main_pass_viewport.zw, view.world_from_clip, depth_buffer);
     let ray_offset = pixel_ray_offset(gbuffer_a, pixel_id, depth, world_position, geometric_normal, view.world_position,
         view.main_pass_viewport.zw, view.world_from_clip);
@@ -511,11 +518,11 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
         if target_function > 0.0 {
             var transmission = vec4(1.0);
 @if((!(DI_TIME_NO_SUN_RAY || SUN_SOFT))) {
-            transmission = trace_light_transmission(offset_surface_ray(world_position, world_normal, view.world_position, 0.0), resolved.world_position);
+            transmission = trace_surface_light_transmission(surface_ray_origin(world_position, world_normal, view.world_position, 0.0, di_pixel_keep), resolved.world_position);
 }
             // (soft on terrain: di_sun_transmission)
 @if((SUN_SOFT && !(DI_TIME_NO_SUN_RAY))) {
-            transmission = di_sun_transmission(offset_surface_ray(world_position, world_normal, view.world_position, 0.0),
+            transmission = di_sun_transmission(surface_ray_origin(world_position, world_normal, view.world_position, 0.0, di_pixel_keep),
                 world_position, world_normal, resolved.world_position, candidate.seed, pixel_id, depth);
 }
             if max(transmission.r, max(transmission.g, transmission.b)) > 0.0 {
@@ -548,7 +555,7 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
         if !sun_selected {
             var transmission = vec4(1.0);
 @if((!(DI_TIME_NO_PICK_RAY))) {
-            transmission = trace_light_transmission(offset_surface_ray(world_position, world_normal, view.world_position, 0.0), pick.light_position);
+            transmission = trace_surface_light_transmission(surface_ray_origin(world_position, world_normal, view.world_position, 0.0, di_pixel_keep), pick.light_position);
 }
             if max(transmission.r, max(transmission.g, transmission.b)) <= 0.0 {
                 reservoir.unbiased_contribution_weight = 0.0;

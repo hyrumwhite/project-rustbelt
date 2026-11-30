@@ -43,7 +43,7 @@ mod weather;
 use argh::FromArgs;
 use bevy::{
     camera::{CameraMainTextureUsages, Exposure},
-    camera_controller::free_camera::{FreeCamera, FreeCameraPlugin},
+    camera_controller::free_camera::{FreeCamera, FreeCameraPlugin, FreeCameraState},
     core_pipeline::{
         tonemapping::{DebandDither, Tonemapping},
         Skybox,
@@ -463,12 +463,20 @@ fn main() -> AppExit {
 
     #[cfg(feature = "dlss")]
     app.insert_resource(DlssProjectId(bevy::asset::uuid::uuid!("3f1d6a2e-8a4b-4f5e-9c3d-1b2a7e6f0d91")));
-    // NVIDIA's Neural Radiance Cache for the diffuse GI (SOLARIK_NRC=1): its
-    // Vulkan extensions are registered before the renderer creates its device
+    // NVIDIA's Neural Radiance Cache for the diffuse GI, switched by F10's
+    // NRC row (saved, off by default; SOLARIK_NRC=1 on for the run, =0 not
+    // initialized at all): its Vulkan extensions are registered before the
+    // renderer creates its device; on at start, it is switched on at the
+    // first level's reveal (options::sync_nrc), its pipelines then compiling
+    // in the background rather than ahead of the start's under the cover
+    // (HALO_RT_NRC_AT_START=1 the old: on from the first frame)
+    let nrc = options::NrcToggle::starting(saved.as_ref().map(|s| s.nrc));
     #[cfg(feature = "nrc")]
-    if std::env::var("SOLARIK_NRC").is_ok_and(|v| v == "1") {
-        app.add_plugins(bevy_solarik::SolarikNrcInitPlugin);
+    if options::nrc_override() != Some(false) {
+        app.add_plugins(bevy_solarik::SolarikNrcInitPlugin)
+            .insert_resource(bevy_solarik::SolarikNrcEnabled(nrc.on && options::nrc_at_start()));
     }
+    app.insert_resource(nrc);
 
     // (unfocused too, at full speed: Bevy's default updates an unfocused
     // window 60 times a second, which held scripted captures, and perhaps a
@@ -505,7 +513,8 @@ fn main() -> AppExit {
         .add_systems(Update, level::animate_self_illumination.after(apply_lighting))
         .add_systems(PostUpdate, level::follow_camera.before(TransformSystems::Propagate))
         .add_systems(PostUpdate, reset_history_on_cuts.before(TransformSystems::Propagate))
-        .add_systems(PostUpdate, level::sync_traced_visibility.after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
+        .add_systems(PostUpdate, level::sync_traced_visibility.after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
+        .add_systems(PostUpdate, level::update_shadow_panes);
 
     app.add_systems(Update, capture);
     app.init_resource::<CaptureFrames>().add_systems(First, count_capture_frames);
@@ -525,6 +534,17 @@ fn main() -> AppExit {
     }
     if args.dolly.is_some() {
         app.add_systems(Update, dolly_camera);
+    }
+    if !test_cameras().is_empty() {
+        app.add_systems(Update, test_camera.after(dolly_camera));
+    }
+    if test_bsp_on(&args) {
+        // (the sky by ActiveBsp as follow_bsp_sky takes it bridged by the
+        // game's BSP; ahead of apply_lighting so the level's lighting for
+        // the new BSP is set in the same frame)
+        app.add_systems(Update, (test_bsp, follow_bsp_sky).chain().before(apply_lighting).run_if(resource_exists::<TestBspRoots>));
+    } else if !test_bsps().is_empty() {
+        warn!("HALO_RT_TEST_BSP is for the level viewer with --bsp <start>; left out");
     }
     if args.screenshot.is_some() {
         app.add_systems(Update, screenshot_and_exit);
@@ -846,7 +866,10 @@ fn load_level(
     // draws them)
     builder.skip_transparent = overlay && !args.viewer_transparent();
     builder.draw_blended = !overlay || args.viewer_glass();
-    if let Err(e) = builder.spawn_bsps(args.bsp, !args.pathtracer, &mut commands, &mut assets) {
+    // (HALO_RT_TEST_BSP: every BSP, as bridged, the others hidden by
+    // test_bsp until their frame)
+    let only_bsp = if test_bsp_on(&args) { None } else { args.bsp };
+    if let Err(e) = builder.spawn_bsps(only_bsp, !args.pathtracer, &mut commands, &mut assets) {
         error!("loading {}: {e}", cache.header.name);
     }
     // (its terrain's materials for Solarik's soft sun, the last level's
@@ -868,7 +891,9 @@ fn load_level(
         halo_map::objects::placements(&cache)
             .unwrap_or_default()
             .into_iter()
-            .filter(|p| !p.not_automatic && (p.on_bsp_flags == 0 || builder.loaded_bsps.iter().any(|&b| p.in_bsp(b))))
+            // (with HALO_RT_TEST_BSP the starting BSP's alone: these don't
+            // follow the switch)
+            .filter(|p| !p.not_automatic && (p.on_bsp_flags == 0 || builder.loaded_bsps.iter().filter(|&&b| only_bsp.is_some() || args.bsp.is_none_or(|start| start == b)).any(|&b| p.in_bsp(b))))
             .collect::<Vec<_>>()
     });
     commands.insert_resource(lights::StaticLights::from_map(&cache, placements.as_deref()));
@@ -954,6 +979,9 @@ fn load_level(
     commands.insert_resource(CameraStart(transform));
     commands.insert_resource(stats);
     commands.insert_resource(clusters::LevelClusters(builder.clusters.clone()));
+    if test_bsp_on(&args) {
+        commands.insert_resource(TestBspRoots(builder.bsp_roots.clone()));
+    }
 
     if args.bridge {
         builder.textures.set_async_bakes(true);
@@ -1006,19 +1034,27 @@ fn bsp_sky_indices(cache: &CacheFile) -> Vec<Option<usize>> {
 /// BSP, showed there cut off and out of place).
 fn follow_bsp_sky(
     link: Option<Res<bridge::BridgeLink>>,
+    active: Res<ActiveBsp>,
     stats: Res<LevelStats>,
     selection: Option<ResMut<SkySelection>>,
     mut commands: Commands,
     mut domes: Query<(&level::SkyIndex, &mut Visibility)>,
     mut cameras: Query<(&mut EnvironmentMapLight, &mut Skybox), With<Camera3d>>,
 ) {
-    let (Some(link), Some(mut selection)) = (link, selection) else { return };
-    let Some(snapshot) = &link.latest else { return };
-    if !snapshot.map_name().eq_ignore_ascii_case(&stats.map_name) {
-        return;
-    }
-    let Some(wanted) = usize::try_from(snapshot.structure_bsp_index)
-        .ok()
+    let Some(mut selection) = selection else { return };
+    // (bridged the game's BSP; in the level viewer, with HALO_RT_TEST_BSP,
+    // the active one test_bsp switched to)
+    let bsp = match &link {
+        Some(link) => {
+            let Some(snapshot) = &link.latest else { return };
+            if !snapshot.map_name().eq_ignore_ascii_case(&stats.map_name) {
+                return;
+            }
+            usize::try_from(snapshot.structure_bsp_index).ok()
+        }
+        None => active.0,
+    };
+    let Some(wanted) = bsp
         .and_then(|b| selection.bsp_skies.get(b).copied().flatten())
         .filter(|&i| selection.cubemaps.get(i).is_some_and(Option::is_some))
     else {
@@ -1027,7 +1063,7 @@ fn follow_bsp_sky(
     if selection.shown == Some(wanted) {
         return;
     }
-    info!("the game's BSP {} is under sky {wanted}", snapshot.structure_bsp_index);
+    info!("the game's BSP {} is under sky {wanted}", bsp.map_or(-1, |b| b as i64));
     selection.shown = Some(wanted);
     for (index, mut visibility) in &mut domes {
         let shown = if index.0 == wanted { Visibility::Inherited } else { Visibility::Hidden };
@@ -1549,21 +1585,56 @@ fn apply_lighting(
 /// ([`bridge::CameraSky`]); the sky's light is left as it is. Again whenever
 /// a skybox changes or is put on anew (a level change's, `apply_lighting`'s
 /// brightness after a BSP switch), which came back lit.
+///
+/// Dark too wherever a sky model is drawn (a [`level::SkyDome`] shown): the
+/// game draws its sky model over its cleared picture, black or the fog's
+/// colour, and the skybox behind the layers, the CPU composite of the same
+/// layers seen from the model's origin (`SkyModelCubemaps::background`),
+/// showed a second copy of the sky beside the drawn one wherever the camera
+/// was away from the origin, as the model's parts moved by parallax and the
+/// composite did not, and its stars added over a copy of themselves (a10's
+/// opening in space: the moon twice, close together). Only the skybox: the
+/// sky's light and what the rays see of the sky keep the `lighting` cubemap.
+/// `HALO_RT_SKY_BACKDROP=1` the composite shown behind the layers, the old.
+/// Checked every frame, so that it holds through a level change, a BSP's
+/// sky (`follow_bsp_sky`) and `apply_lighting`'s brightness.
 fn follow_camera_sky(
     settings: Res<LightingSettings>,
     level_sky: Res<LevelSky>,
     camera_sky: Option<Res<bridge::CameraSky>>,
+    domes: Query<&Visibility, With<level::SkyDome>>,
     mut skyboxes: Query<&mut Skybox>,
 ) {
-    let Some(camera_sky) = camera_sky else { return };
-    let refresh = camera_sky.is_changed() || settings.is_changed();
     let Some((_, power)) = level_sky.0.sky else { return };
-    let brightness = if camera_sky.none || camera_sky.clear { 0.0 } else { power * settings.sky_scale };
+    let camera_dark = camera_sky.as_ref().is_some_and(|sky| sky.none || sky.clear);
+    let dome_shown = domes.iter().any(|visibility| *visibility != Visibility::Hidden);
+    let brightness = skybox_brightness(power * settings.sky_scale, camera_dark, dome_shown, sky_backdrop());
     for mut skybox in &mut skyboxes {
-        if (refresh || skybox.is_changed()) && skybox.brightness != brightness {
+        if skybox.brightness != brightness {
             skybox.brightness = brightness;
         }
     }
+}
+
+/// The camera's skybox's brightness: `lit` (the sky's power at the user's
+/// scale), or none where the game's camera sees no sky or the clear
+/// (`camera_dark`, [`bridge::CameraSky`]), or where a sky model is drawn
+/// over it (`dome_shown`) unless the composite is wanted behind it
+/// (`backdrop`, `HALO_RT_SKY_BACKDROP=1`, the old). See [`follow_camera_sky`].
+fn skybox_brightness(lit: f32, camera_dark: bool, dome_shown: bool, backdrop: bool) -> f32 {
+    if camera_dark || (dome_shown && !backdrop) { 0.0 } else { lit }
+}
+
+/// `HALO_RT_SKY_BACKDROP=1`: the sky model's composite cubemap shown behind
+/// its drawn layers, the old (see [`follow_camera_sky`]). Read once.
+fn sky_backdrop() -> bool {
+    static BACKDROP: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| sky_backdrop_from(std::env::var("HALO_RT_SKY_BACKDROP").ok().as_deref()));
+    *BACKDROP
+}
+
+fn sky_backdrop_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 /// Solarik lights the rays that leave the level from `SolarikSkyLight`,
@@ -1735,6 +1806,134 @@ fn test_resize(frames: Res<CaptureFrames>, mut window: Single<&mut Window, With<
         }
     }
 }
+
+/// The camera's places set at frames of [`CaptureFrames`], for a scripted
+/// jump into a part of the level the lighting has not seen (as NRC's first
+/// seconds in a new room): `HALO_RT_TEST_CAMERA=<frame>:<x,y,z,yaw,pitch>[;...]`,
+/// the place as `--camera` takes it (Halo world units and degrees); an entry
+/// that doesn't parse is left out with a warning. Read once.
+fn test_cameras() -> &'static [(u32, [f32; 5])] {
+    static CAMERAS: std::sync::OnceLock<Vec<(u32, [f32; 5])>> = std::sync::OnceLock::new();
+    CAMERAS.get_or_init(|| {
+        let parse = |entry: &str| {
+            let (frame, place) = entry.split_once(':')?;
+            Some((frame.trim().parse().ok()?, parse_camera(place).ok()?))
+        };
+        std::env::var("HALO_RT_TEST_CAMERA")
+            .unwrap_or_default()
+            .split(';')
+            .filter(|entry| !entry.trim().is_empty())
+            .filter_map(|entry| {
+                let camera = parse(entry);
+                if camera.is_none() {
+                    warn!("HALO_RT_TEST_CAMERA: {entry:?} isn't <frame>:<x,y,z[,yaw,pitch]>, left out");
+                }
+                camera
+            })
+            .collect()
+    })
+}
+
+/// `HALO_RT_TEST_CAMERA`'s places at their frames ([`test_cameras`]), set as
+/// `--camera` sets the start; the free camera's yaw and pitch (and its
+/// speed) follow, so the jump sticks. (With `--dolly` the sway keeps the
+/// start it took and takes the camera back to it the next frame.)
+fn test_camera(
+    frames: Res<CaptureFrames>,
+    mut camera: Single<(&mut Transform, Option<&mut FreeCameraState>), With<Camera3d>>,
+) {
+    for &(frame, [x, y, z, yaw, pitch]) in test_cameras() {
+        if frame != frames.0 {
+            continue;
+        }
+        info!("test: camera to {x},{y},{z},{yaw},{pitch} at frame {frame}");
+        let (transform, state) = &mut *camera;
+        **transform = halo_camera([x, y, z], yaw.to_radians(), pitch.to_radians());
+        if let Some(state) = state {
+            // (as the controller reads them when it starts)
+            let (yaw, pitch, _roll) = transform.rotation.to_euler(EulerRot::YXZ);
+            state.yaw = yaw;
+            state.pitch = pitch;
+            state.velocity = Vec3::ZERO;
+            state.rotation_curve = None;
+        }
+    }
+}
+
+/// The level viewer's switches of structure BSP at frames of
+/// [`CaptureFrames`], for a game's switch (a10's 1 to 2, b40's 0 to 4)
+/// without the game: `HALO_RT_TEST_BSP=<frame>:<bsp>[;...]`, with `--bsp`
+/// the starting one; an entry that doesn't parse is left out with a
+/// warning. Read once.
+fn test_bsps() -> &'static [(u32, usize)] {
+    static BSPS: std::sync::OnceLock<Vec<(u32, usize)>> = std::sync::OnceLock::new();
+    BSPS.get_or_init(|| {
+        let parse = |entry: &str| {
+            let (frame, bsp) = entry.split_once(':')?;
+            Some((frame.trim().parse().ok()?, bsp.trim().parse().ok()?))
+        };
+        std::env::var("HALO_RT_TEST_BSP")
+            .unwrap_or_default()
+            .split(';')
+            .filter(|entry| !entry.trim().is_empty())
+            .filter_map(|entry| {
+                let switch = parse(entry);
+                if switch.is_none() {
+                    warn!("HALO_RT_TEST_BSP: {entry:?} isn't <frame>:<bsp>, left out");
+                }
+                switch
+            })
+            .collect()
+    })
+}
+
+/// Whether `HALO_RT_TEST_BSP` acts: entries given, in the level viewer (a
+/// bridged game switches by itself) with `--bsp` to start in.
+fn test_bsp_on(args: &Args) -> bool {
+    !test_bsps().is_empty() && args.bsp.is_some() && !args.bridge
+}
+
+/// `HALO_RT_TEST_BSP`'s switches ([`test_bsps`]), as a game's switch is
+/// taken (`bridge::sync_active_bsp`): the BSP's root and its placed objects
+/// shown and the others hidden, [`ActiveBsp`] (the level's lighting, the
+/// clusters' light selection and, by `follow_bsp_sky`, the sky follow it),
+/// the lighting's history dropped and NRC told the scene changed. The first
+/// run shows `--bsp`'s alone (every BSP was spawned).
+fn test_bsp(
+    frames: Res<CaptureFrames>,
+    roots: Res<TestBspRoots>,
+    mut active: ResMut<ActiveBsp>,
+    mut reset: ResMut<ResetHistory>,
+    mut visibility: Query<&mut Visibility>,
+    fixtures: Query<(Entity, &level::OnBsps)>,
+    mut started: Local<bool>,
+    mut commands: Commands,
+) {
+    if !std::mem::replace(&mut *started, true)
+        && let Some(start) = active.0
+    {
+        bridge::show_bsp(start, &roots.0, &mut visibility, &fixtures);
+    }
+    for &(frame, bsp) in test_bsps() {
+        if frame != frames.0 {
+            continue;
+        }
+        if !roots.0.iter().any(|&(index, _)| index == bsp) {
+            warn!("HALO_RT_TEST_BSP: the level has no BSP {bsp}; frame {frame} left out");
+            continue;
+        }
+        info!("test: BSP {bsp} at frame {frame}");
+        bridge::show_bsp(bsp, &roots.0, &mut visibility, &fixtures);
+        active.0 = Some(bsp);
+        reset.0 = true;
+        level::nrc_scene_changed(&mut commands);
+    }
+}
+
+/// The BSPs' roots for [`test_bsp`] (by BSP index), from the level's
+/// builder.
+#[derive(Resource)]
+struct TestBspRoots(Vec<(usize, Entity)>);
 
 /// How much of the end of the game's log a capture's note reads (bytes).
 const CAPTURE_GAME_LOG_BYTES: u64 = 64 * 1024;
@@ -2250,4 +2449,30 @@ fn update_performance_text(
         add("DLSS-RR", "render/dlss_ray_reconstruction/elapsed_gpu");
     }
     text.push_str(&format!("{:17}  {total:.2} ms", "Total"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skybox_dark_behind_a_drawn_sky_model() {
+        // (a sky model drawn: dark, unless the old backdrop is asked for)
+        assert_eq!(skybox_brightness(2.0, false, true, false), 0.0);
+        assert_eq!(skybox_brightness(2.0, false, true, true), 2.0);
+        // (no model, the gradient's stand-in: lit as before)
+        assert_eq!(skybox_brightness(2.0, false, false, false), 2.0);
+        // (no sky in the camera's cluster, or the modelless clear: dark either way)
+        assert_eq!(skybox_brightness(2.0, true, false, false), 0.0);
+        assert_eq!(skybox_brightness(2.0, true, true, true), 0.0);
+    }
+
+    #[test]
+    fn sky_backdrop_switch() {
+        assert!(!sky_backdrop_from(None));
+        assert!(sky_backdrop_from(Some("1")));
+        assert!(sky_backdrop_from(Some(" 1 ")));
+        assert!(!sky_backdrop_from(Some("0")));
+        assert!(!sky_backdrop_from(Some("yes")));
+    }
 }

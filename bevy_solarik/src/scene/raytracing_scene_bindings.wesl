@@ -401,6 +401,112 @@ fn offset_surface_ray(position: vec3<f32>, normal: vec3<f32>, camera_position: v
     return position + normal * offset_distance;
 }
 
+// A G-buffer pixel's shadow-ray origin: offset_surface_ray's, then drawn back
+// along the camera's ray by twice its offset distance (SURFACE_RAY_PULL); the
+// shadow rays that leave it start at SURFACE_RAY_T_MIN, not RAY_T_MIN
+// (sampling.wesl's trace_surface_light_transmission). At a concave corner, a
+// door's foot on the floor, the pixel's point lies within RAY_T_MIN of the
+// other surface, or by the reconstruction's own error (up to half a
+// millimetre at a10's door, 111 m from the origin) a hair behind it, and a
+// ray toward a light behind that surface (a10's sun, below its floors)
+// skipped it and lit the pixel: a line of single bright pixels along the
+// seam, about one a scanline, on a10's doors and Jefferies tubes and in
+// corners on other levels (26 November 2026). The camera's ray reached the
+// point unobstructed, so a point drawn back along it is in front of both
+// surfaces; the normal's offset keeps the pixel's own surface behind the
+// origin, so no t_min is needed against it. (Drawn back along the camera's
+// ray, not along the surface: a shading normal tilted by its normal map
+// took a point moved along its plane under the true surface, and a10's tube
+// grew lit blotches.) Not where the normal faces away from the camera, a
+// two-sided leaf seen from its back: the pull would take the origin through
+// the leaf to the camera's side, and a30's bushes, lit through from the
+// normal's side, went dull. (Kept apart from offset_surface_ray, whose
+// offset along the normal tests/ray_offset.rs bounds.)
+// (SOLARIK_SHADER_DEFS=SURFACE_RAY_CORNER_LEAK the old: no pull, RAY_T_MIN)
+fn surface_ray_origin(position: vec3<f32>, normal: vec3<f32>, camera_position: vec3<f32>, raster_error: f32, keep_side: bool) -> vec3<f32> {
+    var origin = offset_surface_ray(position, normal, camera_position, raster_error);
+@if((!(SURFACE_RAY_CORNER_LEAK))) {
+    origin = pull_toward_camera(origin, position, normal, camera_position, keep_side);
+}
+    return origin;
+}
+// (the pull: `origin` the pixel's point offset along its normal; drawn back
+// along the camera's ray by twice that offset, half the way to the camera at
+// the most, where the normal faces the camera)
+// Where it faces away and the pixel does not `keep_side` (gbuffer_utils'
+// pixel_keeps_side: not a leaf, not a two-sided surface seen from its back),
+// the normal is a normal map's, tilted past the view at a
+// grazing look: a10's door faces seen steeply from above, its tube's ribs,
+// had normals leaning down and away by a quarter or more, and the offset
+// along them put the origin a few tenths of a millimetre under the floor
+// the face stands on, so the sun below lit a dashed line at the foot (29
+// November 2026, the third round: "still visible at some angles", "a focal
+// point for light to gather"). There the origin is the point moved along the
+// camera's ray alone, by the offset and the pull together: the camera saw
+// the point, so that is in front of every surface at it. A leaf seen from
+// its back keeps the offset to its normal's side and no pull (a30's bushes,
+// lit through, went dull when the origin crossed to the camera's side), and
+// so does a two-sided cut-out seen from its back (a30's bushes and fir
+// branches are not marked thin, and went darker in 8800 pixels when moved
+// too; a cosine threshold on the normal's lean still left 2200).
+// (SOLARIK_SHADER_DEFS=SURFACE_RAY_AWAY_KEPT the old: the offset along the
+// normal whichever way it faces)
+fn pull_toward_camera(origin: vec3<f32>, position: vec3<f32>, normal: vec3<f32>, camera_position: vec3<f32>, keep_side: bool) -> vec3<f32> {
+    let to_camera = camera_position - position;
+    let camera_distance = length(to_camera);
+    if !(camera_distance > 0.0) { return origin; }
+    let offset_distance = length(origin - position);
+    if dot(normal, to_camera) > 0.0 {
+        return origin + to_camera * (min(SURFACE_RAY_PULL * offset_distance, 0.5 * camera_distance) / camera_distance);
+    }
+@if((!(SURFACE_RAY_AWAY_KEPT))) {
+    if !keep_side {
+        return position + to_camera * (min((1.0 + SURFACE_RAY_PULL) * offset_distance, 0.5 * camera_distance) / camera_distance);
+    }
+}
+    return origin;
+}
+const SURFACE_RAY_PULL: f32 = 2.0;
+@if(SURFACE_RAY_CORNER_LEAK)
+const SURFACE_RAY_T_MIN: f32 = RAY_T_MIN;
+@if((!(SURFACE_RAY_CORNER_LEAK)))
+const SURFACE_RAY_T_MIN: f32 = 0.0;
+
+// The same corner for the indirect rays (29 November 2026: the line was
+// fainter but still there, reddish, and the tube's sun blobs stayed). ReSTIR
+// GI's ray and its connection to the reservoir's sample, and specular GI's
+// first ray and its reuse of that connection, left a pixel's point along
+// its normal (gbuffer_utils' pixel_ray_offset) and started at RAY_T_MIN, so
+// at a door's foot the floor within a millimetre was skipped and the pixel
+// took light from under the level: the alarm lamps' and flames' red
+// bounce, a line of it along every concave seam. Now drawn back toward the
+// camera as surface_ray_origin is (pixel_ray_origin) and started at
+// PIXEL_GI_RAY_T_MIN. (SOLARIK_SHADER_DEFS=GI_RAY_CORNER_LEAK the old for
+// these alone; SURFACE_RAY_CORNER_LEAK the old for everything)
+fn pixel_ray_origin(position: vec3<f32>, normal: vec3<f32>, camera_position: vec3<f32>, ray_offset: f32, keep_side: bool) -> vec3<f32> {
+    var origin = position + normal * ray_offset;
+@if((!(SURFACE_RAY_CORNER_LEAK || GI_RAY_CORNER_LEAK))) {
+    origin = pull_toward_camera(origin, position, normal, camera_position, keep_side);
+}
+    return origin;
+}
+@if((SURFACE_RAY_CORNER_LEAK || GI_RAY_CORNER_LEAK))
+const PIXEL_GI_RAY_T_MIN: f32 = RAY_T_MIN;
+@if((!(SURFACE_RAY_CORNER_LEAK || GI_RAY_CORNER_LEAK)))
+const PIXEL_GI_RAY_T_MIN: f32 = 0.0;
+// And for a ray from a ray's hit, a world cache cell's point or a path's
+// vertex, offset along its normal by ray_epsilon: the hit is exact (no
+// depth to reconstruct, no camera ray to draw back along), but a hit at a
+// wall's foot is as near the floor, and a cell made there took the sun
+// through the floor and lit every pixel that read it, a blob for the
+// cell's life. Started at HIT_RAY_T_MIN: the offset keeps the hit's own
+// surface behind the origin. (SOLARIK_SHADER_DEFS=CACHE_RAY_CORNER_LEAK the
+// old for these alone)
+@if((SURFACE_RAY_CORNER_LEAK || CACHE_RAY_CORNER_LEAK))
+const HIT_RAY_T_MIN: f32 = RAY_T_MIN;
+@if((!(SURFACE_RAY_CORNER_LEAK || CACHE_RAY_CORNER_LEAK)))
+const HIT_RAY_T_MIN: f32 = 0.0;
+
 // RAY_T_MAX retains the historical default for external shader compatibility.
 fn ray_max_distance() -> f32 { return sky_light.ray_max_distance; }
 
@@ -448,8 +554,12 @@ const RAY_OFFSET_SCALE: f32 = 0.00000095367431640625;
 // other instance carries that bit alone, so for every other one this is the
 // 0xFF it was. Bits 0 to 2 are the caller's RaytracingMask; bits 3 to 7 the
 // binder's, binder.rs instance_ray_mask: bit 7 for any of the caller's
-// upper bits, 3 to 6 the material's kind below)
-const RAY_NO_CULL = 0xFBu;
+// upper bits, 3 to 6 the material's kind below). Nor those near rays alone
+// see (RaytracingMask::NEAR alone, a first-person weapon's panes): bit 0
+// and the near kinds' bits 3 and 5 are left out, every other instance
+// carrying bit 1 or 7 (and the away kinds' 4 and 6 only beside them).
+// (0xFB was the old: an instance of NEAR alone was met by every ray)
+const RAY_NO_CULL = 0xD2u;
 const RAY_MASK_NEAR = 0x01u;
 // Instances a reflection's first ray alone meets (RaytracingMask::REFLECTED):
 // trace_glass_ray_seeing's `also_seen`.
@@ -577,7 +687,12 @@ fn trace_kind_probe(ray_origin: vec3f, ray_direction: vec3f, ray_t_min: f32, ray
 // nearest blocker's with `closest`, else any blocker's, ending sooner)
 struct TransmissionRay { energy: vec4<f32>, distance: f32 }
 fn trace_transmission_ray(ray_origin: vec3f, ray_direction: vec3f, ray_t_max: f32, include_coverage: bool, closest: bool) -> TransmissionRay {
-    let minimum = max(RAY_T_MIN, max(max(abs(ray_origin.x), abs(ray_origin.y)), abs(ray_origin.z)) * sky_light.relative_ray_min);
+    return trace_transmission_ray_from(ray_origin, ray_direction, RAY_T_MIN, ray_t_max, include_coverage, closest);
+}
+// (`ray_t_min`: where the ray starts, RAY_T_MIN but for a ray from a G-buffer
+// pixel's surface_ray_origin, SURFACE_RAY_T_MIN)
+fn trace_transmission_ray_from(ray_origin: vec3f, ray_direction: vec3f, ray_t_min: f32, ray_t_max: f32, include_coverage: bool, closest: bool) -> TransmissionRay {
+    let minimum = max(ray_t_min, max(max(abs(ray_origin.x), abs(ray_origin.y)), abs(ray_origin.z)) * sky_light.relative_ray_min);
     let maximum = min(ray_t_max, ray_max_distance());
     if minimum > maximum { return TransmissionRay(vec4(1.0), max(ray_t_max, 0.0)); }
     let near = sky_light.near_rays;
@@ -755,14 +870,15 @@ fn trace_sun_terrain_visibility(ray_origin: vec3f, ray_direction: vec3f, inside:
     return select(1.0, 0.0, committed.kind != RAY_QUERY_INTERSECTION_NONE);
 }
 
-// trace_transmission_ray with every coverage (`include_coverage`) and any
+// trace_transmission_ray from a pixel's surface_ray_origin (so from
+// SURFACE_RAY_T_MIN) with every coverage (`include_coverage`) and any
 // blocker (not `closest`), passing terrain (MATERIAL_FLAG_SOFT_SUN): the
 // sun's transport from a terrain pixel past everything but terrain, which
 // trace_sun_terrain_visibility answers for. Opaque geometry is a candidate
 // here too (RAY_FLAG_FORCE_NO_OPAQUE), so that terrain can be passed.
 @if(SUN_SOFT)
 fn trace_transmission_ray_past_terrain(ray_origin: vec3f, ray_direction: vec3f, ray_t_max: f32) -> vec4f {
-    let minimum = max(RAY_T_MIN, max(max(abs(ray_origin.x), abs(ray_origin.y)), abs(ray_origin.z)) * sky_light.relative_ray_min);
+    let minimum = max(SURFACE_RAY_T_MIN, max(max(abs(ray_origin.x), abs(ray_origin.y)), abs(ray_origin.z)) * sky_light.relative_ray_min);
     let maximum = min(ray_t_max, ray_max_distance());
     if minimum > maximum { return vec4(1.0); }
     let near = sky_light.near_rays;

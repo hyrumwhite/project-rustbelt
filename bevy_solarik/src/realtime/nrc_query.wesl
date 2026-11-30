@@ -18,10 +18,12 @@ import bevy_solarik::realtime::nrc::nrc_write_radiance_params;
 // A query written: its index in the library's buffers, and the prefix
 // throughput the resolve multiplies the answer by (linear; the caller folds
 // in any factor the path applies later, then LogLuv-encodes it into the
-// query path info).
+// query path info), and the albedo + F0 the answer is divided by
+// (learn_irradiance), for SOLARIK_NRC_CLAMP's specular bound.
 struct NrcQueryRecord {
     query_index: u32,
     prefix_throughput: vec3<f32>,
+    albedo_specular: vec3<f32>,
 }
 
 // NrcUpdateOnHit in query mode for a surface seen from `wo`, at the end of a
@@ -51,5 +53,5 @@ fn write_nrc_query_record(sample_point: ResolvedRayHitFull, wo: vec3<f32>, throu
     nrc_write_radiance_params(query_index, params);
     // learn_irradiance: the answer is radiance / (albedo + F0), so that times
     // the path's throughput is the prefix throughput.
-    return NrcQueryRecord(query_index, max(throughput * (albedo + specular), vec3(0.0)));
+    return NrcQueryRecord(query_index, max(throughput * (albedo + specular), vec3(0.0)), albedo + specular);
 }

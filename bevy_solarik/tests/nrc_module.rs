@@ -27,6 +27,9 @@ const HEADER: &str = "\
 // Binding 5 is not the library's Counter buffer but Solarik's own
 // device-local pair of counters, copied into the library's (host-visible)
 // buffer before QueryAndTrain: an atomic on host memory is a PCIe round trip.
+// Binding 7 is Solarik's too: SOLARIK_NRC_CLAMP's bound for the specular
+// query, a word a pixel (LogLuv), written by specular_gi and read by
+// restir_gi's resolve.
 
 @group(2) @binding(0) var<uniform> nrc_constants: NrcConstants;
 @group(2) @binding(1) var<storage, read_write> nrc_query_path_info: array<u32>;
@@ -35,6 +38,7 @@ const HEADER: &str = "\
 @group(2) @binding(4) var<storage, read_write> nrc_query_radiance_params: array<u32>;
 @group(2) @binding(5) var<storage, read_write> nrc_counters: array<atomic<u32>>;
 @group(2) @binding(6) var<storage, read> nrc_query_radiance: array<f32>;
+@group(2) @binding(7) var<storage, read_write> nrc_specular_bound: array<u32>;
 
 ";
 

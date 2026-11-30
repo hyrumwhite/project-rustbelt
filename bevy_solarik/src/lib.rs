@@ -55,7 +55,10 @@ pub mod prelude {
 
 use crate::realtime::SolarikLightingPlugin;
 #[cfg(feature = "nrc")]
-pub use crate::realtime::{NrcSupported, SolarikNrcInitPlugin, SolarikNrcSceneBounds};
+pub use crate::realtime::{
+    NrcAvailability, NrcStatus, NrcSupported, SolarikNrcAvailability, SolarikNrcEnabled, SolarikNrcInitPlugin,
+    SolarikNrcSceneBounds,
+};
 use crate::scene::RaytracingScenePlugin;
 use bevy_app::{PluginGroup, PluginGroupBuilder};
 use bevy_render::settings::WgpuFeatures;

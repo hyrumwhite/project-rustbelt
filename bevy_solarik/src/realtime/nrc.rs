@@ -4,7 +4,9 @@
 //!
 //! The application adds [`SolarikNrcInitPlugin`] before `RenderPlugin` (it
 //! registers the Vulkan creation callbacks) and sets
-//! [`SolarikNrcSceneBounds`]. Each frame the lighting node then records the
+//! [`SolarikNrcSceneBounds`], and may switch NRC on and off while it runs
+//! with [`SolarikNrcEnabled`] ([`SolarikNrcAvailability`] says whether it
+//! can serve). Each frame the lighting node then records the
 //! library's `BeginFrame`, a training pass, the GI's queries, the specular
 //! GI's (`SOLARIK_NRC_SPECULAR`, on by default), the library's
 //! `QueryAndTrain` and a resolve pass (`node.rs`); [`nrc_end_frame`] calls
@@ -23,7 +25,7 @@ use bevy_render::{
     render_resource::{
         BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
         BufferDescriptor, BufferUsages, CachedComputePipelineId, CachedPipelineState,
-        CommandEncoderDescriptor, ComputePipeline, PipelineCache, ShaderStages,
+        CommandEncoderDescriptor, ComputePipeline, ComputePipelineDescriptor, PipelineCache, ShaderStages,
         binding_types::{storage_buffer_read_only_sized, storage_buffer_sized, uniform_buffer_sized},
     },
     renderer::{
@@ -62,11 +64,14 @@ impl Plugin for SolarikNrcInitPlugin {
         reason = "registering Vulkan creation callbacks is unsafe; NRC's only add supported extensions and features"
     )]
     fn build(&self, app: &mut App) {
+        let availability = SolarikNrcAvailability::default();
+        app.insert_resource(availability.clone());
         let dir = std::env::var_os("SOLARIK_NRC_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| nrc_wgpu::sdk_bin_dir().to_path_buf());
         if let Err(e) = nrc_wgpu::load_library(&dir, true) {
             error!(target: "nrc", "NRC is off: loading the library from {} failed: {e}", dir.display());
+            availability.set(NrcAvailability::Unavailable);
             return;
         }
 
@@ -111,11 +116,19 @@ impl Plugin for SolarikNrcInitPlugin {
 
 /// The box every surface a ray can hit lies inside (Bevy world space,
 /// metres), which NRC's position encoding spans. The application sets it per
-/// level; a change resets the cache. Absent, NRC assumes ±1000 m.
+/// level; a change resets the cache. Absent, or not a finite box with room
+/// inside (a level with no structure), NRC is off and the GI reads the world
+/// cache until bounds are set (it once assumed ±1000 m when absent).
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct SolarikNrcSceneBounds {
     pub min: Vec3,
     pub max: Vec3,
+    /// Bump when the scene inside the bounds is replaced, e.g. the level's
+    /// active structure BSP changes: what the network learnt no longer
+    /// describes what is there. What NRC does then is
+    /// `SOLARIK_NRC_ON_SCENE_CHANGE`'s (`reset` the default: the network
+    /// reset and the warm-up again; `keep` the old).
+    pub generation: u32,
 }
 
 impl ExtractResource<bevy_render::RenderApp> for SolarikNrcSceneBounds {
@@ -124,6 +137,138 @@ impl ExtractResource<bevy_render::RenderApp> for SolarikNrcSceneBounds {
     fn extract_resource(source: &Self) -> Self {
         *source
     }
+}
+
+/// NRC switched on or off while the application runs (absent: on, as
+/// before the switch). Off is the state of no usable
+/// [`SolarikNrcSceneBounds`]: no NRC pass runs (training, queries,
+/// `QueryAndTrain`, resolve) and the GI reads the world cache; besides, the
+/// library's context is replaced by a fresh one, so its buffers and what the
+/// network learnt are freed (a wait for the GPU, once). On again, the new
+/// context is configured (the network untrained, the warm-up again: nothing
+/// is kept from before it was off). NRC's pipelines are compiled at the
+/// first frame it is on, not at start-up: switched on at start, the lighting
+/// waits for them as for its own; switched on later, the GI reads the world
+/// cache until they are compiled.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolarikNrcEnabled(pub bool);
+
+impl ExtractResource<bevy_render::RenderApp> for SolarikNrcEnabled {
+    type Source = Self;
+
+    fn extract_resource(source: &Self) -> Self {
+        *source
+    }
+}
+
+/// Whether NRC can serve this run, as far as is known yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NrcAvailability {
+    /// The renderer has not created its device and initialized NRC yet.
+    Starting,
+    /// The library, the device's extensions and a context are in place.
+    Ready,
+    /// The library, an extension, the initialization or a later call
+    /// failed (the log, target `nrc`, says which): NRC is off for the run.
+    Unavailable,
+}
+
+/// What NRC is doing this frame, for an application's display
+/// ([`SolarikNrcAvailability::status`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NrcStatus {
+    /// Switched off, unavailable, or not started: the world cache serves.
+    Off,
+    /// Switched on; its pipelines are compiling (the world cache serves
+    /// meanwhile, unless NRC was on at start-up, when the lighting waits).
+    Compiling,
+    /// Switched on and compiled, but not configured: no view yet, or no
+    /// usable [`SolarikNrcSceneBounds`] (a main menu): the world cache serves.
+    WaitingForScene,
+    /// Configured and training; the world cache serves until the warm-up
+    /// (`SOLARIK_NRC_WARMUP`) has passed.
+    WarmingUp,
+    /// NRC's answers are used.
+    Serving,
+}
+
+/// The atomics [`SolarikNrcAvailability`] shares.
+#[derive(Debug, Default)]
+struct NrcShared {
+    availability: core::sync::atomic::AtomicU8,
+    status: core::sync::atomic::AtomicU8,
+}
+
+/// [`NrcAvailability`] and [`NrcStatus`] for the main world:
+/// [`SolarikNrcInitPlugin`] inserts it, the render world sets it (shared, so
+/// it reads the render world's latest).
+#[derive(Resource, Clone, Debug, Default)]
+pub struct SolarikNrcAvailability(Arc<NrcShared>);
+
+impl SolarikNrcAvailability {
+    pub fn get(&self) -> NrcAvailability {
+        match self.0.availability.load(Ordering::Acquire) {
+            1 => NrcAvailability::Ready,
+            2 => NrcAvailability::Unavailable,
+            _ => NrcAvailability::Starting,
+        }
+    }
+
+    fn set(&self, availability: NrcAvailability) {
+        let value = match availability {
+            NrcAvailability::Starting => 0,
+            NrcAvailability::Ready => 1,
+            NrcAvailability::Unavailable => 2,
+        };
+        self.0.availability.store(value, Ordering::Release);
+    }
+
+    /// What NRC did in the render world's latest frame.
+    pub fn status(&self) -> NrcStatus {
+        match self.0.status.load(Ordering::Acquire) {
+            1 => NrcStatus::Compiling,
+            2 => NrcStatus::WaitingForScene,
+            3 => NrcStatus::WarmingUp,
+            4 => NrcStatus::Serving,
+            _ => NrcStatus::Off,
+        }
+    }
+
+    fn set_status(&self, status: NrcStatus) {
+        let value = match status {
+            NrcStatus::Off => 0,
+            NrcStatus::Compiling => 1,
+            NrcStatus::WaitingForScene => 2,
+            NrcStatus::WarmingUp => 3,
+            NrcStatus::Serving => 4,
+        };
+        self.0.status.store(value, Ordering::Release);
+    }
+}
+
+/// Sets [`SolarikNrcAvailability::status`] from the render world's state
+/// (after `prepare_nrc` and the pipelines' queue, each frame).
+pub(crate) fn publish_status(
+    state: &NrcState,
+    ids: Option<&NrcPipelineIds>,
+    cache: &PipelineCache,
+    frame: u32,
+) {
+    let Some(availability) = &state.availability else {
+        return;
+    };
+    let status = if !state.wants_pipelines() {
+        NrcStatus::Off
+    } else if ids.is_none_or(|ids| any_pending(ids, cache)) {
+        NrcStatus::Compiling
+    } else if state.bind_group.is_none() {
+        NrcStatus::WaitingForScene
+    } else if !state.warm(frame) {
+        NrcStatus::WarmingUp
+    } else {
+        NrcStatus::Serving
+    };
+    availability.set_status(status);
 }
 
 /// The pipelines the NRC frame adds (`node.rs` queues them when
@@ -163,6 +308,78 @@ impl NrcPipelineIds {
     }
 }
 
+/// [`NrcPipelineIds`]' pipelines described at start-up and queued at the
+/// first frame NRC is on ([`SolarikNrcEnabled`]): queued at start-up they
+/// held the start's compile (and the viewer's loading cover) about a
+/// thousand frames longer whether NRC was wanted or not.
+pub(crate) struct NrcPipelineDescriptors {
+    pub gi_initial: ComputePipelineDescriptor,
+    pub training: ComputePipelineDescriptor,
+    pub resolve: ComputePipelineDescriptor,
+    pub specular: Option<ComputePipelineDescriptor>,
+    pub specular_psr: Option<ComputePipelineDescriptor>,
+    pub specular_reuse: Option<ComputePipelineDescriptor>,
+    pub specular_reuse_psr: Option<ComputePipelineDescriptor>,
+}
+
+impl NrcPipelineDescriptors {
+    pub(crate) fn queue(self, cache: &PipelineCache) -> NrcPipelineIds {
+        NrcPipelineIds {
+            gi_initial: cache.queue_compute_pipeline(self.gi_initial),
+            training: cache.queue_compute_pipeline(self.training),
+            resolve: cache.queue_compute_pipeline(self.resolve),
+            specular: self.specular.map(|d| cache.queue_compute_pipeline(d)),
+            specular_psr: self.specular_psr.map(|d| cache.queue_compute_pipeline(d)),
+            specular_reuse: self.specular_reuse.map(|d| cache.queue_compute_pipeline(d)),
+            specular_reuse_psr: self.specular_reuse_psr.map(|d| cache.queue_compute_pipeline(d)),
+        }
+    }
+}
+
+/// What NRC does when [`SolarikNrcSceneBounds::generation`] changes
+/// (`SOLARIK_NRC_ON_SCENE_CHANGE`, `reset` the default). A structure BSP
+/// switch replaces the geometry and lights at the same coordinates; kept,
+/// the network answered from the old BSP for a second or more after it,
+/// bright and tinted (a10's 1 to 2 and b40's 0 to 4 arrived 37 to 40% too
+/// bright with a cast). A reset network with the warm-up's world cache
+/// fallback follows the cache's own arrival, as NRC off does; `fallback`
+/// does too, but keeps the old BSP's knowledge for rooms not yet seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SceneChange {
+    /// `keep` (the old): nothing; the network answers on with what it
+    /// learnt of the old scene while it trains on the new.
+    Keep,
+    /// `fallback`: the warm-up again (its trained frames counted from
+    /// zero), the GI reading the world cache while the network trains on
+    /// the new scene, then NRC's answers again.
+    Fallback,
+    /// `reset` (the default): the network reset, as for new bounds (a
+    /// reconfigure with `request_reset`), and the warm-up again.
+    Reset,
+}
+
+impl SceneChange {
+    fn from_env() -> Self {
+        match std::env::var("SOLARIK_NRC_ON_SCENE_CHANGE").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "keep" => Self::Keep,
+            "fallback" => Self::Fallback,
+            "" | "reset" => Self::Reset,
+            other => {
+                warn!(target: "nrc", "SOLARIK_NRC_ON_SCENE_CHANGE={other:?} isn't keep, fallback or reset; reset");
+                Self::Reset
+            }
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Fallback => "fallback",
+            Self::Reset => "reset",
+        }
+    }
+}
+
 /// The render world's NRC: the library's context and what the passes bind.
 #[derive(Resource)]
 pub struct NrcState {
@@ -172,8 +389,55 @@ pub struct NrcState {
     context: NrcContext,
     /// The settings last configured.
     settings: Option<ContextSettings>,
-    /// The `FrameCount` at the last configure: the warm-up counts from it.
+    /// The `FrameCount` at the last configure: the warm-up counted from it
+    /// with `SOLARIK_NRC_WARMUP_FROM_CONFIGURE=1` (the old).
     configured_frame: Option<u32>,
+    /// Frames since the last configure in which `QueryAndTrain` was
+    /// recorded: the warm-up counts these. The NRC pipelines compile for
+    /// many seconds after a configure (`NrcReadiness::Pending`), so counted
+    /// from the configure the warm-up had run out before the first training
+    /// frame and the GI took the untrained network's answers.
+    trained_frames: u32,
+    /// `SOLARIK_NRC_WARMUP_FROM_CONFIGURE=1`: the warm-up counted in frames
+    /// since the configure, trained or not (the old).
+    warmup_from_configure: bool,
+    /// `SOLARIK_NRC_CLAMP=<k>` (1.5 the default; 0 off, the old): the GI's
+    /// answer, and with the specular query the specular slot's, is clamped
+    /// per channel to within k times what the world cache cell at the same
+    /// point would have given (and no less than a k-th of it). The network
+    /// follows a sudden change of light about a second late and then swings
+    /// past it (a plasma rifle's light lingered a second after it stopped,
+    /// then 17% of the pixels went near black for 1.5 s); the cell follows
+    /// within a few updates, so the answer is held to it (at 1.5 the curve
+    /// was NRC off's, at 2 between). Also against a network answering wrongly
+    /// where it has not trained. To the shader in the high 16 bits of `pad1`,
+    /// 8.8 fixed point.
+    clamp: f32,
+    /// The specular clamp's bound, one word a pixel (LogLuv; see
+    /// `specular_gi.wesl`'s query): binding 7 of the NRC bind group, made at
+    /// each configure for the frame's pixels when the specular query and the
+    /// clamp are both on, else one word.
+    specular_bounds: Option<Buffer>,
+    /// `SolarikNrcSceneBounds::generation` as last seen (`None` before the
+    /// first configure, which never counts as a change).
+    seen_generation: Option<u32>,
+    /// What a change of the generation does (`SOLARIK_NRC_ON_SCENE_CHANGE`).
+    on_scene_change: SceneChange,
+    /// Trained frames after a configure or a scene change (any mode) with
+    /// the boosted training settings (`SOLARIK_NRC_BOOST_FRAMES`, 0 the
+    /// default, off, the old), and how many of them are left.
+    boost_frames: u32,
+    boost_left: u32,
+    /// The boosted settings: `SOLARIK_NRC_BOOST_ITERATIONS` (4, NVIDIA's
+    /// default and at most 4: the training buffers are sized for it by
+    /// `compute_ideal_training_dimensions`), `_LEARNING_RATE` (1e-2),
+    /// `_ATTENUATION` (1.0).
+    boost_iterations: u32,
+    boost_learning_rate: f32,
+    boost_attenuation: f32,
+    /// Whether the last `begin_frame` was warm: the frame it turns warm is
+    /// logged once per transition.
+    was_warm: bool,
     /// The view the context is configured for (one view only).
     view: Option<Entity>,
     /// `NrcConstants` (96 bytes), written each frame after `BeginFrame`.
@@ -188,9 +452,9 @@ pub struct NrcState {
     bind_group: Option<BindGroup>,
     frame_settings: FrameSettings,
     training_dimensions: [u32; 2],
-    /// Frames after a configure during which the GI reads the world cache
-    /// (`SOLARIK_NRC_WARMUP`, default 120): an untrained network's answers
-    /// are worse than the cache's.
+    /// Trained frames after a configure during which the GI reads the world
+    /// cache (`SOLARIK_NRC_WARMUP`, default 120; see `trained_frames`): an
+    /// untrained network's answers are worse than the cache's.
     ///
     /// The training knobs read the environment too while they are tuned
     /// (`SOLARIK_NRC_ITERATIONS` 2, `SOLARIK_NRC_LEARNING_RATE` 5e-3,
@@ -199,7 +463,7 @@ pub struct NrcState {
     warmup_frames: u32,
     /// Light samples at each training vertex (`SOLARIK_NRC_LIGHT_SAMPLES`,
     /// default 1; the world cache takes four an update), to the shader as
-    /// `pad1`.
+    /// `pad1`'s low 16 bits.
     light_samples: u32,
     /// Light candidates from the tile at each training vertex's resampled
     /// light sample (`SOLARIK_NRC_TILE_CANDIDATES`, default 32; the cache
@@ -226,7 +490,25 @@ pub struct NrcState {
     /// A call failed; NRC stays off for the session.
     disabled: bool,
     warned_views: bool,
-    warned_bounds: bool,
+    /// NRC is off for want of usable scene bounds (none, or not a finite
+    /// box): logged once a transition, the next configure a reset.
+    off_for_bounds: bool,
+    /// The last configure reset the network (or was the first) and so
+    /// `trained_frames` at 0 means it has learnt nothing yet: a scene change
+    /// then is absorbed, not a second reset.
+    reset_untrained: bool,
+    /// [`SolarikNrcEnabled`] as `prepare_nrc` last read it (`None` before
+    /// its first run).
+    enabled: Option<bool>,
+    /// NRC is switched off ([`SolarikNrcEnabled`]): logged once a
+    /// transition; the context replaced by a fresh one.
+    off_for_switch: bool,
+    /// The lighting waits for NRC's pipelines while they compile (they were
+    /// asked for at start-up and have not been switched off since); else
+    /// the GI reads the world cache until they are compiled.
+    hold_for_pipelines: bool,
+    /// The main world's [`SolarikNrcAvailability`], set here.
+    availability: Option<SolarikNrcAvailability>,
 }
 
 impl NrcState {
@@ -240,8 +522,19 @@ impl NrcState {
     /// Whether the warm-up since the last configure has passed at `frame`
     /// (the shaders use NRC's answers from then on, `pad0`).
     fn warm(&self, frame: u32) -> bool {
-        let since_configure = self.configured_frame.map_or(0, |f| frame.wrapping_sub(f));
-        since_configure >= self.warmup_frames
+        if self.warmup_from_configure {
+            let since_configure = self.configured_frame.map_or(0, |f| frame.wrapping_sub(f));
+            return since_configure >= self.warmup_frames;
+        }
+        self.trained_frames >= self.warmup_frames
+    }
+
+    /// `pad1`: the light samples in the low 16 bits, the clamp's k in the
+    /// high 16 as 8.8 fixed point (no pad word is free; 0 there is the clamp
+    /// off, so the word is the old one with `SOLARIK_NRC_CLAMP=0`).
+    fn pad1(&self) -> u32 {
+        let k = (self.clamp * 256.0).round().clamp(0.0, 65535.0) as u32;
+        (self.light_samples & 0xffff) | (k << 16)
     }
 
     /// Logs a failed NRC call once and turns NRC off for the session.
@@ -249,8 +542,21 @@ impl NrcState {
         if !self.disabled {
             error!(target: "nrc", "NRC is off for this session: {what} failed: {e}");
         }
+        self.disable();
+    }
+
+    /// NRC off for the session (a failure), the main world told.
+    fn disable(&mut self) {
         self.disabled = true;
         self.bind_group = None;
+        if let Some(availability) = &self.availability {
+            availability.set(NrcAvailability::Unavailable);
+        }
+    }
+
+    /// Whether NRC's pipelines are wanted: switched on, and not failed.
+    pub(crate) fn wants_pipelines(&self) -> bool {
+        !self.disabled && self.enabled == Some(true)
     }
 }
 
@@ -260,6 +566,10 @@ pub(crate) fn copy_library_dir(app: &mut App) {
     if let Some(dir) = app.world().get_resource::<NrcLibraryDir>().cloned() {
         app.sub_app_mut(bevy_render::RenderApp).insert_resource(dir);
     }
+    // (and the availability, which the render world sets)
+    if let Some(availability) = app.world().get_resource::<SolarikNrcAvailability>().cloned() {
+        app.sub_app_mut(bevy_render::RenderApp).insert_resource(availability);
+    }
 }
 
 /// Initializes the library and a context on the render device when the
@@ -268,19 +578,29 @@ pub fn init_nrc(
     mut commands: Commands,
     features: Option<Res<AdditionalVulkanFeatures>>,
     dir: Option<Res<NrcLibraryDir>>,
+    availability: Option<Res<SolarikNrcAvailability>>,
     render_device: Res<RenderDevice>,
 ) {
+    let availability = availability.map(|a| a.clone());
+    let unavailable = || {
+        if let Some(availability) = &availability {
+            availability.set(NrcAvailability::Unavailable);
+        }
+    };
     let Some(dir) = dir else {
+        unavailable();
         return;
     };
     if !features.is_some_and(|f| f.has::<NrcSupported>()) {
         warn!(target: "nrc", "NRC is off: the render device was created without its extensions");
+        unavailable();
         return;
     }
     let nrc = match Nrc::initialize(&NrcInitSettings::new(dir.0.clone())) {
         Ok(nrc) => nrc,
         Err(e) => {
             error!(target: "nrc", "NRC is off: Initialize failed: {e}");
+            unavailable();
             return;
         }
     };
@@ -288,9 +608,13 @@ pub fn init_nrc(
         Ok(context) => context,
         Err(e) => {
             error!(target: "nrc", "NRC is off: creating the context failed: {e}");
+            unavailable();
             return;
         }
     };
+    if let Some(availability) = &availability {
+        availability.set(NrcAvailability::Ready);
+    }
     let constants = render_device.create_buffer(&BufferDescriptor {
         label: Some("solarik_nrc_constants"),
         size: size_of::<nrc_wgpu::NrcConstants>() as u64,
@@ -320,6 +644,8 @@ pub fn init_nrc(
                 storage_buffer_sized(false, None),
                 // 6 the answers
                 storage_buffer_read_only_sized(false, None),
+                // 7 the specular clamp's bounds (Solarik's own, a word a pixel)
+                storage_buffer_sized(false, None),
             ),
         ),
     );
@@ -329,6 +655,17 @@ pub fn init_nrc(
     let tile_candidates = env_or("SOLARIK_NRC_TILE_CANDIDATES", 32u32).clamp(1, 128);
     let specular = env_or("SOLARIK_NRC_SPECULAR", 1u32) != 0;
     let drop_cache_gi = specular && env_or("SOLARIK_NRC_DROP_CACHE_GI", 0u32) != 0;
+    let warmup_from_configure = env_or("SOLARIK_NRC_WARMUP_FROM_CONFIGURE", 0u32) != 0;
+    // (k under 1 would make the band's ends cross; 255 is what 8.8 holds;
+    // 1.5 the default, measured against a light switched off, see
+    // NrcState::clamp; 0 off, the old)
+    let clamp = env_or("SOLARIK_NRC_CLAMP", 1.5f32);
+    let clamp = if clamp.is_finite() && clamp > 0.0 { clamp.clamp(1.0, 255.0) } else { 0.0 };
+    let on_scene_change = SceneChange::from_env();
+    let boost_frames = env_or("SOLARIK_NRC_BOOST_FRAMES", 0u32);
+    let boost_iterations = env_or("SOLARIK_NRC_BOOST_ITERATIONS", 4u32).clamp(1, 4);
+    let boost_learning_rate = env_or("SOLARIK_NRC_BOOST_LEARNING_RATE", 1e-2f32);
+    let boost_attenuation = env_or("SOLARIK_NRC_BOOST_ATTENUATION", 1.0f32);
     let frame_settings = FrameSettings {
         // (the shaders hand NRC exposed radiance, which averages 0.1 to 1)
         max_expected_average_radiance_value: 1.0,
@@ -360,16 +697,52 @@ pub fn init_nrc(
     );
     info!(
         target: "nrc",
-        "NRC initialized from {} (warm-up {warmup_frames} frames; specular query {}, the cache's GI pass {} after the warm-up)",
+        "NRC initialized from {} (warm-up {warmup_frames} {} frames; specular query {}, the cache's GI pass {} after the warm-up; answer clamp {})",
         dir.0.display(),
+        if warmup_from_configure { "configured" } else { "trained" },
         if specular { "on" } else { "off" },
         if drop_cache_gi { "dropped" } else { "kept" },
+        if clamp > 0.0 {
+            format!(
+                "within {clamp} times the cache cell{}: the network follows a sudden change of light about a second late and then swings past it, the cell within a few updates; SOLARIK_NRC_CLAMP=0 off, the old",
+                if specular { ", the GI's and the specular query's" } else { "" },
+            )
+        } else {
+            "off".to_owned()
+        },
+    );
+    info!(
+        target: "nrc",
+        "NRC on a scene change: {}{}; boosted training {}",
+        on_scene_change.name(),
+        match on_scene_change {
+            SceneChange::Reset => " (the default)",
+            SceneChange::Keep => " (the old)",
+            SceneChange::Fallback => "",
+        },
+        if boost_frames > 0 {
+            format!("for {boost_frames} trained frames ({boost_iterations} iterations, learning rate {boost_learning_rate}, self-training attenuation {boost_attenuation})")
+        } else {
+            "off".to_owned()
+        },
     );
     commands.insert_resource(NrcState {
         _nrc: nrc,
         context,
         settings: None,
         configured_frame: None,
+        trained_frames: 0,
+        warmup_from_configure,
+        clamp,
+        specular_bounds: None,
+        seen_generation: None,
+        on_scene_change,
+        boost_frames,
+        boost_left: 0,
+        boost_iterations,
+        boost_learning_rate,
+        boost_attenuation,
+        was_warm: false,
         view: None,
         constants,
         counters,
@@ -386,7 +759,12 @@ pub fn init_nrc(
         recorded_this_frame: false,
         disabled: false,
         warned_views: false,
-        warned_bounds: false,
+        off_for_bounds: false,
+        reset_untrained: false,
+        enabled: None,
+        off_for_switch: false,
+        hold_for_pipelines: false,
+        availability,
     });
 }
 
@@ -404,6 +782,7 @@ pub fn prepare_nrc(
     state: Option<ResMut<NrcState>>,
     views: Query<(Entity, &SolarikLightingResources), With<SolarikLighting>>,
     bounds: Option<Res<SolarikNrcSceneBounds>>,
+    enabled: Option<Res<SolarikNrcEnabled>>,
     frame_count: Res<FrameCount>,
     pipeline_cache: Res<PipelineCache>,
     render_device: Res<RenderDevice>,
@@ -413,6 +792,58 @@ pub fn prepare_nrc(
     };
     if state.disabled {
         return;
+    }
+
+    // Switched on or off (SolarikNrcEnabled; absent, on). Off: the state of
+    // no usable bounds below, NRC's passes skipped (NrcFrame::prepare's Off
+    // without a bind group), and the context replaced by a fresh one, so
+    // the buffers and the network are freed and switching on again starts
+    // from an untrained network.
+    let enabled = enabled.is_none_or(|e| e.0);
+    if state.enabled.is_none() {
+        // (the first frame: asked for at start-up, the lighting waits for
+        // the pipelines as for its own)
+        state.hold_for_pipelines = enabled;
+        info!(target: "nrc", "NRC {} at start-up (SolarikNrcEnabled)", if enabled { "on" } else { "off" });
+    }
+    state.enabled = Some(enabled);
+    if !enabled {
+        state.hold_for_pipelines = false;
+        if !state.off_for_switch {
+            state.off_for_switch = true;
+            let configured = state.settings.is_some();
+            info!(
+                target: "nrc",
+                "NRC off at frame {}: switched off; the world cache serves{}",
+                frame_count.0,
+                if configured { ", the context freed" } else { "" },
+            );
+            if configured {
+                // (the old context waits for the GPU and is destroyed with
+                // its buffers as it is dropped)
+                state.bind_group = None;
+                state.specular_bounds = None;
+                match NrcContext::new(&state._nrc, render_device.wgpu_device()) {
+                    Ok(context) => state.context = context,
+                    Err(e) => {
+                        state.fail("creating a new context", &e);
+                        return;
+                    }
+                }
+                state.settings = None;
+                state.configured_frame = None;
+                state.trained_frames = 0;
+                state.reset_untrained = false;
+                state.boost_left = 0;
+                state.was_warm = false;
+            }
+        }
+        state.bind_group = None;
+        state.seen_generation = None;
+        return;
+    }
+    if core::mem::take(&mut state.off_for_switch) {
+        info!(target: "nrc", "NRC on at frame {}: switched on; configuring a new context (untrained, the warm-up again)", frame_count.0);
     }
     // One view only: the one configured, while it lasts, else the first.
     if views.iter().count() > 1 && !state.warned_views {
@@ -431,16 +862,39 @@ pub fn prepare_nrc(
         return;
     }
 
-    let (bounds_min, bounds_max) = match bounds {
-        Some(b) => (b.min.to_array(), b.max.to_array()),
-        None => {
-            if !state.warned_bounds {
-                warn!(target: "nrc", "no SolarikNrcSceneBounds; NRC assumes ±1000 m");
-                state.warned_bounds = true;
-            }
-            ([-1000.0; 3], [1000.0; 3])
+    // No usable scene (no bounds, or bounds that are not a finite box with
+    // room inside: a level with no structure, the main menu's, folded its
+    // BSPs' bounds into infinities and NRC was configured over them): NRC
+    // off, the view on the world cache (NrcFrame::prepare's Off without a
+    // bind group), until bounds come; the next configure then resets, as
+    // new bounds do, and the generation seen is forgotten.
+    let bounds = bounds.as_deref().copied();
+    let Some(bounds) = bounds.filter(|b| usable_bounds(b.min, b.max)) else {
+        if !state.off_for_bounds {
+            info!(
+                target: "nrc",
+                "NRC off at frame {}: {}; the world cache serves until the application sets them",
+                frame_count.0,
+                match bounds {
+                    Some(b) => format!("the scene bounds {:?}..{:?} are not a finite box", b.min, b.max),
+                    None => "no SolarikNrcSceneBounds".to_owned(),
+                },
+            );
+            state.off_for_bounds = true;
         }
+        state.bind_group = None;
+        state.seen_generation = None;
+        return;
     };
+    // (bounds after none: the bind group is gone, so the configure below
+    // runs this frame; with a reset if the context was configured before)
+    let returned = core::mem::take(&mut state.off_for_bounds);
+    if returned {
+        info!(target: "nrc", "NRC: scene bounds {:?}..{:?} at frame {}; configuring", bounds.min, bounds.max, frame_count.0);
+    }
+    let reset_after_off = returned && state.settings.is_some();
+    let generation = bounds.generation;
+    let (bounds_min, bounds_max) = (bounds.min.to_array(), bounds.max.to_array());
     let frame_dimensions = view_size.to_array();
     let training_dimensions = match nrc_wgpu::compute_ideal_training_dimensions(frame_dimensions, 0, 0.0)
     {
@@ -472,11 +926,54 @@ pub fn prepare_nrc(
     let unchanged = state.settings.is_some_and(|last| {
         ContextSettings { request_reset: false, ..last } == wanted
     });
-    if unchanged && state.view == Some(view) && state.bind_group.is_some() {
+    // The scene inside the bounds replaced (SolarikNrcSceneBounds::
+    // generation; not the first configure, and not with new bounds, whose
+    // reset below covers it): SOLARIK_NRC_ON_SCENE_CHANGE's. Read before the
+    // early return, so unchanged settings don't swallow it.
+    let scene_changed = state.settings.is_some()
+        && state.seen_generation.is_some_and(|seen| seen != generation)
+        && !bounds_changed;
+    // (absorbed: a change that comes after a reset and before any training
+    // frame since it finds a network that has learnt nothing of the old
+    // scene; a10's load reset it for the new bounds and the game's first BSP
+    // on the new map came a frame later as a switch, resetting again. A
+    // switch once training has run still acts)
+    let absorbed = scene_changed && state.reset_untrained && state.trained_frames == 0;
+    if absorbed {
+        info!(
+            target: "nrc",
+            "NRC: the scene changed (generation {generation}) at frame {} before any training since the reset; nothing to undo",
+            frame_count.0,
+        );
+    }
+    let mut reset_for_scene = false;
+    if scene_changed && !absorbed {
+        info!(
+            target: "nrc",
+            "NRC: the scene changed (generation {generation}) at frame {}: {}",
+            frame_count.0,
+            state.on_scene_change.name(),
+        );
+        state.boost_left = state.boost_frames;
+        match state.on_scene_change {
+            SceneChange::Keep => {}
+            SceneChange::Fallback => {
+                state.trained_frames = 0;
+                state.configured_frame = Some(frame_count.0);
+            }
+            SceneChange::Reset => reset_for_scene = true,
+        }
+    }
+    state.seen_generation = Some(generation);
+    if unchanged && state.view == Some(view) && state.bind_group.is_some() && !reset_for_scene {
         return;
     }
-    // (a new level: what the network learnt describes the old one)
-    wanted.request_reset = bounds_changed;
+    // (a new level: what the network learnt describes the old one; or
+    // SOLARIK_NRC_ON_SCENE_CHANGE=reset's new scene; or bounds again after
+    // none)
+    wanted.request_reset = bounds_changed || reset_for_scene || reset_after_off;
+    // (a first configure's network is as new as a reset one)
+    let untrained = wanted.request_reset || state.settings.is_none();
     if let Err(e) = state.context.configure(&wanted) {
         state.fail("Configure", &e);
         return;
@@ -496,11 +993,25 @@ pub fn prepare_nrc(
         ];
         if let Some(missing) = wanted_buffers.into_iter().find(|&i| buffers.get(i).is_none()) {
             error!(target: "nrc", "NRC is off for this session: no {missing:?} buffer after Configure");
-            state.disabled = true;
+            state.disable();
             return;
         }
         let buffer = |i| &buffers.get(i).expect("checked above").buffer;
-        render_device.create_bind_group(
+        // (the specular clamp's bounds: a word a pixel of the frame, written
+        // by the specular query pass and read by the resolve; one word when
+        // either is off, nothing then writes or reads it)
+        let bound_words = if state.specular && state.clamp > 0.0 {
+            u64::from(frame_dimensions[0]) * u64::from(frame_dimensions[1])
+        } else {
+            1
+        };
+        let specular_bounds = render_device.create_buffer(&BufferDescriptor {
+            label: Some("solarik_nrc_specular_bounds"),
+            size: bound_words * 4,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let bind_group = render_device.create_bind_group(
             "solarik_nrc_bind_group",
             &pipeline_cache.get_bind_group_layout(&state.bind_group_layout),
             &BindGroupEntries::sequential((
@@ -511,9 +1022,13 @@ pub fn prepare_nrc(
                 buffer(BufferIdx::QueryRadianceParams).as_entire_binding(),
                 state.counters.as_entire_binding(),
                 buffer(BufferIdx::QueryRadiance).as_entire_binding(),
+                specular_bounds.as_entire_binding(),
             )),
-        )
+        );
+        (bind_group, specular_bounds)
     };
+    let (bind_group, specular_bounds) = bind_group;
+    state.specular_bounds = Some(specular_bounds);
     info!(
         target: "nrc",
         "NRC configured: {}x{} frame, {}x{} training, bounds {bounds_min:?}..{bounds_max:?}{}, {:.1} MB",
@@ -528,7 +1043,16 @@ pub fn prepare_nrc(
     state.settings = Some(wanted);
     state.training_dimensions = training_dimensions;
     state.configured_frame = Some(frame_count.0);
+    state.trained_frames = 0;
+    state.reset_untrained = untrained;
+    state.boost_left = state.boost_frames;
     state.view = Some(view);
+}
+
+/// Whether scene bounds are a box NRC's position encoding can span: every
+/// component finite and the box not empty or inverted.
+fn usable_bounds(min: Vec3, max: Vec3) -> bool {
+    min.is_finite() && max.is_finite() && min.cmplt(max).all()
 }
 
 /// `EndFrame`, after the frame's command buffers were submitted.
@@ -554,13 +1078,17 @@ pub(crate) fn pipelines_pending(
     let (Some(ids), Some(state)) = (ids, state) else {
         return false;
     };
-    !state.disabled
-        && ids.all().any(|id| {
-            matches!(
-                cache.get_compute_pipeline_state(id),
-                CachedPipelineState::Queued | CachedPipelineState::Creating(_)
-            )
-        })
+    !state.disabled && state.hold_for_pipelines && any_pending(ids, cache)
+}
+
+/// Whether any of NRC's pipelines is still compiling.
+fn any_pending(ids: &NrcPipelineIds, cache: &PipelineCache) -> bool {
+    ids.all().any(|id| {
+        matches!(
+            cache.get_compute_pipeline_state(id),
+            CachedPipelineState::Queued | CachedPipelineState::Creating(_)
+        )
+    })
 }
 
 /// What the lighting node needs for an NRC frame.
@@ -643,12 +1171,13 @@ impl<'a> NrcFrame<'a> {
                 specular_reuse_psr,
             });
         }
-        if pipelines_pending(Some(ids), Some(&state), cache) {
-            return NrcReadiness::Pending;
+        // (compiling: the frame waits while NRC was asked for at start-up,
+        // else the world cache serves until they are done)
+        if any_pending(ids, cache) {
+            return if state.hold_for_pipelines { NrcReadiness::Pending } else { NrcReadiness::Off };
         }
         error!(target: "nrc", "NRC is off for this session: its pipelines failed to compile (the log above says why)");
-        state.disabled = true;
-        state.bind_group = None;
+        state.disable();
         NrcReadiness::Off
     }
 
@@ -713,10 +1242,21 @@ impl<'a> NrcFrame<'a> {
             label: Some("solarik_nrc_begin_frame"),
         });
         let warm = state.warm(frame);
-        let frame_settings = FrameSettings {
+        if warm && !state.was_warm {
+            info!(target: "nrc", "NRC warm at frame {frame} ({} trained frames since the configure or scene change)", state.trained_frames);
+        }
+        state.was_warm = warm;
+        let mut frame_settings = FrameSettings {
             train_the_cache: !(state.freeze_after_warmup && warm),
             ..state.frame_settings
         };
+        // (SOLARIK_NRC_BOOST_FRAMES: NVIDIA's undamped training for a while
+        // after a configure or a scene change, to learn the new scene faster)
+        if state.boost_left > 0 {
+            frame_settings.num_training_iterations = state.boost_iterations;
+            frame_settings.learning_rate = state.boost_learning_rate;
+            frame_settings.self_training_attenuation = state.boost_attenuation;
+        }
         if let Err(e) = state.context.begin_frame(&mut encoder, &frame_settings) {
             state.fail("BeginFrame", &e);
             return false;
@@ -733,8 +1273,9 @@ impl<'a> NrcFrame<'a> {
         };
         // pad0: whether the GI uses NRC's answers yet (else the world cache)
         constants.pad[0] = u32::from(warm);
-        // pad1: light samples at each training vertex
-        constants.pad[1] = state.light_samples;
+        // pad1: light samples at each training vertex (low 16 bits) and
+        // SOLARIK_NRC_CLAMP's k (high 16, 8.8 fixed point; 0 off)
+        constants.pad[1] = state.pad1();
         // pad2: tile candidates at each training vertex's light sample
         constants.pad[2] = state.tile_candidates;
         render_queue.write_buffer(&state.constants, 0, bytemuck::bytes_of(&constants));
@@ -793,6 +1334,26 @@ impl<'a> NrcFrame<'a> {
             return false;
         }
         ctx.add_command_buffer(encoder.finish());
+        // (the warm-up counts trained frames; the next begin_frame reads it)
+        state.trained_frames = state.trained_frames.saturating_add(1);
+        state.boost_left = state.boost_left.saturating_sub(1);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_bounds_must_be_a_finite_box() {
+        assert!(usable_bounds(Vec3::new(-10.0, -2.0, -5.0), Vec3::new(10.0, 2.0, 5.0)));
+        // (the main menu's: no structure, its fold left at infinities)
+        assert!(!usable_bounds(Vec3::NEG_INFINITY, Vec3::INFINITY));
+        assert!(!usable_bounds(Vec3::INFINITY, Vec3::NEG_INFINITY));
+        assert!(!usable_bounds(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::ONE));
+        // (empty or inverted on any axis)
+        assert!(!usable_bounds(Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0)));
+        assert!(!usable_bounds(Vec3::ONE, Vec3::ZERO));
     }
 }

@@ -561,8 +561,18 @@ active) with a little look up and down, and holds jump (the handbrake) for
 half a second every ten (a vehicle seen to jump ahead of its chase camera,
 port/linux/game/bevy_bridge.c's interpolation trace); "throw" stands still, throwing a grenade every four
 seconds (the effects' light, in the viewer), "throw:<seconds>" from that
-many seconds in (a level's grenades kept for a place a test teleports to) */
+many seconds in (a level's grenades kept for a place a test teleports to);
+"fire:<from>,<to>[,<period>,<held>]" stands still, neither moving nor
+turning, and holds the primary trigger from game tick <from> to <to>, for
+<held> ticks of every <period> when those are given (bursts), throughout
+when not (a weapon's firing light, in the viewer: ticks, not seconds, so the
+firing falls at the same point of the game in every run, after the hold the
+viewer keeps a level's start at tick 0) */
 static int test_input_holding_action;
+
+/* (the game's clock, port/linux/src/d3d8_gl.c declaring it so too) */
+unsigned char game_time_initialized(void);
+long game_time_get(void);
 static Uint64 test_input_holding_action_since;
 
 /* the automated tests (port/linux/game/network_test.c): the scripted player
@@ -584,6 +594,8 @@ static void test_input_gamepad(XINPUT_GAMEPAD *pad)
 	static int driving;
 	static int throwing;
 	static double throwing_from;
+	static int firing;
+	static long firing_from, firing_to, firing_period, firing_held;
 	double t;
 
 	if (!checked)
@@ -605,6 +617,18 @@ static void test_input_gamepad(XINPUT_GAMEPAD *pad)
 			seed = 0;
 			throwing = 1;
 			throwing_from = atof(setting + 6);
+		}
+		else if (!strncmp(setting, "fire:", 5))
+		{
+			int read = sscanf(setting + 5, "%ld,%ld,%ld,%ld", &firing_from, &firing_to, &firing_period, &firing_held);
+
+			if (read >= 2)
+			{
+				seed = 0;
+				firing = 1;
+				if (read < 4 || firing_period <= 0 || firing_held <= 0)
+					firing_period = firing_held = 0;
+			}
 		}
 		else if (!strncmp(setting, "look:", 5))
 		{
@@ -629,6 +653,20 @@ static void test_input_gamepad(XINPUT_GAMEPAD *pad)
 		/* (standing still, the button held from a second on) */
 		if (SDL_GetTicks() - test_input_holding_action_since >= 1000)
 			pad->bAnalogButtons[XINPUT_GAMEPAD_X] = 255;
+		return;
+	}
+	if (firing)
+	{
+		/* (still: no stick of the player's or the viewer's own moves it) */
+		pad->sThumbLX = pad->sThumbLY = pad->sThumbRX = pad->sThumbRY = 0;
+		if (game_time_initialized())
+		{
+			long tick = game_time_get();
+
+			if (tick >= firing_from && tick < firing_to &&
+				(!firing_period || (tick - firing_from) % firing_period < firing_held))
+				pad->bAnalogButtons[XINPUT_GAMEPAD_RIGHT_TRIGGER] = 255;
+		}
 		return;
 	}
 	t = (double)SDL_GetTicks() / 1000.0 + seed * 1.7;

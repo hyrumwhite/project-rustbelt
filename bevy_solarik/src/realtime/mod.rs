@@ -42,7 +42,10 @@ pub use node::solarik_lighting;
 use tracing::warn;
 
 #[cfg(feature = "nrc")]
-pub use nrc::{NrcState, NrcSupported, SolarikNrcInitPlugin, SolarikNrcSceneBounds};
+pub use nrc::{
+    NrcAvailability, NrcState, NrcStatus, NrcSupported, SolarikNrcAvailability, SolarikNrcEnabled, SolarikNrcInitPlugin,
+    SolarikNrcSceneBounds,
+};
 
 /// Raytraced direct and indirect lighting.
 ///
@@ -81,9 +84,10 @@ impl Plugin for SolarikLightingPlugin {
             load_shader_library!(app, "nrc.wesl");
             load_shader_library!(app, "nrc_query.wesl");
             embedded_asset!(app, "nrc_training.wesl");
-            app.add_plugins(bevy_render::extract_resource::ExtractResourcePlugin::<
-                SolarikNrcSceneBounds,
-            >::default());
+            app.add_plugins((
+                bevy_render::extract_resource::ExtractResourcePlugin::<SolarikNrcSceneBounds>::default(),
+                bevy_render::extract_resource::ExtractResourcePlugin::<SolarikNrcEnabled>::default(),
+            ));
         }
 
         app.insert_resource(DefaultOpaqueRendererMethod::deferred());
@@ -114,7 +118,8 @@ impl Plugin for SolarikLightingPlugin {
                 )
                 .add_systems(
                     Render,
-                    nrc::prepare_nrc
+                    (nrc::prepare_nrc, node::queue_nrc_pipelines)
+                        .chain()
                         .in_set(RenderSystems::PrepareResources)
                         .after(prepare_solari_lighting_resources),
                 )

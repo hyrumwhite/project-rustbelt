@@ -1038,6 +1038,81 @@ void rasterizer_transparent_geometry_group_draw__internal(
 	return;
 }
 
+/* port: whether bevy-rt-test's viewer draws this group in the game's place
+(game.bevy_bridge_viewer_glass, game.bevy_bridge_viewer_transparent): the
+draw loop below skips those */
+boolean rasterizer_transparent_geometry_group_viewer_drawn(
+	struct transparent_geometry_group const *group)
+{
+	if (!group->shader ||
+		group->effect_type != _render_model_effect_type_none ||
+		TEST_FLAG(group->geometry_flags, _rasterizer_geometry_no_zbuffer_bit))
+		return FALSE;
+
+	switch (group->shader->base.type)
+	{
+		case _shader_type_transparent_water:
+		case _shader_type_transparent_glass:
+			return bevy_bridge_viewer_draws_glass();
+		case _shader_type_transparent_chicago:
+		case _shader_type_transparent_generic:
+		case _shader_type_transparent_meter:
+		case _shader_type_transparent_plasma:
+			return bevy_bridge_viewer_draws_transparent();
+		default:
+			return FALSE;
+	}
+}
+
+/* port: a group's depth alone, as Cortana's pass before her surfaces
+writes hers (rasterizer_transparent_geometry_group_draw): see
+rasterizer_transparent_geometry_first_person_depth */
+void rasterizer_transparent_geometry_group_draw_depth(
+	struct transparent_geometry_group const *group)
+{
+	struct render_skinning skinning;
+
+	if (group->node_matrices && group->node_matrix_count)
+	{
+		skinning.node_matrix_count = group->node_matrix_count;
+		skinning.node_matrices = group->node_matrices;
+	}
+	else
+	{
+		skinning.node_matrix_count = 1;
+		skinning.node_matrices = global_identity4x3;
+	}
+	rasterizer_set_model_skinning(&skinning);
+
+	rasterizer_set_vertex_shader_permutation(
+		13,
+		rasterizer_transparent_geometry_get_primary_vertex_type(group),
+		0);
+
+	SetRenderStateSmart(D3DRS_CULLMODE, D3DCULL_NONE);
+	SetRenderStateSmart(D3DRS_COLORWRITEENABLE, 0);
+	SetRenderStateSmart(D3DRS_ALPHABLENDENABLE, FALSE);
+	SetRenderStateSmart(D3DRS_ALPHATESTENABLE, FALSE);
+	SetRenderStateSmart(D3DRS_ZENABLE, TRUE);
+	SetRenderStateSmart(D3DRS_ZWRITEENABLE, TRUE);
+	SetRenderStateSmart(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+	IDirect3DDevice8_SetRenderState(
+		global_d3d_device,
+		D3DRS_ZBIAS,
+		0);
+
+	csmemset(&pixel_shader, 0, sizeof(pixel_shader));
+	pixel_shader.combiner_count = 1;
+	rasterizer_set_pixel_shader(&pixel_shader);
+
+	rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
+
+	SetRenderStateSmart(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
+	SetRenderStateSmart(D3DRS_ZWRITEENABLE, FALSE);
+
+	return;
+}
+
 real_vector4d *subtract_vectors4d(
 	real_vector4d const *a,
 	real_vector4d const *b,

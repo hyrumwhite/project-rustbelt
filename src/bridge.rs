@@ -210,17 +210,22 @@ pub struct BridgePlugin;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ReadFrame;
 
+/// `sync_objects`, which takes the frame's fog ([`GameFog`]) among the rest.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SyncObjects;
+
 impl Plugin for BridgePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<BridgeObjects>()
             .init_resource::<CameraSky>()
+            .init_resource::<GameFog>()
             .init_resource::<DrawnBsp>()
             .init_resource::<LightsInSolid>()
             .init_resource::<FollowGame>()
             .init_resource::<ForwardInput>()
             .add_systems(First, read_frame.in_set(ReadFrame))
             .add_systems(PreUpdate, (grab_cursor, forward_input, forward_gamepads).chain().after(bevy::input::InputSystems))
-            .add_systems(Update, (toggle_follow, sync_objects, sync_camera, sync_active_bsp, sync_breakable_surfaces).chain())
+            .add_systems(Update, (toggle_follow, sync_objects.in_set(SyncObjects), sync_camera, sync_active_bsp, sync_breakable_surfaces).chain())
             .add_systems(Update, poll_texture_bakes.after(sync_objects))
             .add_systems(Update, crate::level::follow_reflected_glows.after(sync_objects).after(crate::level::animate_transparent))
             .add_systems(Startup, spawn_game_banner)
@@ -511,13 +516,13 @@ fn sync_objects(
     mut images: ResMut<Assets<Image>>,
     mut inverse_bindposes: ResMut<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
     neutral_detail: Res<NeutralDetail>,
-    (recolourable, mut animated, children, follow, mut visibility_data, mut camera_sky, mut drawn_bsp, mut drawn_rule, mut lights_in_solid, mut deformable, mut pearl_coats, mut glass_grime, mut plain_coats, mut skin_jobs, mut ray_marks, masks): (
+    (recolourable, mut animated, children, follow, mut visibility_data, (mut camera_sky, mut game_fog), mut drawn_bsp, mut drawn_rule, mut lights_in_solid, mut deformable, mut pearl_coats, mut glass_grime, mut plain_coats, mut skin_jobs, mut ray_marks, masks): (
         Query<(Entity, &crate::level::Recolourable)>,
         Query<&mut crate::level::AnimatedSelfIllumination>,
         Query<&Children>,
         Res<FollowGame>,
         Local<Option<(String, Vec<Option<ClusterVisibility>>)>>,
-        ResMut<CameraSky>,
+        (ResMut<CameraSky>, ResMut<GameFog>),
         ResMut<DrawnBsp>,
         Local<DrawnBspRule>,
         ResMut<LightsInSolid>,
@@ -606,7 +611,14 @@ fn sync_objects(
     // to the fog's maximum distance and draws only fog there, as the fog
     // pass does (halo_fog.wesl); the sky drawn under that fog showed through
     // its filtered edge round every leaf against it, in blue: c10's swamps)
-    let fogged_out = snapshot.fog.as_ref().is_some_and(|fog| fog.atmospheric_maximum_density >= 1.0 && fog.atmospheric_maximum_distance > 0.0);
+    // (the fog taken: the game's, or with its camera in solid the one seen
+    // last from a cluster, GameFog)
+    let camera_in_solid = match (active_visibility, snapshot.camera) {
+        (Some(_), Some(_)) if follow.0 => Some(camera_cluster < 0),
+        _ => None,
+    };
+    game_fog.take(&builder.stats.map_name, snapshot.frame_index, snapshot.fog, camera_in_solid);
+    let fogged_out = game_fog.fog.as_ref().is_some_and(|fog| fog.atmospheric_maximum_density >= 1.0 && fog.atmospheric_maximum_distance > 0.0);
     if camera_sky.none != (skyless || fogged_out) {
         camera_sky.none = skyless || fogged_out;
     }
@@ -1093,6 +1105,85 @@ pub struct CameraSky {
     pub clear: bool,
 }
 
+/// The atmospheric fog the viewer takes for a frame (`sync_objects`; read by
+/// `crate::fog::follow_fog` and for [`CameraSky::none`]): the game's, but
+/// while the game's camera stands in the active BSP's solid, outside all of
+/// its clusters, the one last seen with the camera in a cluster of this map.
+///
+/// There the game's sky and fog rest on a stale leaf: its
+/// `structure_visibility_find_camera` keeps the last leaf it found when the
+/// camera's point is in no leaf, an index into whatever BSP that was. a10's
+/// first cut to the bridge (tick 1307) puts the cutscene's camera behind the
+/// bridge's back wall, in the solid of every BSP, for about 60 ticks; the
+/// leaf kept was a10_space's, read as a leaf of a10b with no sky, so the
+/// game drew no sky and took the interior's fog, black and opaque at 120
+/// world units: the viewer's fog pass painted the sky dome and the skybox
+/// black behind the windows and the rays' fog took the sky's light from the
+/// room, until the camera moved into the bridge's cluster (sky 0, the fog
+/// with no density) two seconds later. `HALO_RT_SOLID_CAMERA_FOG=0` takes the
+/// game's fog there too, the old.
+#[derive(Resource, Default)]
+pub struct GameFog {
+    /// The frame (`frame_index`) the fog below is for; another frame's, the
+    /// snapshot's own fog is taken.
+    pub frame_index: u32,
+    pub fog: Option<halo_bridge::Fog>,
+    /// The fog last seen with the camera in a cluster, and the map it was on.
+    last_in_cluster: Option<(String, Option<halo_bridge::Fog>)>,
+    /// The camera was in solid at the last frame (logged at each change).
+    in_solid: bool,
+}
+
+impl GameFog {
+    /// The fog for `snapshot`: [`GameFog::fog`] when it was taken for this
+    /// frame, else the game's.
+    pub fn for_snapshot(this: Option<&Self>, snapshot: &Snapshot) -> Option<halo_bridge::Fog> {
+        match this {
+            Some(this) if this.frame_index == snapshot.frame_index => this.fog,
+            _ => snapshot.fog,
+        }
+    }
+
+    /// Takes the frame's fog: `camera_in_solid` is whether the game's camera
+    /// is outside every cluster of the active BSP (None: not known, the
+    /// camera not followed or no visibility data).
+    fn take(&mut self, map: &str, frame_index: u32, game_fog: Option<halo_bridge::Fog>, camera_in_solid: Option<bool>) {
+        let held = self
+            .last_in_cluster
+            .as_ref()
+            .filter(|(last_map, _)| last_map.eq_ignore_ascii_case(map))
+            .map(|(_, fog)| *fog);
+        let in_solid = camera_in_solid == Some(true) && solid_camera_fog_held();
+        self.fog = match (in_solid, held) {
+            (true, Some(held)) => held,
+            _ => game_fog,
+        };
+        if camera_in_solid == Some(false) {
+            self.last_in_cluster = Some((map.to_string(), game_fog));
+        }
+        if in_solid != self.in_solid {
+            if in_solid {
+                info!(
+                    "the game's camera is in the BSP's solid: {}",
+                    if held.is_some() { "the fog last seen from a cluster held (HALO_RT_SOLID_CAMERA_FOG=0 the game's)" } else { "no fog seen from a cluster on this map yet, the game's taken" }
+                );
+            } else {
+                info!("the game's camera is in a cluster again: the game's fog");
+            }
+            self.in_solid = in_solid;
+        }
+        self.frame_index = frame_index;
+    }
+}
+
+/// `HALO_RT_SOLID_CAMERA_FOG=0`: the game's fog taken with its camera in
+/// solid too, the old (see [`GameFog`]). Read once.
+fn solid_camera_fog_held() -> bool {
+    static HELD: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("HALO_RT_SOLID_CAMERA_FOG").map_or(true, |v| v.trim() != "0"));
+    *HELD
+}
+
 /// The game's lights (by definition and object) in the solid of the BSP
 /// drawn, 0.1 world units round them too: another BSP's, in a room of its
 /// that overlaps this one's; left out (`crate::lights`).
@@ -1151,11 +1242,23 @@ fn sync_active_bsp(
     drawn_bsp: Res<DrawnBsp>,
     mut visibility: Query<&mut Visibility>,
     fixtures: Query<(Entity, &crate::level::OnBsps)>,
-    (mut shown, mut game_bsp): (Local<Option<usize>>, Local<Option<i32>>),
+    (mut shown, mut game_bsp, mut map): (Local<Option<usize>>, Local<Option<i32>>, Local<String>),
     mut reset: ResMut<crate::ResetHistory>,
+    mut commands: Commands,
 ) {
     let Some(snapshot) = &link.latest else { return };
     let builder = &level.builder;
+    // (a new level: the BSP remembered was the old map's, so the first one
+    // seen on this map is no switch; the level change resets the history
+    // and NRC itself. Remembered across, a10's first BSP after the menu's
+    // or another map's read as one, and NRC was reset a second time a frame
+    // after the level's own; before the check of the BSPs' count, so a map
+    // of one BSP between two loads of a level forgets it too)
+    if !builder.stats.map_name.eq_ignore_ascii_case(&map) {
+        *shown = None;
+        *game_bsp = None;
+        *map = builder.stats.map_name.clone();
+    }
     if builder.bsp_roots.len() < 2 || snapshot.structure_bsp_index < 0 {
         return;
     }
@@ -1174,9 +1277,26 @@ fn sync_active_bsp(
     // the game switches; not for a room both BSPs hold, which the camera
     // walks in and out of)
     if *game_bsp != Some(snapshot.structure_bsp_index) {
-        reset.0 |= game_bsp.is_some();
+        if game_bsp.is_some() {
+            reset.0 = true;
+            // (and NRC's network learnt the old BSP: SOLARIK_NRC_ON_SCENE_CHANGE)
+            crate::level::nrc_scene_changed(&mut commands);
+        }
         *game_bsp = Some(snapshot.structure_bsp_index);
     }
+    show_bsp(active, &builder.bsp_roots, &mut visibility, &fixtures);
+}
+
+/// Shows BSP `active`'s root and the placed objects of it (their
+/// [`crate::level::OnBsps`]), and hides the other BSPs' and their objects:
+/// a game's switch of BSP ([`sync_active_bsp`]) and the level viewer's
+/// `HALO_RT_TEST_BSP`.
+pub(crate) fn show_bsp(
+    active: usize,
+    bsp_roots: &[(usize, Entity)],
+    visibility: &mut Query<&mut Visibility>,
+    fixtures: &Query<(Entity, &crate::level::OnBsps)>,
+) {
     let mut show = |entity: Entity, shown: bool| {
         if let Ok(mut v) = visibility.get_mut(entity) {
             let wanted = if shown { Visibility::Inherited } else { Visibility::Hidden };
@@ -1185,10 +1305,10 @@ fn sync_active_bsp(
             }
         }
     };
-    for &(index, root) in &builder.bsp_roots {
+    for &(index, root) in bsp_roots {
         show(root, index == active);
     }
-    for (entity, bsps) in &fixtures {
+    for (entity, bsps) in fixtures {
         show(entity, active < 32 && bsps.0 & (1 << active) != 0);
     }
 }
@@ -1564,4 +1684,35 @@ fn scancode(key: KeyCode) -> Option<u32> {
         ControlRight => 228, ShiftRight => 229, AltRight => 230, SuperRight => 231,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fog(density: f32) -> Option<halo_bridge::Fog> {
+        Some(halo_bridge::Fog { atmospheric_maximum_density: density, atmospheric_maximum_distance: 120.0, ..Default::default() })
+    }
+
+    #[test]
+    fn solid_camera_holds_the_cluster_fog() {
+        let mut taken = GameFog::default();
+        // (no fog seen from a cluster yet: the game's)
+        taken.take("a10", 1, fog(1.0), Some(true));
+        assert_eq!(taken.fog, fog(1.0));
+        taken.take("a10", 2, fog(0.0), Some(false));
+        assert_eq!(taken.fog, fog(0.0));
+        // (in solid, the game's fog from a stale leaf: the cluster's held)
+        taken.take("a10", 3, fog(1.0), Some(true));
+        assert_eq!(taken.fog, fog(0.0));
+        assert_eq!(taken.frame_index, 3);
+        // (not known: the game's)
+        taken.take("a10", 4, fog(1.0), None);
+        assert_eq!(taken.fog, fog(1.0));
+        // (another map's fog is not held)
+        taken.take("b30", 5, fog(0.5), Some(true));
+        assert_eq!(taken.fog, fog(0.5));
+        taken.take("a10", 6, fog(1.0), Some(false));
+        assert_eq!(taken.fog, fog(1.0));
+    }
 }

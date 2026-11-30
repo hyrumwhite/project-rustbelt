@@ -12,6 +12,9 @@ import bevy_render::maths::orthonormalize;
 import bevy_solarik::scene::raytracing_scene_bindings::sky_light;
 import bevy_solarik::scene::raytracing_scene_bindings::directional_light_transmittance;
 import bevy_solarik::scene::raytracing_scene_bindings::trace_transmission_ray;
+import bevy_solarik::scene::raytracing_scene_bindings::trace_transmission_ray_from;
+import bevy_solarik::scene::raytracing_scene_bindings::SURFACE_RAY_T_MIN;
+import bevy_solarik::scene::raytracing_scene_bindings::HIT_RAY_T_MIN;
 import bevy_solarik::scene::raytracing_scene_bindings::MATERIAL_FLAG_ALPHA_BLEND;
 import bevy_solarik::scene::raytracing_scene_bindings::trace_ray;
 import bevy_solarik::scene::raytracing_scene_bindings::RAY_T_MIN;
@@ -915,6 +918,19 @@ fn shade_gi_connection(world_position: vec3<f32>, world_normal: vec3<f32>, ray_o
     let transmission = trace_shadow_transmission_impl(origin, delta / distance, distance - margin, false);
     return radiance * weight * transmission.rgb;
 }
+// shade_gi_connection from a given origin, its rays starting at `ray_t_min`
+// (a pixel's raytracing_scene_bindings' pixel_ray_origin and
+// PIXEL_GI_RAY_T_MIN: the corner's other surface still blocks it)
+fn shade_gi_connection_from(origin: vec3<f32>, ray_t_min: f32, endpoint: vec3<f32>, radiance: vec3<f32>, weight: f32) -> vec3<f32> {
+    if weight <= 0.0 || all(radiance <= vec3(0.0)) { return vec3(0.0); }
+    if trace_point_visibility_from(origin, endpoint, ray_t_min) == 0.0 { return vec3(0.0); }
+    let delta = endpoint - origin;
+    let distance = length(delta);
+    let margin = ray_epsilon(endpoint);
+    if distance <= margin { return vec3(0.0); }
+    let transmission = trace_shadow_transport_from(origin, delta / distance, ray_t_min, distance - margin, false, false).energy;
+    return radiance * weight * transmission.rgb;
+}
 
 // Connection energy and competing straight-through BSDF probability.
 struct ShadowTransmission {
@@ -928,9 +944,26 @@ fn trace_light_transmission(origin: vec3<f32>, light_position: vec4<f32>) -> vec
 fn trace_light_transmission_with_support(origin: vec3<f32>, light_position: vec4<f32>) -> ShadowTransmission {
     return trace_light_transport(origin, light_position, true);
 }
-// (`closest`: the distance must be the nearest blocker's, see trace_shadow_transport)
-// (a light's point: stopped its ray_epsilon short of it)
+// trace_light_transmission from a G-buffer pixel's surface_ray_origin: the ray
+// starts at SURFACE_RAY_T_MIN, so a surface within RAY_T_MIN of the origin, the
+// other face of a concave corner, still blocks it (raytracing_scene_bindings'
+// surface_ray_origin says why).
+fn trace_surface_light_transmission(origin: vec3<f32>, light_position: vec4<f32>) -> vec4<f32> {
+    return trace_light_transport_from(origin, light_position, SURFACE_RAY_T_MIN, false).energy;
+}
+// trace_light_transmission_with_support from a ray's hit offset along its
+// normal (a world cache cell, a path's vertex), from HIT_RAY_T_MIN
+// (raytracing_scene_bindings' HIT_RAY_T_MIN says why)
+fn trace_hit_light_transmission_with_support(origin: vec3<f32>, light_position: vec4<f32>) -> ShadowTransmission {
+    return trace_light_transport_from(origin, light_position, HIT_RAY_T_MIN, true);
+}
 fn trace_light_transport(origin: vec3<f32>, light_position: vec4<f32>, closest: bool) -> ShadowTransmission {
+    return trace_light_transport_from(origin, light_position, RAY_T_MIN, closest);
+}
+// (`closest`: the distance must be the nearest blocker's, see trace_shadow_transport)
+// (a light's point: stopped its ray_epsilon short of it; `ray_t_min`: where
+// the ray starts)
+fn trace_light_transport_from(origin: vec3<f32>, light_position: vec4<f32>, ray_t_min: f32, closest: bool) -> ShadowTransmission {
     var direction = light_position.xyz;
     var distance = ray_max_distance();
     if light_position.w != LIGHT_SAMPLE_DIRECTIONAL {
@@ -939,10 +972,10 @@ fn trace_light_transport(origin: vec3<f32>, light_position: vec4<f32>, closest: 
         let margin = ray_epsilon(light_position.xyz);
         if distance <= margin { return ShadowTransmission(vec4(0.0), 0.0); }
         direction = delta / distance;
-        return trace_shadow_transport(origin, direction, distance - margin, true, closest);
+        return trace_shadow_transport_from(origin, direction, ray_t_min, distance - margin, true, closest);
     }
     // A directional light comes from beyond the air.
-    var shadow = trace_shadow_transport(origin, direction, distance - RAY_T_MIN, true, closest);
+    var shadow = trace_shadow_transport_from(origin, direction, ray_t_min, distance - RAY_T_MIN, true, closest);
     shadow.energy = vec4(shadow.energy.rgb * directional_light_transmittance(origin, direction), shadow.energy.a);
     return shadow;
 }
@@ -1093,7 +1126,7 @@ fn sun_soft_landing(position: vec3f, geometric_normal: vec3f, ray_offset: f32, s
 }
 
 // The sun's transmission to a terrain pixel (see above): `origin` the ray's
-// start the site would trace today's test from (offset_surface_ray's), the
+// start the site would trace today's test from (surface_ray_origin's), the
 // pixel's point, its geometric normal and how far its rays leave it
 // (`ray_offset`, gbuffer_utils' pixel_ray_offset), the sun's sample and its
 // seed. Where the facet at q faces the sun the terrain is tested from just
@@ -1146,17 +1179,22 @@ fn trace_shadow_transmission_with_support(origin: vec3<f32>, direction: vec3<f32
 // stopping at its first hit finds any blocker, often a further one, whose
 // cells changes further away would reset)
 fn trace_shadow_transport(origin: vec3<f32>, direction: vec3<f32>, ray_t_max: f32, include_coverage: bool, closest: bool) -> ShadowTransmission {
+    return trace_shadow_transport_from(origin, direction, RAY_T_MIN, ray_t_max, include_coverage, closest);
+}
+// (`ray_t_min`: where the ray starts; a ray shorter than RAY_T_MIN is still
+// taken as unblocked whatever it is)
+fn trace_shadow_transport_from(origin: vec3<f32>, direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, include_coverage: bool, closest: bool) -> ShadowTransmission {
     // Only actual admitted TLAS materials decide this shortcut. Mixed panes
     // and diffuse coverage retain the complete ordered transport below.
     if !scene_requires_ordered_transport() {
         // Both false callers have already traced visibility/the GI endpoint.
         if !include_coverage || ray_t_max < RAY_T_MIN { return ShadowTransmission(vec4(1.0), max(ray_t_max, 0.0)); }
-        let hit = trace_ray(origin, direction, RAY_T_MIN, ray_t_max, RAY_FLAG_TERMINATE_ON_FIRST_HIT);
+        let hit = trace_ray(origin, direction, ray_t_min, ray_t_max, RAY_FLAG_TERMINATE_ON_FIRST_HIT);
         return ShadowTransmission(vec4(select(0.0, 1.0, scene_hit_is_miss(hit))),
             select(hit.t, ray_t_max, scene_hit_is_miss(hit)));
     }
     if ray_t_max < RAY_T_MIN { return ShadowTransmission(vec4(1.0), max(ray_t_max, 0.0)); }
-    let ray = trace_transmission_ray(origin, direction, ray_t_max, include_coverage, closest);
+    let ray = trace_transmission_ray_from(origin, direction, ray_t_min, ray_t_max, include_coverage, closest);
     return ShadowTransmission(ray.energy, ray.distance);
 }
 // End shadow transport
@@ -1181,6 +1219,11 @@ fn trace_light_visibility(ray_origin: vec3<f32>, light_sample_world_position: ve
 
 // (stopped the point's ray_epsilon short of it)
 fn trace_point_visibility(ray_origin: vec3<f32>, point: vec3<f32>) -> f32 {
+    return trace_point_visibility_from(ray_origin, point, RAY_T_MIN);
+}
+// (`ray_t_min`: where the ray starts; a way shorter than RAY_T_MIN is still
+// taken as no sight, as it was)
+fn trace_point_visibility_from(ray_origin: vec3<f32>, point: vec3<f32>, ray_t_min: f32) -> f32 {
     let ray = point - ray_origin;
     let dist = length(ray);
     let ray_direction = ray / dist;
@@ -1188,7 +1231,7 @@ fn trace_point_visibility(ray_origin: vec3<f32>, point: vec3<f32>) -> f32 {
     let ray_t_max = dist - ray_epsilon(point);
     if ray_t_max < RAY_T_MIN { return 0.0; }
 
-    let ray_hit = trace_ray(ray_origin, ray_direction, RAY_T_MIN, ray_t_max, RAY_FLAG_TERMINATE_ON_FIRST_HIT);
+    let ray_hit = trace_ray(ray_origin, ray_direction, ray_t_min, ray_t_max, RAY_FLAG_TERMINATE_ON_FIRST_HIT);
     return f32(scene_hit_is_miss(ray_hit));
 }
 

@@ -20,12 +20,16 @@ import bevy_solarik::realtime::sky_sampling::sample_sky_mixture;
 @if((GI_GUIDE)) import bevy_solarik::realtime::tuning::GI_GUIDE_RADIUS;
 @if((GI_GUIDE)) import bevy_solarik::scene::sampling::is_finite_f32;
 import bevy_solarik::realtime::gbuffer_utils::gpixel_resolve;
+import bevy_solarik::realtime::gbuffer_utils::pixel_keeps_side;
 import bevy_solarik::realtime::gbuffer_utils::pixel_dissimilar;
 import bevy_solarik::realtime::gbuffer_utils::temporal_pixel_dissimilar;
 import bevy_solarik::realtime::gbuffer_utils::permute_pixel;
 import bevy_solarik::realtime::gbuffer_utils::pixel_ray_offset;
 import bevy_solarik::scene::sampling::sample_random_light_transmitted;
 import bevy_solarik::scene::sampling::shade_gi_connection;
+import bevy_solarik::scene::sampling::shade_gi_connection_from;
+import bevy_solarik::scene::raytracing_scene_bindings::pixel_ray_origin;
+import bevy_solarik::scene::raytracing_scene_bindings::PIXEL_GI_RAY_T_MIN;
 import bevy_solarik::scene::sampling::balance_heuristic;
 import bevy_solarik::scene::sampling::isnan;
 import bevy_solarik::scene::raytracing_scene_bindings::trace_ray;
@@ -64,6 +68,7 @@ import bevy_solarik::realtime::specular_gi::DIFFUSE_GI_REUSE_ROUGHNESS_THRESHOLD
 @if((NRC)) import bevy_solarik::realtime::nrc::nrc_write_query_path_info;
 @if((NRC)) import bevy_solarik::realtime::nrc::nrc_read_query_path_info;
 @if((NRC)) import bevy_solarik::realtime::nrc::nrc_read_query_radiance;
+@if((NRC_SPECULAR)) import bevy_solarik::realtime::nrc::nrc_specular_bound;
 @if((NRC && NRC_QUERY_AT_SPREAD)) import bevy_pbr::render::utils::rand_u;
 @if((NRC && NRC_QUERY_AT_SPREAD)) import bevy_solarik::scene::brdf::evaluate_brdf;
 @if((NRC && NRC_QUERY_AT_SPREAD)) import bevy_solarik::scene::brdf::evaluate_and_sample_brdf;
@@ -175,6 +180,10 @@ fn make_gi_guide(temporal: Reservoir, world_position: vec3<f32>, world_normal: v
     return GiGuide(direction, share, cos_max);
 }
 
+// (whether the pixel's ray origins keep to its normal's side, gbuffer_utils'
+// pixel_keeps_side; set before the initial ray is traced)
+var<private> gi_pixel_keep: bool = false;
+
 @compute @workgroup_size(8, 8, 1)
 fn initial_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
@@ -248,6 +257,7 @@ fn initial_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
     let ray_offset = pixel_ray_offset(gpixel.a, global_id.xy, depth, surface.world_position, surface.world_normal,
         view.world_position, view.main_pass_viewport.zw, view.world_from_clip);
+    gi_pixel_keep = pixel_keeps_side(global_id.xy, depth, surface.world_position, surface.world_normal, surface.material.diffuse_transmission > 0.0, view.world_position, view.main_pass_viewport.zw, view.world_from_clip, depth_buffer);
     let initial_reservoir = generate_initial_reservoir(surface.world_position, surface.world_normal, ray_offset, &rng);
 // (SOLARIK_SHADER_DEFS=VISUALIZE_CACHE_AGE, with HALO_RT_NO_DLSS=1: the
 // samples in the cache cell this pixel's diffuse bounce read, red at one to
@@ -338,16 +348,47 @@ fn nrc_resolve_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>)
     // GI's answer below is divided by it only for its unexposed reservoir).
     let specular_info = nrc_read_query_path_info(u32(view.main_pass_viewport.z) * u32(view.main_pass_viewport.w) + pixel_index);
     var specular_answer = vec3(0.0);
+@if(VISUALIZE_NRC_SPECULAR && VISUALIZE_NRC_CLAMPED) {
+    var specular_clamp_colour = vec3(0.0);
+}
     if specular_info.query_buffer_index != 0xffffffffu {
-        specular_answer = max(vec3(0.0), nrc_decode_log_luv_hdr(specular_info.prefix_throughput)
-            * nrc_unpack_query_radiance(nrc_constants, nrc_read_query_radiance(specular_info.query_buffer_index)));
+        var specular_unpacked = nrc_unpack_query_radiance(nrc_constants, nrc_read_query_radiance(specular_info.query_buffer_index));
+@if(VISUALIZE_NRC_SPECULAR && VISUALIZE_NRC_CLAMPED) {
+        specular_clamp_colour = vec3(0.15);
+}
+        // SOLARIK_NRC_CLAMP=<k> (1.5 the default; 0 off, the old), as the
+        // GI's answer below: specular_gi left what the world cache path would
+        // have added, as a factor of the prefix in the answer's own units
+        // (exposed radiance over the hit's albedo + F0), so the answer is
+        // held per channel within a k-th of and k times what the cache would
+        // have given (nrc_specular_bound_factor in specular_gi).
+        let specular_clamp_k = f32(nrc_constants.pad1 >> 16u) / 256.0;
+        if specular_clamp_k > 0.0 {
+            let bound = nrc_decode_log_luv_hdr(nrc_specular_bound[pixel_index]);
+@if(VISUALIZE_NRC_SPECULAR && VISUALIZE_NRC_CLAMPED) {
+            if any(specular_unpacked > bound * specular_clamp_k) {
+                specular_clamp_colour = vec3(1.0, 0.0, 0.0);
+            } else if any(specular_unpacked < bound / specular_clamp_k) {
+                specular_clamp_colour = vec3(0.0, 0.0, 1.0);
+            }
+}
+            specular_unpacked = clamp(specular_unpacked, bound / specular_clamp_k, bound * specular_clamp_k);
+        }
+        specular_answer = max(vec3(0.0), nrc_decode_log_luv_hdr(specular_info.prefix_throughput) * specular_unpacked);
     }
 // (SOLARIK_SHADER_DEFS=VISUALIZE_NRC_SPECULAR, with HALO_RT_NO_DLSS=1: the
 // specular slot's answer alone, as it is added to the view; black where the
 // glossy path ended elsewhere or the pixel traced none. The GI's temporal
-// step is left out, and spatial_and_shade leaves the view.)
-@if(VISUALIZE_NRC_SPECULAR) {
+// step is left out, and spatial_and_shade leaves the view. With
+// VISUALIZE_NRC_CLAMPED too, the specular slot's clamp in that view's
+// colours instead: red clamped down, blue up, dim grey within or the clamp
+// off, black no query.)
+@if(VISUALIZE_NRC_SPECULAR && !(VISUALIZE_NRC_CLAMPED)) {
     textureStore(view_output, global_id.xy, vec4(specular_answer, 1.0));
+    return;
+}
+@if(VISUALIZE_NRC_SPECULAR && VISUALIZE_NRC_CLAMPED) {
+    textureStore(view_output, global_id.xy, vec4(specular_clamp_colour, 1.0));
     return;
 }
 // (VIEW_NO_SPECULAR_GI: this answer is the specular GI's, left out with
@@ -383,12 +424,59 @@ fn nrc_resolve_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>)
 @if(NRC_CONSTANT_ANSWER) {
         answer = nrc_decode_log_luv_hdr(info.prefix_throughput) * 0.1 / view.exposure;
 }
+@if(!(NRC_QUERY_AT_SPREAD)) {
+        // SOLARIK_NRC_CLAMP=<k> (1.5 the default; 0 off, the old: the
+        // network follows a sudden change of light about a second late and
+        // then swings past it, the cell within a few updates): the initial
+        // pass left the
+        // world cache cell's value for the same point in the radiance (see
+        // generate_initial_reservoir); the answer is held per channel within
+        // a k-th of it and k times it, against a network answering wrongly
+        // (too bright, a colour cast) where it has not trained, and replaces
+        // it. (pad1's high 16 bits, 8.8 fixed point.)
+        let clamp_k = f32(nrc_constants.pad1 >> 16u) / 256.0;
+        if clamp_k > 0.0 {
+            let bound = reservoir.radiance;
+            let clamped = clamp(answer, bound / clamp_k, bound * clamp_k);
+// (SOLARIK_SHADER_DEFS=VISUALIZE_NRC_CLAMPED, with HALO_RT_NO_DLSS=1 and
+// the clamp on (the default): red where the answer was clamped down (a channel
+// above k times the cell's), blue where clamped up, dim grey where it was
+// within; black for no query. spatial_and_shade leaves the view.)
+@if(VISUALIZE_NRC_CLAMPED) {
+            var clamp_colour = vec3(0.15);
+            if any(answer > bound * clamp_k) {
+                clamp_colour = vec3(1.0, 0.0, 0.0);
+            } else if any(answer < bound / clamp_k) {
+                clamp_colour = vec3(0.0, 0.0, 1.0);
+            }
+            textureStore(view_output, global_id.xy, vec4(clamp_colour, 1.0));
+}
+            answer = clamped;
+            reservoir.radiance = vec3(0.0);
+        }
+}
         // Added, not replacing: a query at the sample point itself leaves
         // the initial radiance at zero (the answer is all of it), while
         // NRC_QUERY_AT_SPREAD's extra bounce leaves the sample point's direct
         // light there (and the answer is what the bounce's hit sends back).
+        // (With SOLARIK_NRC_CLAMP the cell's value was cleared just above.)
         reservoir.radiance += answer;
     }
+@if(VISUALIZE_NRC_CLAMPED) {
+    // (the clamp off, or NRC_QUERY_AT_SPREAD, which has none: every query
+    // grey, as within)
+    var clamp_off = (nrc_constants.pad1 >> 16u) == 0u;
+@if(NRC_QUERY_AT_SPREAD) {
+    clamp_off = true;
+}
+    if info.query_buffer_index == 0xffffffffu {
+        textureStore(view_output, global_id.xy, vec4(0.0, 0.0, 0.0, 1.0));
+    } else if clamp_off {
+        textureStore(view_output, global_id.xy, vec4(vec3(0.15), 1.0));
+    }
+    gi_reservoirs_b[pixel_index] = reservoir;
+    return;
+}
 // (SOLARIK_SHADER_DEFS=VISUALIZE_NRC: the diffuse bounce's sample points'
 // radiance as the reservoir now holds it, the total: the cache's answer plus
 // what the initial pass gathered itself (nothing for a query at the sample
@@ -481,6 +569,9 @@ fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
 @if((NRC && VISUALIZE_NRC) || VISUALIZE_GI_INITIAL) {
     return;
 }
+@if(NRC && VISUALIZE_NRC_CLAMPED) {
+    return;
+}
 @if(NRC && NRC_QUERY_AT_SPREAD && VISUALIZE_NRC_BOUNCED) {
     return;
 }
@@ -495,7 +586,10 @@ fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let brdf = evaluate_diffuse_brdf(wo, merge_result.wi, surface.world_normal, surface.material);
     let ray_offset = pixel_ray_offset(textureLoad(gbuffer, global_id.xy, 0).a, global_id.xy, depth, surface.world_position, surface.world_normal,
         view.world_position, view.main_pass_viewport.zw, view.world_from_clip);
-    let diffuse_gi = shade_gi_connection(surface.world_position, surface.world_normal, ray_offset, combined_reservoir.sample_point_world_position, combined_reservoir.radiance, combined_reservoir.unbiased_contribution_weight) * view.exposure * brdf;
+    // (from the pixel's point drawn back toward the camera, and from
+    // PIXEL_GI_RAY_T_MIN: raytracing_scene_bindings' pixel_ray_origin)
+    let diffuse_gi = shade_gi_connection_from(pixel_ray_origin(surface.world_position, surface.world_normal, view.world_position, ray_offset, pixel_keeps_side(global_id.xy, depth, surface.world_position, surface.world_normal, surface.material.diffuse_transmission > 0.0, view.world_position, view.main_pass_viewport.zw, view.world_from_clip, depth_buffer)), PIXEL_GI_RAY_T_MIN,
+        combined_reservoir.sample_point_world_position, combined_reservoir.radiance, combined_reservoir.unbiased_contribution_weight) * view.exposure * brdf;
 
 // (SOLARIK_SHADER_DEFS=VIEW_NO_DIFFUSE_GI, a diagnostic: the diffuse GI left
 // out of the view, everything this pass stores as without it, to split a
@@ -534,7 +628,9 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
         reservoir.sample_point_world_normal = -ray_direction;
         return reservoir;
     }
-    let ray = trace_ray(world_position + (world_normal * ray_offset), ray_direction, RAY_T_MIN, ray_max_distance(), RAY_FLAG_NONE);
+    // (from the pixel's point drawn back toward the camera, and from
+    // PIXEL_GI_RAY_T_MIN: raytracing_scene_bindings' pixel_ray_origin)
+    let ray = trace_ray(pixel_ray_origin(world_position, world_normal, view.world_position, ray_offset, gi_pixel_keep), ray_direction, PIXEL_GI_RAY_T_MIN, ray_max_distance(), RAY_FLAG_NONE);
 
     if scene_hit_is_miss(ray) {
         // The ray left the scene: it sees the sky. The sample point is a far
@@ -608,7 +704,7 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
         // sample look them up without making them. Without this the cells at
         // the camera's surfaces died out under NRC (docs/nrc-integration.md,
         // "Built (6 November)").
-        _ = query_two_sided_world_cache(sample_point.world_position,
+        let touched = query_two_sided_world_cache(sample_point.world_position,
             cell_key_normal(sample_point.geometric_world_normal, sample_point.triangle_world_normal), sample_point.material.diffuse_transmission,
             view.world_position, ray.t, WORLD_CACHE_CELL_LIFETIME, rng);
 @if(NRC_QUERY_AT_SPREAD) {
@@ -620,6 +716,18 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
 }
 @if(!(NRC_QUERY_AT_SPREAD)) {
         write_nrc_query(sample_point, -ray_direction);
+        // SOLARIK_NRC_CLAMP (pad1's high 16 bits, 0 off, the old: the
+        // radiance left at zero): the cell's value as the cache path would
+        // have used it, the outgoing radiance toward us (unexposed), kept as
+        // the band the resolve clamps the answer to. Only with a query
+        // written, so that a pixel the resolve leaves alone holds what it
+        // held before.
+        if (nrc_constants.pad1 >> 16u) != 0u && nrc_query_index != 0xffffffffu {
+            reservoir.radiance = touched * sample_point.material.base_color / PI;
+        }
+}
+@if(NRC_QUERY_AT_SPREAD) {
+        _ = touched;
 }
         reservoir.unbiased_contribution_weight = direction_sample.inverse_pdf;
         return reservoir;

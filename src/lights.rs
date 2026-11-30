@@ -833,6 +833,81 @@ impl TestLights {
     }
 }
 
+/// The test lights' blink ([`TestLights`]), for a light that comes and goes
+/// as a10's alert lights do or a muzzle flash ends, without the game:
+/// `HALO_RT_TEST_LIGHT_BLINK="<on>,<off>[,<start>[,<end>[,<after>]]]"`, in
+/// frames as `crate::CaptureFrames` counts them (`--screenshot`'s): present
+/// before `<start>` (0 by default), from it present for `<on>` frames and
+/// absent for `<off>`, over and over, until `<end>` (never by default),
+/// after which `<after>` (`on` or `off`, `off` by default) for good. Absent
+/// is what a game light is when the game stops sending it: not built that
+/// frame, its pooled light hidden and freed by `sync_lights`, so the
+/// lighting no longer samples it. Unset (or not parsed, with a warning), the
+/// test lights are always present, as before. Read once.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TestLightBlink {
+    on: u32,
+    off: u32,
+    start: u32,
+    end: Option<u32>,
+    after_on: bool,
+}
+
+impl TestLightBlink {
+    fn parse(text: &str) -> Option<Self> {
+        let fields: Vec<&str> = text.split(',').map(str::trim).collect();
+        if !(2..=5).contains(&fields.len()) {
+            return None;
+        }
+        let number = |index: usize| fields.get(index).map(|field| field.parse::<u32>().ok());
+        let (on, off) = (number(0)??, number(1)??);
+        let start = number(2).unwrap_or(Some(0))?;
+        let end = match number(3) {
+            None => None,
+            Some(end) => Some(end?),
+        };
+        let after_on = match fields.get(4).map(|field| field.to_ascii_lowercase()) {
+            None => false,
+            Some(after) if after == "on" => true,
+            Some(after) if after == "off" => false,
+            Some(_) => return None,
+        };
+        (on + off > 0).then_some(Self { on, off, start, end, after_on })
+    }
+
+    /// Whether the test lights are present at `frame`.
+    fn present(&self, frame: u32) -> bool {
+        if frame < self.start {
+            return true;
+        }
+        if self.end.is_some_and(|end| frame >= end) {
+            return self.after_on;
+        }
+        (frame - self.start) % (self.on + self.off) < self.on
+    }
+
+    /// `HALO_RT_TEST_LIGHT_BLINK`'s, parsed and logged once.
+    fn from_env() -> Option<Self> {
+        static BLINK: std::sync::LazyLock<Option<TestLightBlink>> = std::sync::LazyLock::new(|| {
+            let text = std::env::var("HALO_RT_TEST_LIGHT_BLINK").ok()?;
+            let blink = TestLightBlink::parse(&text);
+            match blink {
+                Some(b) => info!(
+                    "HALO_RT_TEST_LIGHT_BLINK: the test lights {} frames on, {} off, from frame {} to {}, then {}",
+                    b.on,
+                    b.off,
+                    b.start,
+                    b.end.map_or_else(|| "never".to_string(), |end| end.to_string()),
+                    if b.after_on { "on" } else { "off" }
+                ),
+                None => warn!("HALO_RT_TEST_LIGHT_BLINK: {text:?} is not <on>,<off>[,<start>[,<end>[,on|off]]] (frames); the test lights stay on"),
+            }
+            blink
+        });
+        *BLINK
+    }
+}
+
 /// Lights of fixed objects that the game does not light with (their light
 /// tags lack the dynamic flag: in the game their light is the lightmaps',
 /// baked, and the tag is a lens flare alone, so the bridge never sends
@@ -1351,7 +1426,8 @@ impl ShownLight {
 fn sync_lights(
     mut commands: Commands,
     link: Option<Res<BridgeLink>>,
-    test: Option<Res<TestLights>>,
+    // (the frame, for the test lights' blink: TestLightBlink)
+    (test, frames): (Option<Res<TestLights>>, Res<crate::CaptureFrames>),
     settings: Res<LightingSettings>,
     mut pools: ResMut<DynamicLights>,
     mut points: PointLights,
@@ -1376,7 +1452,10 @@ fn sync_lights(
     let (light_tags, holders) = &mut *tags;
     static LIGHT_LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("HALO_RT_LIGHT_LOG").is_some());
     let snapshot = link.as_ref().and_then(|link| link.latest.as_ref());
-    let test_lights = test.as_deref().map_or(&[][..], |test| test.lights.as_slice());
+    let all_test_lights = test.as_deref().map_or(&[][..], |test| test.lights.as_slice());
+    // (in a blink's off frames none: their lights hidden and freed below, as
+    // a game light the game stops sending; HALO_RT_TEST_LIGHT_BLINK)
+    let test_lights = if TestLightBlink::from_env().is_none_or(|blink| blink.present(frames.0)) { all_test_lights } else { &[][..] };
     // (a level's test lights, anew: logged as built, their tags looked up)
     if test.as_ref().is_some_and(|test| test.is_changed()) {
         *test_logged = false;
@@ -1385,7 +1464,8 @@ fn sync_lights(
     }
     // (the level viewer's static lights, placed once at the level's load)
     let placed_statics = statics.as_deref().filter(|_| snapshot.is_none()).map_or(&[][..], |statics| statics.placed.as_slice());
-    if snapshot.is_none() && test_lights.is_empty() && placed_statics.is_empty() {
+    // (not on a blink's off frame: the lights of the frame before go dark)
+    if snapshot.is_none() && all_test_lights.is_empty() && placed_statics.is_empty() {
         return;
     }
     // (a new level: its own tags)
@@ -1755,6 +1835,23 @@ fn sync_lights(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_light_blink_parses_and_counts() {
+        let blink = TestLightBlink::parse(" 3 , 2 ").unwrap();
+        assert_eq!(blink, TestLightBlink { on: 3, off: 2, start: 0, end: None, after_on: false });
+        let frames: Vec<bool> = (0..7).map(|f| blink.present(f)).collect();
+        assert_eq!(frames, [true, true, true, false, false, true, true]);
+        // (present before the start; after the end as asked, off by default)
+        let blink = TestLightBlink::parse("1,1,10,14").unwrap();
+        assert!(blink.present(5) && blink.present(10) && !blink.present(11) && blink.present(12));
+        assert!(!blink.present(14) && !blink.present(1000));
+        assert!(TestLightBlink::parse("1,1,10,14,ON").unwrap().present(1000));
+        assert!(!TestLightBlink::parse("1,1,10,14,off").unwrap().present(1000));
+        for bad in ["", "3", "0,0", "3,x", "1,1,2,3,maybe", "1,1,2,3,on,6", "-1,2"] {
+            assert_eq!(TestLightBlink::parse(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn light_dim_parses_and_matches() {

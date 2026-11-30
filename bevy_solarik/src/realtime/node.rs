@@ -79,9 +79,36 @@ pub struct SolarikLightingPipelines {
     specular_gi_with_psr_pipeline: CachedComputePipelineId,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     resolve_dlss_rr_textures_pipeline: CachedComputePipelineId,
-    /// The NRC frame's pipelines, when NRC initialized.
+    /// The NRC frame's pipelines, once NRC initialized and was switched on
+    /// ([`queue_nrc_pipelines`]).
     #[cfg(feature = "nrc")]
     nrc: Option<super::nrc::NrcPipelineIds>,
+    /// The same described, when NRC initialized, until they are queued.
+    #[cfg(feature = "nrc")]
+    nrc_descriptors: Option<super::nrc::NrcPipelineDescriptors>,
+}
+
+/// Queues NRC's pipelines at the first frame it is switched on
+/// (`SolarikNrcEnabled`): not at start-up, where they held the start's
+/// compile whether NRC was wanted or not.
+#[cfg(feature = "nrc")]
+pub fn queue_nrc_pipelines(
+    pipelines: Option<ResMut<SolarikLightingPipelines>>,
+    state: Option<Res<super::nrc::NrcState>>,
+    cache: Res<PipelineCache>,
+    frame_count: Res<FrameCount>,
+) {
+    let (Some(mut pipelines), Some(state)) = (pipelines, state) else {
+        return;
+    };
+    if pipelines.nrc.is_none() && state.wants_pipelines() {
+        if let Some(descriptors) = pipelines.nrc_descriptors.take() {
+            tracing::info!(target: "nrc", "NRC's pipelines queued at frame {}", frame_count.0);
+            pipelines.nrc = Some(descriptors.queue(&cache));
+        }
+    }
+    // (what the application's display shows: SolarikNrcAvailability::status)
+    super::nrc::publish_status(&state, pipelines.nrc.as_ref(), &cache, frame_count.0);
 }
 
 /// Without the `nrc` feature there is never an NRC frame; this stands in for
@@ -1212,11 +1239,12 @@ pub fn init_solari_lighting_pipelines(
         super::query_capture::PrimaryQueryCapture::new(&device, &pipeline_cache, direct_capture)
     });
     // (groups 2 and on from `extra_bind_group_layouts`, in order)
-    let create_pipeline_with_layouts = |label: &'static str,
-                                        entry_point: &'static str,
-                                        shader: Handle<Shader>,
-                                        extra_bind_group_layouts: &[&BindGroupLayoutDescriptor],
-                                        extra_shader_defs: Vec<ShaderDefVal>| {
+    let describe_pipeline_with_layouts = |label: &'static str,
+                                          entry_point: &'static str,
+                                          shader: Handle<Shader>,
+                                          extra_bind_group_layouts: &[&BindGroupLayoutDescriptor],
+                                          extra_shader_defs: Vec<ShaderDefVal>|
+     -> ComputePipelineDescriptor {
         let mut layout = vec![
             scene_bindings.bind_group_layout.clone(),
             bind_group_layout.clone(),
@@ -1531,7 +1559,7 @@ pub fn init_solari_lighting_pipelines(
             layout.push(capture.layout.clone());
         }
 
-        pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        ComputePipelineDescriptor {
             label: Some(label.into()),
             layout,
             immediate_size: 16,
@@ -1539,7 +1567,28 @@ pub fn init_solari_lighting_pipelines(
             shader_defs,
             entry_point: Some(entry_point.into()),
             ..default()
-        })
+        }
+    };
+    let create_pipeline_with_layouts = |label: &'static str,
+                                        entry_point: &'static str,
+                                        shader: Handle<Shader>,
+                                        extra_bind_group_layouts: &[&BindGroupLayoutDescriptor],
+                                        extra_shader_defs: Vec<ShaderDefVal>| {
+        pipeline_cache.queue_compute_pipeline(describe_pipeline_with_layouts(
+            label,
+            entry_point,
+            shader,
+            extra_bind_group_layouts,
+            extra_shader_defs,
+        ))
+    };
+    #[cfg(feature = "nrc")]
+    let describe_pipeline = |label: &'static str,
+                             entry_point: &'static str,
+                             shader: Handle<Shader>,
+                             extra_bind_group_layout: Option<&BindGroupLayoutDescriptor>,
+                             extra_shader_defs: Vec<ShaderDefVal>| {
+        describe_pipeline_with_layouts(label, entry_point, shader, extra_bind_group_layout.as_slice(), extra_shader_defs)
     };
     let create_pipeline = |label: &'static str,
                            entry_point: &'static str,
@@ -1551,9 +1600,10 @@ pub fn init_solari_lighting_pipelines(
 
     // NRC's variant of the GI's initial pass is a pipeline of its own: the
     // plain one stays for the frames NRC does not serve (another view, a
-    // failure that turned it off).
+    // failure that turned it off). Described here, queued by
+    // queue_nrc_pipelines at the first frame NRC is switched on.
     #[cfg(feature = "nrc")]
-    let nrc = nrc_state.map(|state| {
+    let nrc_descriptors = nrc_state.map(|state| {
         let layout = Some(&state.bind_group_layout);
         // With the specular query on, the specular pass writes its queries
         // (NRC_SPECULAR, NRC's buffers at group 2) and the resolve adds their
@@ -1570,7 +1620,7 @@ pub fn init_solari_lighting_pipelines(
         // (the second stage, NRC_SPECULAR_REUSE: the rough surfaces after
         // the GI's spatial pass, bound as the plain specular pipelines)
         let specular_reuse_pipeline = specular.then(|| {
-            create_pipeline(
+            describe_pipeline(
                 "solarik_lighting_nrc_specular_reuse_pipeline",
                 "specular_gi",
                 load_embedded_asset!(asset_server.as_ref(), "specular_gi.wesl"),
@@ -1580,7 +1630,7 @@ pub fn init_solari_lighting_pipelines(
         });
         #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
         let specular_reuse_psr_pipeline = specular.then(|| {
-            create_pipeline(
+            describe_pipeline(
                 "solarik_lighting_nrc_specular_reuse_with_psr_pipeline",
                 "specular_gi",
                 load_embedded_asset!(asset_server.as_ref(), "specular_gi.wesl"),
@@ -1595,7 +1645,7 @@ pub fn init_solari_lighting_pipelines(
         #[cfg(not(all(feature = "dlss", not(feature = "force_disable_dlss"))))]
         let specular_reuse_psr_pipeline = None;
         let specular_pipeline = specular.then(|| {
-            create_pipeline(
+            describe_pipeline(
                 "solarik_lighting_nrc_specular_gi_pipeline",
                 "specular_gi",
                 load_embedded_asset!(asset_server.as_ref(), "specular_gi.wesl"),
@@ -1607,7 +1657,7 @@ pub fn init_solari_lighting_pipelines(
         // realtime_bindings.wesl)
         #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
         let specular_psr_pipeline = specular.then(|| {
-            create_pipeline_with_layouts(
+            describe_pipeline_with_layouts(
                 "solarik_lighting_nrc_specular_gi_with_psr_pipeline",
                 "specular_gi",
                 load_embedded_asset!(asset_server.as_ref(), "specular_gi.wesl"),
@@ -1622,8 +1672,8 @@ pub fn init_solari_lighting_pipelines(
         });
         #[cfg(not(all(feature = "dlss", not(feature = "force_disable_dlss"))))]
         let specular_psr_pipeline = None;
-        super::nrc::NrcPipelineIds {
-            gi_initial: create_pipeline(
+        super::nrc::NrcPipelineDescriptors {
+            gi_initial: describe_pipeline(
                 "solarik_lighting_nrc_gi_initial_pipeline",
                 "initial_and_temporal",
                 load_embedded_asset!(asset_server.as_ref(), "restir_gi.wesl"),
@@ -1634,7 +1684,7 @@ pub fn init_solari_lighting_pipelines(
                     "NRC".into(),
                 ],
             ),
-            training: create_pipeline(
+            training: describe_pipeline(
                 "solarik_lighting_nrc_training_pipeline",
                 "nrc_train",
                 load_embedded_asset!(asset_server.as_ref(), "nrc_training.wesl"),
@@ -1642,7 +1692,7 @@ pub fn init_solari_lighting_pipelines(
                 vec!["NRC".into(), "FOLIAGE_TRANSMISSION".into()],
             ),
             // (the defs of the pass whose temporal step it takes over)
-            resolve: create_pipeline(
+            resolve: describe_pipeline(
                 "solarik_lighting_nrc_resolve_pipeline",
                 "nrc_resolve_and_temporal",
                 load_embedded_asset!(asset_server.as_ref(), "restir_gi.wesl"),
@@ -1658,7 +1708,9 @@ pub fn init_solari_lighting_pipelines(
 
     commands.insert_resource(SolarikLightingPipelines {
         #[cfg(feature = "nrc")]
-        nrc,
+        nrc: None,
+        #[cfg(feature = "nrc")]
+        nrc_descriptors,
         bind_group_layout: bind_group_layout.clone(),
         bind_group_layout_world_cache_active_cells_dispatch:
             bind_group_layout_world_cache_active_cells_dispatch.clone(),

@@ -15,7 +15,7 @@ import bevy_solarik::scene::sampling::power_heuristic;
 import bevy_solarik::scene::sampling::LightSample;
 import bevy_solarik::scene::sampling::resolve_light_sample;
 import bevy_solarik::scene::sampling::calculate_resolved_light_contribution;
-import bevy_solarik::scene::sampling::trace_light_transmission_with_support;
+import bevy_solarik::scene::sampling::trace_hit_light_transmission_with_support;
 import bevy_solarik::scene::thin_glass::offset_thin_glass_ray;
 import bevy_solarik::scene::raytracing_scene_bindings::trace_ray;
 import bevy_solarik::scene::raytracing_scene_bindings::resolve_ray_hit_full;
@@ -257,7 +257,8 @@ fn nrc_train(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
             // resampling's target is zero for a light behind the surface,
             // which a leaf transmits; so does a vertex without a cell.
             if arrayLength(&light_sources) > 0u {
-                let light_samples = max(nrc_constants.pad1, 1u);
+                // (pad1's low 16 bits: its high 16 hold SOLARIK_NRC_CLAMP's k)
+                let light_samples = max(nrc_constants.pad1 & 0xffffu, 1u);
                 var direct = vec3(0.0);
                 var cell = -1;
                 if surface.material.diffuse_transmission <= 0.0 {
@@ -292,7 +293,7 @@ fn nrc_train(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
                         let sun = calculate_resolved_light_contribution(resolved, surface.world_position, surface.world_normal);
                         let sun_radiance = sun.radiance * sun.inverse_pdf;
                         if any(sun_radiance > vec3(0.0)) && dot(sun.wi, surface.world_normal) > 0.0 {
-                            let shadow = trace_light_transmission_with_support(surface.world_position + (surface.world_normal * ray_offset), resolved.world_position);
+                            let shadow = trace_hit_light_transmission_with_support(surface.world_position + (surface.world_normal * ray_offset), resolved.world_position);
                             radiance += sun_radiance * shadow.energy.rgb
                                 * evaluate_brdf(wo, sun.wi, surface.world_normal, surface.material);
                         }

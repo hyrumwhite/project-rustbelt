@@ -23,6 +23,7 @@ fn unpack_resolved_light_sample(s:u32,e:f32)->ResolvedLightSample { return resol
 fn calculate_resolved_light_contribution(s:ResolvedLightSample,p:vec3<f32>,n:vec3<f32>)->LightContribution { return LightContribution(s.radiance,2.0,vec3(0.0,0.0,1.0)); }
 fn trace_light_visibility(p:vec3<f32>,l:vec4<f32>)->f32 { return select(0.0,1.0,any(config[0].rgb>vec3(0.0))); }
 fn trace_light_transmission(p:vec3<f32>,l:vec4<f32>)->vec4<f32> { return vec4(config[0].rgb,1.0); }
+fn trace_surface_light_transmission(p:vec3<f32>,l:vec4<f32>)->vec4<f32> { return trace_light_transmission(p,l); }
 @compute @workgroup_size(1)
 fn probe() {
     var rng=0u;

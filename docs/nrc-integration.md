@@ -584,3 +584,66 @@ Where that leaves it: NRC stays opt-in (`SOLARIK_NRC=1`, feature `nrc`); the DLL
 ### In play (6 November): new rooms start bright
 
 The user's playtest with NRC on (a10, b30, b40; the captures in `target/release/captures`, 57 with the cpu line): a dark room entered from a lit one starts too bright, with the lit area's colour cast (green in a10's corridors, blue in b40), and falls to its level over three to seven seconds (a10 tick 9480 to 9557: the picture's mean 55 to 38 in 2.6 s; b40 tick 6031: 44 to 24 in 5.5 s). With NRC off it does not happen: the cache's new cells converge within a few updates. The cause is NRC's nature, one network answering for every point: where no training path has been, its answer is what the shared coarse hash-grid levels hold from the lit places, and the damped training (2 iterations, learning rate 5e-3, chosen against the stills' breathing) takes hundreds of frames to pull it down. What could shorten it, untried: the training knobs back up for new regions (`SOLARIK_NRC_ITERATIONS=4 SOLARIK_NRC_LEARNING_RATE=0.01 SOLARIK_NRC_PRIMARY=0.25`, no build; the breathing may return), and a clamp of the answer against the cache cell the touch already reads at the sample point (its value is discarded today; stored in the reservoir's radiance by the initial pass, the resolve could bound the answer to a few times it, at no ray cost). Neither removes the first frames' wrong level. The user keeps NRC off.
+
+## The fade after a BSP switch (25 November)
+
+Picked up again at the user's asking ("dark rooms and corners that'd start with no lighting, then fade through colors to correct lighting"). The "In play" section above put the fade down to untrained regions in general; measured in the viewer, that is not it.
+
+Test hooks (the viewer, no game): `HALO_RT_TEST_CAMERA="<frame>:<x,y,z,yaw,pitch>;..."` jumps the camera at a frame, and `HALO_RT_TEST_BSP="<frame>:<bsp>;..."` (with `--bsp N` the starting one; every BSP is then loaded, as bridged) switches the BSP as `sync_active_bsp` does for the game: roots and placed objects, `ActiveBsp` and the level lighting and sky with it, the history reset. Not mirrored: `DrawnBsp`, `LightsInSolid`, the no-sky rule, decals, the game's objects, `StaticLights`. The measure: captures every 6 frames, the picture's mean against the run's own settled mean (the last ten captures), NRC off beside it.
+
+At rest NRC on and off agree on today's build (a10's corridor 45.5 against 45.1 of 255, c20's strips 18.4 against 18.1, a50's muster bay 30.2 against 30.1 with blue 1.2 lower and red 0.8 higher), so the lighting changes since 6 November (the cards patterned, near-field sampling, the fog before the upscaler, which runs after the lighting node and so after everything NRC adds) left the level right; the training samples its lights through the shared samplers.
+
+A jump inside one BSP (a10 BSP 2, the lit hall at -33.99,40.15,0.63 to the user's spot at -55.88,9.45,0.62) settles as fast with NRC as without: +2.3 of 45 on the first frame, under 3% after 18 frames (off: 12). NVIDIA's training settings (4 iterations, 1e-2, attenuation 1) were no better (+6.1, 30 frames); the clamp (below) follows NRC off.
+
+Both of the user's captures of the fade were taken just after the game switched structure BSP (a10 1 to 2 at tick 9480, b40 0 to 4 at tick 6031). A switch replaces the geometry and the lights at the same coordinates and drops Solarik's history and world cache, and the network kept what it had learnt of the old BSP. The switch with the jump, deviation from settled:
+
+| frames after | a10 off | a10 kept | a10 fallback | a10 reset | b40 off | b40 kept | b40 fallback | b40 reset |
+|---|---|---|---|---|---|---|---|---|
+| 0 / 6 (b40) | -3.9 | +16.9 | -4.1 | -4.2 | -8.8 | +14.8 | -9.7 | -9.7 |
+| 12 | -1.3 | +12.5 | -1.7 | -1.8 | -4.8 | +12.2 | -5.8 | -5.7 |
+| 30 | -0.5 | +4.7 | -0.9 | -0.9 | -1.4 | +4.3 | -2.3 | -2.3 |
+| 60 | -0.1 | +1.2 | -0.5 | -0.5 | -0.3 | +1.6 | -1.2 | -1.2 |
+| 120 | 0.0 | +0.3 | -0.4 | -0.4 | 0.0 | +0.1 | -0.9 | -0.8 |
+| 180 | 0.0 | +0.1 | +0.2 | -0.1 | 0.0 | -0.1 | -0.1 | -0.2 |
+| settled | 45.1 | 45.5 | 45.5 | 45.5 | 35.5 | 36.3 | 36.3 | 36.3 |
+
+Kept, the picture arrives 37 to 40% too bright (b40 with red 4.8 over green) and falls over about a second; the game's fades were 2.6 and 5.5 s, its network trained for minutes before. The fix, the scene-change signal: `SolarikNrcSceneBounds::generation`, bumped by the game where a BSP switch asks for the history reset (`level::nrc_scene_changed`), and `prepare_nrc` answers by `SOLARIK_NRC_ON_SCENE_CHANGE`: `reset` (the default: the network reset, the world cache answering for the warm-up), `fallback` (the network kept, the cache answering for the warm-up), `keep` (the old). Either remedy follows NRC off's arrival; b40's -0.9 until frame 120 is the cache's own level (35.5 against NRC's 36.3), so the hand-back is a rise of 2.5% over half a second. Reset is the default because the fallback keeps the old BSP's answers for rooms not seen during the warm-up.
+
+Built with it, each behind its switch:
+- the warm-up counts trained frames (`SOLARIK_NRC_WARMUP_FROM_CONFIGURE=1` the old: frames since the configure, which ran out while the pipelines compiled, so NRC answered untrained);
+- `SOLARIK_NRC_CLAMP=<k>` (0, off): the GI's answer held within k times the world cache cell the touch reads, per channel (k in the high half of `pad1`, 8.8 fixed point); `VISUALIZE_NRC_CLAMPED` shows where. At 2 a jump follows NRC off; not needed for the switch;
+- `SOLARIK_NRC_BOOST_FRAMES=<n>` (0, off): NVIDIA's training settings for n trained frames after a configure or a scene change (`_BOOST_ITERATIONS/_LEARNING_RATE/_ATTENUATION`); not measured.
+
+Limits: the switch test jumps the camera in the same frame, so the switch is not separated from arriving from a brighter place; not played; a room both BSPs hold drawn by the override rule (`DrawnBsp`) does not bump the generation; doors, lights switched by script and the like still take the network's second and a half; the specular slot's answer has no clamp.
+
+## Sudden changes of light: the clamp on by default (25 November, later)
+
+Played with the reset in (a10): the resets fired at every BSP change, but after a long burst of plasma rifle fire in BSP 1's cafeteria the picture, with no further input, went washed out, then through red and green casts and black shadows for 30 s and more (the user's captures a10_1795617573884 to ...603691: the frame's middle 28 to 80 of 255, up to 39% of its pixels under 8). Not the switch: the network following a change of light.
+
+Reproduced in the game by script: `HALO_TEST_INPUT=fire:<from>,<to>[,<period>,<held>]` (new, opence/port/linux/src/xinput_sdl.c: controller 1 still, the trigger held between game ticks) and the scratch `game.sh <label> fire` (a10 reloaded on hard at tick 30 so the tutorial does not hold the player, `game_revert` at 60, at 900 the teleport to -16.99,6.39,0.62 facing 178.5, the plasma rifle, `switch_bsp 1`, the AI erased, the player invulnerable; fire 1050 to 1230 in bursts of 18 ticks of 30; frame = the run's tick-0 frame + 2 a tick, printed by the script). The middle of the frame, mean of 255 and the share under 8, by frames since the firing began (360 frames of it):
+
+| frames | NRC off | NRC, no clamp | clamp 2 | clamp 1.5 | the default build |
+|---|---|---|---|---|---|
+| 300 | 108.9 | 116.8 | 105.3 | 109.7 | 109.2 |
+| 360 | 78.9 | 97.3 | 91.9 | 77.7 | 80.9 |
+| 420 | 54.1 | 70.2 | 56.0 | 51.6 | 56.9 |
+| 540 | 42.3 (1%) | 36.2 (17%) | 47.6 | 39.4 (3%) | 44.4 (1%) |
+| 600 | 40.9 (1%) | 36.4 (15%) | 42.1 | 38.0 (6%) | 41.2 (1%) |
+| 840 | 39.3 (3%) | 39.6 (5%) | 41.0 | 40.0 (3%) | 37.6 (9%) |
+| 1350 | 39.1 (3%) | 39.1 (6%) | 37.7 (8%) | 40.0 (2%) | 39.6 (3%) |
+
+Unclamped the network is a second late at the light's end and then swings under for a second and a half; one cycle of what the user saw (the longer ringing and the casts were not reproduced). So `SOLARIK_NRC_CLAMP` is 1.5 by default (0 the old), and the specular slot's answer is held the same way: `specular_gi` keeps the touch's cell value and writes, per pixel, what the cache would have answered in the answer's own units (`base_color / PI * cell * exposure / (albedo + F0)`, LogLuv, a buffer of Solarik's own at binding 7 of the NRC group, 4 bytes a pixel), and the resolve clamps the unpacked answer to within k of it before the prefix. For a sharp lobe the bound is the single cell where the cache path reads a spread.
+
+In the viewer, a test light blinking (`HALO_RT_TEST_LIGHT_BLINK="<on>,<off>[,<start>[,<end>[,on|off]]]"`, new, frames): red, 30 on and 30 off for 20 s at the same spot, NRC against off: unclamped +7 to +12 of 79 and growing, green and blue up to 17 over; the default build within 1.6, red 4 to 9 under and green and blue 2 to 5 over; a teal flicker of 3 on, 5 off within 2 to 4% unclamped. So a light blinking alone gives a cast, not the swings; those need the game's firing.
+
+What the clamp means: NRC's answers now lie within 1.5 times the world cache's, per channel, everywhere. Limits: a dip of about 4% for some seconds after the firing in the default build (37.6 against 39.3 at 840), not there at 1.5 without the specular clamp in one run each, so possibly run to run; the user's 30 s of ringing not reproduced, so not shown gone by measurement. Played by the user on 25 November (two sessions, a10 and b40, the default build): "confirmed the skybox fix. confirmed that rapid plasma fire does not trigger nrc swings". Seen in those logs: every change of DLSS mode reconfigures NRC and resets the network (120 frames of the world cache after each), and NRC holds 271 MB at Quality against 162 MB at Performance.
+
+Also of this round: NRC is off while there are no finite scene bounds (the menu configured it with infinite ones; no ±1000 m default now), a level's first BSP is not a switch (the network was reset twice at a10's start), and outside NRC the sky's backdrop is dark behind a drawn sky model (`HALO_RT_SKY_BACKDROP=1` the old: the static composite cubemap, seen from the sky's origin, showed beside the drawn layers once it was no longer mirrored, a10's opening with two moons and doubled stars; a10's opening 34.0 to 21.1 of 255, the additive layers no longer over a copy of themselves; b30's beach and a30's cliff the same to 0.1).
+
+## The toggle in F10 (25 November, later still)
+
+Asked by the user ("Is it possible to add a runtime NRC toggle?"). F10 has a row "NRC (neural radiance cache)", saved as `nrc` in settings.txt, off by default. A build with the `nrc` feature initializes the library at start unless `SOLARIK_NRC=0`; `SOLARIK_NRC=1` forces it on for the run. Solarik: `SolarikNrcEnabled(bool)` (absent = on) and `SolarikNrcAvailability`. Off takes the path of no scene bounds (no bind group, the world cache serves, no NRC pass runs) and frees the context with its buffers; on again configures a new, untrained context and warms up for 120 frames. The NRC pipelines are compiled the first time NRC is on (`node::queue_nrc_pipelines`), so a start with NRC off lifts the cover as a build without it does (1693 frames against 2707 started on); the first switch-on of a session serves the world cache until they are compiled (queued at frame 3001, warm by 9018 in the one run, an off and on between), later ones are warm 120 frames after. Measured off 7.6 ms a frame against 8.45 on in the viewer. Not run: the row seen on screen, `SOLARIK_NRC=0` and `=1`, a switch at the menu, the pause as the context is freed. Not played.
+
+## The row's status, and NRC after the loading screen (26 November)
+
+The F10 row says what NRC does (`NrcStatus`, `SolarikNrcAvailability::status`): off, on (after loading), on (compiling shaders...), on (waiting for a level), on (warming up), on. Reported by the user on a start with NRC saved on: "it took a very long time for 'compiling shaders' to show, and when it did the progress bar was mostly full". NRC's pipelines, queued at frame 1, stood ahead of the start's own in the pool; in the play path (the window following the game's Video Setup, the picture scaled into it) the cover's text waits on one of those (which one not found), so it showed at frame 1050 against 300 and the cover lifted at 88 s against 58. Now NRC is switched on at the first reveal (`reveal::FirstReveal`, `options::nrc_released`), its pipelines compile in the background and no cover waits for them (`count_pending` leaves out `solarik_lighting_nrc_*`); `HALO_RT_NRC_AT_START=1` the old. Measured: menus in follow mode, NRC saved on, the text by frame 300 and the reveal at 1756 frames (58.9 s); b30 in the viewer revealed at 1594 and NRC warm at 7929. Limits: a level change within about 45 s of the first reveal has a longer cover (a30's 18 s in one run, its pipelines behind NRC's); the text still takes until about frame 300 in follow mode with NRC off. Not played.

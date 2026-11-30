@@ -188,6 +188,7 @@ impl Plugin for RevealPlugin {
         let pending = PendingPipelines::default();
         app.insert_resource(pending.clone())
             .init_resource::<LevelReveal>()
+            .init_resource::<FirstReveal>()
             .init_resource::<UnloadableMap>()
             .add_systems(Startup, spawn_cover)
             .add_systems(PostUpdate, reveal);
@@ -217,6 +218,13 @@ impl PendingPipelines {
         (both as u32, (both >> 32) as u32)
     }
 }
+
+/// Whether the process's first cover has begun to lift (set at its "level
+/// revealed", never cleared: later covers, a level change's, leave it). NRC
+/// switched on at start waits for it (`options::sync_nrc`), so its pipelines
+/// compile after the start's rather than ahead of them under the cover.
+#[derive(Resource, Default)]
+pub struct FirstReveal(pub bool);
 
 /// The map the game changed to that couldn't be loaded (the old level
 /// stays), set by `follow_level`: a hold for it is released at once.
@@ -338,6 +346,10 @@ fn create_ui_pipeline_immediately(mut cache: ResMut<PipelineCache>) {
     cache.create_immediately("ui_pipeline");
 }
 
+/// The label every one of Solarik's NRC pipelines starts with
+/// (`solarik_lighting_nrc_gi_initial_pipeline` and the rest).
+const NRC_PIPELINE_PREFIX: &str = "solarik_lighting_nrc_";
+
 /// The opt-in log's clock and the counts it last printed.
 #[derive(Default)]
 struct PipelineLog {
@@ -357,8 +369,18 @@ fn count_pending(cache: Res<PipelineCache>, pending: Res<PendingPipelines>, mut 
                 | CachedPipelineState::Err(ShaderCacheError::ShaderNotLoaded(_) | ShaderCacheError::ShaderImportNotYetAvailable)
         )
     };
-    let count = cache.pipelines().filter(|p| is_pending(&p.state)).count() as u32;
-    let total = cache.pipelines().count() as u32;
+    // (NRC's pipelines, queued after the first reveal, compile in the
+    // background while the world cache serves: a level change's cover
+    // doesn't wait for them; with HALO_RT_NRC_AT_START=1 they hold the
+    // picture and are counted, as before)
+    let skip_nrc = !crate::options::nrc_at_start();
+    let counted = |p: &&bevy::render::render_resource::CachedPipeline| {
+        !(skip_nrc
+            && matches!(&p.descriptor, PipelineDescriptor::ComputePipelineDescriptor(d)
+                if d.label.as_deref().is_some_and(|l| l.starts_with(NRC_PIPELINE_PREFIX))))
+    };
+    let count = cache.pipelines().filter(counted).filter(|p| is_pending(&p.state)).count() as u32;
+    let total = cache.pipelines().filter(counted).count() as u32;
     pending.store(count, total);
     if !settings().pipeline_log {
         return;
@@ -370,7 +392,7 @@ fn count_pending(cache: Res<PipelineCache>, pending: Res<PendingPipelines>, mut 
     if log.last != Some((count, total)) {
         info!("pipelines: {:.2} s, frame {}: {total} in all, {count} pending", start.elapsed().as_secs_f32(), log.frame);
         if log.last.is_none_or(|(last, _)| last != count) && count <= 14 {
-            for p in cache.pipelines().filter(|p| is_pending(&p.state)) {
+            for p in cache.pipelines().filter(counted).filter(|p| is_pending(&p.state)) {
                 let label = match &p.descriptor {
                     PipelineDescriptor::RenderPipelineDescriptor(d) => format!("render {:?}", d.label),
                     PipelineDescriptor::ComputePipelineDescriptor(d) => format!("compute {:?} {:?}", d.label, d.entry_point),
@@ -396,6 +418,7 @@ fn reveal(
     mut last_frame: Local<Option<Instant>>,
     // (the startup compile over, or given up on: the first cover's done)
     mut startup_done: Local<bool>,
+    mut first_reveal: ResMut<FirstReveal>,
     mut cover: Single<(&mut BackgroundColor, &mut Visibility), With<Cover>>,
     mut indicator: Single<&mut Visibility, (With<Indicator>, Without<Cover>)>,
     mut fill: Single<&mut Node, With<ProgressFill>>,
@@ -505,6 +528,9 @@ fn reveal(
     if level.fade > 0 || (ready.is_some() && !hold_open && level.release.as_ref().is_none_or(ReleaseWait::done)) {
         if level.fade == 0 {
             info!("level revealed after {} frames ({:.1} s)", level.frames, level.seconds());
+            if !first_reveal.0 {
+                first_reveal.0 = true;
+            }
         }
         level.fade = (level.fade + 1).min(FADE_FRAMES);
     }

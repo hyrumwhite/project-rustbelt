@@ -101,6 +101,33 @@ fn pixel_geometric_normal(pixel_id: vec2<u32>, depth: f32, shading_normal: vec3<
     return select(-unit, unit, dot(unit, shading_normal) >= 0.0);
 }
 
+// Whether a pixel's ray origins keep to its normal's side
+// (raytracing_scene_bindings' pull_toward_camera, `keep_side`): a thin
+// surface (a leaf, diffuse transmission), or one seen from its back: its
+// normal facing away from the camera by more than a normal map leans one,
+// or clearly against the surface the depths round it make (a two-sided
+// cut-out, a30's bushes and firs, whose normal is its front's). A normal
+// facing away by a little and not against that surface is a normal map's
+// tilt at a grazing look (a10's door faces, its tube's ribs), and its origin
+// may move to the camera's side. (The depths' face alone kept the ribs'
+// dashes, its neighbours being the floor at the seam; the lean alone left
+// 2200 of a30's leaf pixels darker.)
+fn pixel_keeps_side(pixel_id: vec2<u32>, depth: f32, position: vec3<f32>, normal: vec3<f32>, thin: bool,
+    camera_position: vec3<f32>, view_size: vec2<f32>, world_from_clip: mat4x4<f32>, depth_buffer: texture_depth_2d) -> bool {
+    if thin { return true; }
+    let toward = normalize(camera_position - position);
+    let lean = dot(normal, toward);
+    if lean > 0.0 { return false; }
+    // (a normal map leans a normal past the view by a little: a10's door
+    // faces by a cosine of 0.15 at the most; more is a back)
+    if lean <= -PIXEL_KEEPS_SIDE_LEAN { return true; }
+    // (and against the surface: the depths' face, which at a seam can be
+    // the other surface's, so only a clear opposition counts)
+    let face = pixel_geometric_normal(pixel_id, depth, toward, view_size, world_from_clip, depth_buffer);
+    return dot(face, normal) < -0.5;
+}
+const PIXEL_KEEPS_SIDE_LEAN: f32 = 0.25;
+
 @if((RASTER_SUBPIXEL_BITS))
 const RASTER_SUBPIXEL_STEP: f32 = 1.0 / f32(1u << constants::RASTER_SUBPIXEL_BITS);
 // Vulkan's guaranteed minimum, used by tools without adapter specialization.

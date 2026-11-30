@@ -20,7 +20,7 @@ import bevy_solarik::realtime::light_triangles::load_light_triangle;
 import bevy_solarik::scene::raytracing_scene_bindings::LightSource;
 import bevy_solarik::scene::raytracing_scene_bindings::light_source_is_emissive_mesh;
 import bevy_solarik::scene::sampling::LIGHT_SAMPLE_DIRECTIONAL;
-import bevy_solarik::scene::sampling::trace_light_transmission_with_support;
+import bevy_solarik::scene::sampling::trace_hit_light_transmission_with_support;
 import bevy_solarik::scene::raytracing_scene_bindings::light_sources;
 import bevy_solarik::scene::raytracing_scene_bindings::directional_lights;
 import bevy_solarik::scene::raytracing_scene_bindings::has_sun;
@@ -182,7 +182,9 @@ fn sample_light_ris(world_position: vec3<f32>, world_normal: vec3<f32>, ray_offs
         // (1 / a denormal target overflows)
         if !is_finite_f32(unbiased_contribution_weight) { unbiased_contribution_weight = 0.0; }
 
-        let shadow = trace_light_transmission_with_support(world_position + (world_normal * ray_offset), pick.world_position);
+        // (from HIT_RAY_T_MIN: a cell's point or a path's vertex at a wall's
+        // foot, raytracing_scene_bindings' HIT_RAY_T_MIN)
+        let shadow = trace_hit_light_transmission_with_support(world_position + (world_normal * ray_offset), pick.world_position);
         pick.sample_radiance *= shadow.energy.rgb;
         pick.light_radiance *= shadow.energy.rgb;
         support_radius = shadow.distance + ray_offset;

@@ -2081,8 +2081,9 @@ pub(super) fn material_alpha(material: &StandardMaterial) -> MaterialAlpha {
 /// instances than by `mask` (unit test instance_ray_mask_keeps_every_ray).
 pub(super) fn instance_ray_mask(mask: u8, flags: u32) -> u8 {
     const NEAR: u8 = 0x01;
-    // (the usual rays' cull mask away from the near centre, RAY_NO_CULL)
-    const AWAY: u8 = 0xFB;
+    // (the caller's bits the usual rays meet away from the near centre:
+    // all but NEAR and REFLECTED, RAY_NO_CULL's in the caller's terms)
+    const AWAY: u8 = 0xFA;
     let pane = flags & (MATERIAL_FLAG_ALPHA_BLEND | MATERIAL_FLAG_DIFFUSE_BLEND) != 0;
     let foliage = flags >> 16 != 0;
     let mut result = mask & 0x07;
@@ -2664,9 +2665,11 @@ mod tests {
 
     #[test]
     fn instance_ray_mask_keeps_every_ray() {
-        // (the cull masks of the rays that were there: near, away, and each
-        // seeing RAY_MASK_REFLECTED too, a reflection's first ray)
-        let rays = [0x01u8, 0xFB, 0x01 | 0x04, 0xFB | 0x04];
+        // (the cull masks of the rays: near, away (RAY_NO_CULL), and each
+        // seeing RAY_MASK_REFLECTED too, a reflection's first ray; each with
+        // the caller's bits it meets: an away ray none of NEAR alone, a
+        // first-person weapon's panes)
+        let rays = [(0x01u8, 0x01u8), (0xD2, 0xFA), (0x01 | 0x04, 0x01 | 0x04), (0xD2 | 0x04, 0xFA | 0x04)];
         let kinds = [
             (0u32, false, false),
             (MATERIAL_FLAG_ALPHA_BLEND | MATERIAL_FLAG_DOUBLE_SIDED, true, false),
@@ -2678,19 +2681,19 @@ mod tests {
         for mask in 0..=255u8 {
             for (flags, pane, foliage) in kinds {
                 let result = instance_ray_mask(mask, flags);
-                for cull in rays {
+                for (cull, met) in rays {
                     assert_eq!(
                         result & cull != 0,
-                        mask & cull != 0,
+                        mask & met != 0,
                         "mask {mask:#04x}, flags {flags:#x}, cull {cull:#04x}"
                     );
                 }
                 // (a probe meets exactly the instances of its kind a near
                 // ray, or an away ray, meets)
                 assert_eq!(result & 0x08 != 0, pane && mask & 0x01 != 0);
-                assert_eq!(result & 0x10 != 0, pane && mask & 0xFB != 0);
+                assert_eq!(result & 0x10 != 0, pane && mask & 0xFA != 0);
                 assert_eq!(result & 0x20 != 0, foliage && mask & 0x01 != 0);
-                assert_eq!(result & 0x40 != 0, foliage && mask & 0xFB != 0);
+                assert_eq!(result & 0x40 != 0, foliage && mask & 0xFA != 0);
                 assert_eq!(result & 0x07, mask & 0x07);
                 assert_eq!(result & 0x80 != 0, mask & 0xF8 != 0);
             }
@@ -2701,6 +2704,9 @@ mod tests {
         assert_eq!(instance_ray_mask(0, pane), 0);
         assert_eq!(instance_ray_mask(0xFF, pane), 0xFF);
         assert_eq!(instance_ray_mask(0xFF, 0), 0x87);
+        // (near alone, a pane: met by near rays and the near probe only)
+        assert_eq!(instance_ray_mask(0x01, pane) & 0xD2, 0);
+        assert_eq!(instance_ray_mask(0x01, pane), 0x01 | 0x08 | 0x20);
     }
 
     #[test]

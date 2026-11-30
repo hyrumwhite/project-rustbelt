@@ -45,7 +45,11 @@ pub struct RaytracingMesh3d(pub Handle<Mesh>);
 pub struct RaytracingMask(pub u8);
 
 impl RaytracingMask {
-    /// Seen by rays leaving points near [`super::SolarikNearRays`]'s centre.
+    /// Seen by rays leaving points near [`super::SolarikNearRays`]'s centre;
+    /// alone (`RaytracingMask(NEAR)`), by those alone: a first-person
+    /// weapon's panes, posed for the camera's view, which the camera's own
+    /// rays meet and the world's shadow rays don't (`RAY_NO_CULL` leaves
+    /// bit 0 out).
     pub const NEAR: u8 = 1 << 0;
     /// Seen by rays from everywhere else only.
     pub const AWAY: RaytracingMask = RaytracingMask(1 << 1);

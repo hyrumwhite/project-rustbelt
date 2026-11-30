@@ -1094,6 +1094,9 @@ struct ModelPiece {
     surface: Surface,
     /// Its shader, for change colours.
     shader: Option<ShaderUse>,
+    /// A crystal's triangles, which cast a shadow through glass (see
+    /// [`ShadowPane`]).
+    pane: Option<Arc<PaneSource>>,
 }
 
 /// A whole model part as one mesh skinned to the model's nodes (each vertex
@@ -1169,6 +1172,234 @@ const FIRST_PERSON_CAMOUFLAGE_THICKNESS: f32 = 0.0;
 fn camouflage_all_layers() -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ALL.get_or_init(|| std::env::var("HALO_RT_CAMOUFLAGE_LAYERS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether a first-person model's panes (the Needler's needles, the only
+/// first-person parts in the rays' scene: the camera's pane pass traces
+/// them) are met by rays leaving points near the camera alone
+/// (`RaytracingMask(NEAR)` alone, which Solarik's away rays leave out;
+/// `SolarikNearRays`), as the first-person player's body is by the others
+/// alone. They are posed for the camera's view, not where the player's
+/// hands hold the weapon, so the world's shadow rays saw them where nothing
+/// is: on a30 (26 November play feedback, "needler shadows are misplaced")
+/// the needles' blue shadow on a tree trunk lay down and left of the
+/// weapon's own, which is the third-person weapon's in the body's hands
+/// (whose needles are a transparent shader the rays never see, so they
+/// cast none). Now the world's shadows are the body's weapon's alone; the
+/// first-person weapon and surfaces within `NEAR_RAYS_RADIUS` of the camera
+/// still see the panes. `HALO_RT_FIRST_PERSON_PANES_NEAR=0` the old (met by
+/// every ray). Read once.
+fn first_person_panes_near() -> bool {
+    static NEAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NEAR.get_or_init(|| !std::env::var("HALO_RT_FIRST_PERSON_PANES_NEAR").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether a first-person model's opaque rigid pieces (the weapon's body;
+/// the arms are skinned and stay the camera's alone) are in the rays' scene
+/// for the rays leaving points near the camera alone (`RaytracingMask(NEAR)`,
+/// as its panes are, see [`first_person_panes_near`]): the first-person
+/// weapon shadows itself. Without them nothing of it was there for its own
+/// pixels' shadow rays, which met only the world and the weapon's needles
+/// (29 November, a30: the Needler's lower body under its hood lit by the sun
+/// through the hood, "light and needles are passing through to this
+/// secondary body of the needler. an area that should be occluded"). A
+/// masked instance is no light (Solarik's binder), so a glowing part lights
+/// nothing more. `HALO_RT_FIRST_PERSON_OCCLUDERS=0` the old. Read once.
+fn first_person_occluders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("HALO_RT_FIRST_PERSON_OCCLUDERS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The transparent shaders of third-person models whose surfaces are solid
+/// crystals, by tag name, and the tint of the glass they cast their shadow
+/// through: the Needler's needles (`needler luminous 3p`, an additive chicago
+/// shader the rays never see, so the weapon in the first-person player's
+/// hands, whose body alone shadows the world, cast its shadow without them;
+/// 26 November, "can we add them to the model so they show up?"). Their tint
+/// is the first-person needles' own glass shader's (`needler luminous`,
+/// group sgla), whose blue shadow was liked. No other transparent part
+/// casts: the plasma weapons' glows, the Needler's core, the sword, shields
+/// and camouflage are glows or energy, not solids.
+const SHADOW_CASTING_PANES: [(&str, [f32; 3]); 1] = [("weapons\\needler\\shaders\\needler luminous 3p", [0.658824, 0.701961, 1.0])];
+
+/// Whether the first-person player's third-person weapon's crystal parts
+/// ([`SHADOW_CASTING_PANES`]) cast their shadow through glass of their tint,
+/// seen by rays from away from the camera alone as the body that holds it
+/// (a [`ShadowPane`]), cut back as the shader's texture animation retracts
+/// them (the needles, by the ammunition). `HALO_RT_NEEDLE_SHADOWS=0` the old
+/// (none), `=r,g,b` another tint (sRGB). Read once.
+fn needle_shadows() -> Option<Option<[f32; 3]>> {
+    static SETTING: std::sync::OnceLock<Option<Option<[f32; 3]>>> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| match std::env::var("HALO_RT_NEEDLE_SHADOWS") {
+        Ok(text) if text.trim() == "0" => None,
+        Ok(text) => {
+            let values: Vec<f32> = text.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            Some(<[f32; 3]>::try_from(values).ok())
+        }
+        Err(_) => Some(None),
+    })
+}
+
+/// A third-person model part's crystal ([`SHADOW_CASTING_PANES`]) as glass
+/// for the rays, under the part's node, in the rays' scene only while its
+/// object is the first-person player's body's (`RaytracingMask::AWAY`, which
+/// crate::bridge gives the body and what it holds): the camera sees the
+/// first-person weapon's own needles, and the camera's glass pass, tracing
+/// from the camera, never meets an away-only instance while the near rays
+/// are on (they are while there is a first-person player). Another object's
+/// (an AI's Needler, one on the ground) is never in the scene: with no
+/// first-person player (a cutscene) the camera's rays meet away-only
+/// instances, and its glass would be drawn over the needles the camera
+/// draws. [`update_shadow_panes`] keeps it.
+#[derive(Component)]
+pub struct ShadowPane {
+    root: Entity,
+    source: Arc<PaneSource>,
+    /// this object's own copy, cut back
+    mesh: Handle<Mesh>,
+    /// the texture coordinate it is cut back to (`PaneSource::cut`), None
+    /// before the first
+    shown: Option<f32>,
+    /// nothing left of it (all retracted)
+    empty: bool,
+}
+
+/// A crystal part's triangles, kept (a mesh's data leaves for the GPU once
+/// drawn) to be cut back as its object's functions change.
+pub struct PaneSource {
+    tint: [f32; 3],
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    uvs: Vec<Vec2>,
+    tangents: Vec<Vec4>,
+    indices: Vec<u32>,
+    retract: Option<PaneRetract>,
+}
+
+/// How a crystal part is cut back: its shader's first map's offset in u is
+/// `scale` times object function `function` (A-D: 0-3), the map is clamped
+/// in u and its first column black (the Needler's needles, a 128x8 strip,
+/// each needle along a sixteenth of it), so what shows is where `u + offset`
+/// is past that column, `cut` (half way through the filter's blend from it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PaneRetract {
+    function: usize,
+    scale: f32,
+    cut: f32,
+}
+
+impl PaneSource {
+    /// The part with what is left of it where its texture coordinate u is
+    /// `threshold` or more (all of it for None); None where nothing is.
+    fn mesh(&self, threshold: Option<f32>) -> Option<Mesh> {
+        #[derive(Clone, Copy)]
+        struct Corner {
+            p: Vec3,
+            n: Vec3,
+            uv: Vec2,
+            t: Vec4,
+        }
+        let corner = |i: u32| {
+            let i = i as usize;
+            Corner {
+                p: self.positions.get(i).copied().unwrap_or_default(),
+                n: self.normals.get(i).copied().unwrap_or(Vec3::Y),
+                uv: self.uvs.get(i).copied().unwrap_or_default(),
+                t: self.tangents.get(i).copied().unwrap_or(Vec4::new(1.0, 0.0, 0.0, 1.0)),
+            }
+        };
+        let lerp = |a: Corner, b: Corner, f: f32| Corner {
+            p: a.p.lerp(b.p, f),
+            n: a.n.lerp(b.n, f).normalize_or(a.n),
+            uv: a.uv.lerp(b.uv, f),
+            t: a.t.truncate().lerp(b.t.truncate(), f).normalize_or(a.t.truncate()).extend(a.t.w),
+        };
+        let (mut positions, mut normals, mut uvs, mut tangents) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for triangle in self.indices.chunks_exact(3) {
+            let corners = [corner(triangle[0]), corner(triangle[1]), corner(triangle[2])];
+            // (the triangle clipped to u >= threshold, a polygon of up to four
+            // corners in the triangle's winding)
+            let mut kept: Vec<Corner> = Vec::with_capacity(4);
+            match threshold {
+                None => kept.extend(corners),
+                Some(threshold) => {
+                    for k in 0..3 {
+                        let (a, b) = (corners[k], corners[(k + 1) % 3]);
+                        let (da, db) = (a.uv.x - threshold, b.uv.x - threshold);
+                        if da >= 0.0 {
+                            kept.push(a);
+                        }
+                        if (da >= 0.0) != (db >= 0.0) {
+                            kept.push(lerp(a, b, da / (da - db)));
+                        }
+                    }
+                }
+            }
+            for k in 1..kept.len().saturating_sub(1) {
+                for c in [kept[0], kept[k], kept[k + 1]] {
+                    positions.push(c.p.to_array());
+                    normals.push(c.n.to_array());
+                    uvs.push(c.uv.to_array());
+                    tangents.push(c.t.to_array());
+                }
+            }
+        }
+        if positions.is_empty() {
+            return None;
+        }
+        let indices = (0..positions.len() as u32).collect();
+        Some(
+            Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, tangents)
+                .with_inserted_indices(Indices::U32(indices)),
+        )
+    }
+
+    /// The u it is cut back to with its object's function values (None:
+    /// not cut back), in 1024ths so that a value's noise makes no new mesh.
+    fn cut(&self, values: &[f32; 4]) -> Option<f32> {
+        let retract = self.retract?;
+        let threshold = retract.cut - retract.scale * values.get(retract.function).copied().unwrap_or(0.0);
+        Some((threshold * 1024.0).round() / 1024.0)
+    }
+}
+
+/// Keeps each [`ShadowPane`] cut back as its object's functions say, and in
+/// the rays' scene only while its object is the first-person player's
+/// body's (its `RaytracingMask::AWAY`, set and taken away by crate::bridge)
+/// with something of it left, and the camera follows the game's (a camera
+/// flying free sees the body and the weapon's own needles, and the near
+/// rays are round the game's camera, not it).
+pub fn update_shadow_panes(
+    mut commands: Commands,
+    mut panes: Query<(Entity, &mut ShadowPane, Option<&bevy_solarik::scene::RaytracingMask>, Has<RaytracingMesh3d>)>,
+    objects: Query<&ObjectFunctions>,
+    follow: Option<Res<crate::bridge::FollowGame>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    for (entity, mut pane, mask, in_scene) in &mut panes {
+        if let Ok(functions) = objects.get(pane.root)
+            && let Some(threshold) = pane.source.cut(&functions.values)
+            && pane.shown != Some(threshold)
+        {
+            let mesh = pane.source.mesh(Some(threshold));
+            pane.empty = mesh.is_none();
+            if let Some(mesh) = mesh {
+                let _ = meshes.insert(pane.mesh.id(), mesh);
+            }
+            pane.shown = Some(threshold);
+        }
+        let body = mask.is_some_and(|mask| *mask == bevy_solarik::scene::RaytracingMask::AWAY);
+        let wanted = body && !pane.empty && follow.as_ref().is_none_or(|follow| follow.0);
+        if wanted && !in_scene {
+            commands.entity(entity).insert(RaytracingMesh3d(pane.mesh.clone()));
+        } else if !wanted && in_scene {
+            commands.entity(entity).remove::<RaytracingMesh3d>();
+        }
+    }
 }
 
 /// Whether a model (by its tag path) is a first-person one, the weapons'
@@ -1440,6 +1671,8 @@ pub struct LevelBuilder {
     /// Transparent materials left out of an object's effect (their shaders'
     /// IGNORE_EFFECT): no depth for a self-occluding object.
     ignores_effect: HashSet<AssetId<HaloTransparentMaterial>>,
+    /// The crystals' shadow glass, by tint ([`ShadowPane`]).
+    shadow_pane_materials: HashMap<[u32; 3], Handle<StandardMaterial>>,
     pub stats: LevelStats,
 }
 
@@ -1472,6 +1705,7 @@ impl LevelBuilder {
             modifier_shader: None,
             self_occluding: false,
             ignores_effect: HashSet::default(),
+            shadow_pane_materials: HashMap::default(),
             textures: TextureCache::new(bc_supported),
             surfaces: HashMap::default(),
             permutation: 0,
@@ -1555,9 +1789,21 @@ impl LevelBuilder {
             self.adopt(commands, level);
             // (its water surfaces, for a skirt: see WATER_SKIRTS)
             let mut seas: Vec<SeaPart> = Vec::new();
-            for (material_index, material) in loaded.materials()?.into_iter().enumerate() {
+            for (material_index, mut material) in loaded.materials()?.into_iter().enumerate() {
                 if material.indices.is_empty() {
                     continue;
+                }
+                // (a piece the level placed above its ground, lowered onto
+                // it: see STRUCTURE_PLACEMENT_FIXES)
+                if placement_fixes_on() {
+                    let shader_name = material.shader.datum.and_then(|d| self.cache.tag(d).ok()).map_or_else(String::new, |t| t.name.clone());
+                    for fix in STRUCTURE_PLACEMENT_FIXES.iter().filter(|f| f.map.eq_ignore_ascii_case(&self.stats.map_name) && f.shader.eq_ignore_ascii_case(&shader_name)) {
+                        let moved = fix.apply(&mut material.vertices);
+                        if moved == 0 {
+                            continue;
+                        }
+                        info!("placement fix: {} bsp {} {} at {:?} lowered {} ({moved} vertices)", fix.map, reference.index, fix.shader, fix.bottom, fix.lower);
+                    }
                 }
                 let shader = self.surface(material.shader, 0, assets);
                 let Some(surface) = shader.surface else {
@@ -1775,13 +2021,30 @@ impl LevelBuilder {
         }
         // Plus a margin for the objects and the sky's water outside the
         // BSPs; a new level's bounds reset the cache.
+        // No finite box (a level with no structure, or BSPs whose bounds are
+        // infinite or empty: the main menu's, whose fold gave ±inf and NRC
+        // was configured over it): no bounds, the old level's removed, and
+        // NRC off on the world cache until a level with bounds.
         #[cfg(feature = "nrc")]
-        if let Some((min, max)) = nrc_bounds {
-            const MARGIN: f32 = 50.0;
-            commands.insert_resource(bevy_solarik::SolarikNrcSceneBounds {
-                min: min - Vec3::splat(MARGIN),
-                max: max + Vec3::splat(MARGIN),
-            });
+        match nrc_bounds.filter(|(min, max)| min.is_finite() && max.is_finite() && min.cmplt(*max).all()) {
+            Some((min, max)) => {
+                const MARGIN: f32 = 50.0;
+                // (the scene generation kept: a reload of the same bounds is not
+                // a scene change by itself; new bounds reset NRC anyway)
+                let (min, max) = (min - Vec3::splat(MARGIN), max + Vec3::splat(MARGIN));
+                commands.queue(move |world: &mut World| {
+                    let generation = world.get_resource::<bevy_solarik::SolarikNrcSceneBounds>().map_or(0, |b| b.generation);
+                    world.insert_resource(bevy_solarik::SolarikNrcSceneBounds { min, max, generation });
+                });
+            }
+            None => {
+                if let Some((min, max)) = nrc_bounds {
+                    info!(target: "nrc", "the level's BSP bounds {min}..{max} are not a finite box: no NRC scene bounds");
+                }
+                commands.queue(|world: &mut World| {
+                    world.remove_resource::<bevy_solarik::SolarikNrcSceneBounds>();
+                });
+            }
         }
         self.stats.texture_failures = self.textures.failures;
         Ok(())
@@ -2526,7 +2789,13 @@ impl LevelBuilder {
                         // through them, and composites the camera's panes in
                         // place of the raster draw once it can
                         Surface::Blended(material) if traced_use => {
-                            drawn.insert((MeshMaterial3d(material.clone()), RaytracingMesh3d(mesh.clone()), TracedMesh(mesh.clone())))
+                            drawn.insert((MeshMaterial3d(material.clone()), RaytracingMesh3d(mesh.clone()), TracedMesh(mesh.clone())));
+                            // (a first-person pane, the Needler's needles:
+                            // see first_person_panes_near)
+                            if self.first_person && first_person_panes_near() {
+                                drawn.insert(bevy_solarik::scene::RaytracingMask(bevy_solarik::scene::RaytracingMask::NEAR));
+                            }
+                            &mut drawn
                         }
                         Surface::Blended(material) => drawn.insert(MeshMaterial3d(material.clone())),
                         Surface::Solid(_) => unreachable!(),
@@ -2836,13 +3105,19 @@ impl LevelBuilder {
                     ..v
                 };
                 for (node, indices) in by_node {
-                    let mesh = assets.meshes.add(build_model_mesh(source().map(inset), &indices, shader.uv_scale));
-                    pieces.push(ModelPiece { node, mesh, surface: surface.clone(), shader: shader_use });
+                    let built = build_model_mesh(source().map(inset), &indices, shader.uv_scale);
+                    // (a crystal's, for its shadow: see ShadowPane)
+                    let pane = match (&surface, shader_use) {
+                        (Surface::Transparent(_), Some(shader)) => self.pane_source(shader, &built),
+                        _ => None,
+                    };
+                    let mesh = assets.meshes.add(built);
+                    pieces.push(ModelPiece { node, mesh, surface: surface.clone(), shader: shader_use, pane });
                     if both_ways {
                         let back = |v: SourceVertex| SourceVertex { normal: v.normal.map(|n| -n), ..inset(v) };
                         let indices: Vec<u32> = indices.chunks_exact(3).flat_map(|t| [t[0], t[2], t[1]]).collect();
                         let mesh = assets.meshes.add(build_model_mesh(source().map(back), &indices, shader.uv_scale));
-                        pieces.push(ModelPiece { node, mesh, surface: surface.clone(), shader: shader_use });
+                        pieces.push(ModelPiece { node, mesh, surface: surface.clone(), shader: shader_use, pane: None });
                     }
                 }
                 // the whole part, skinned: each vertex follows its nodes by
@@ -3066,6 +3341,17 @@ impl LevelBuilder {
             // their panes: posed for its view, in the rays' scene they'd be
             // reflected and shadow where nothing is, and the panes traced
             // from the camera, the sea's, showed their outline around them)
+            // (but an opaque piece for the near rays alone: see
+            // first_person_occluders)
+            if self.first_person
+                && !pane
+                && first_person_occluders()
+                && matches!(&surface, Surface::Solid(SolidSurface { unseen: false, .. }))
+                && let Some(occluder) =
+                    self.spawn_mesh_as(commands, nodes[piece.node], format!("{} (occluder)", model.name), piece.mesh.clone(), &surface, MeshUse::Traced)
+            {
+                commands.entity(occluder).insert(bevy_solarik::scene::RaytracingMask(bevy_solarik::scene::RaytracingMask::NEAR));
+            }
             let mode = match mode {
                 _ if !self.first_person || pane => mode,
                 MeshUse::Both => MeshUse::Raster(None),
@@ -3077,6 +3363,10 @@ impl LevelBuilder {
             // (Cortana's glow, for reflections: see REFLECTED_GLOWS)
             if let Some(traced) = traced {
                 self.spawn_reflected_glow(commands, nodes[piece.node], &model.name, traced, piece.mesh.clone(), &surface, piece.shader, assets);
+            }
+            // (a crystal's shadow: see ShadowPane)
+            if let Some(source) = piece.pane.as_ref().filter(|_| !self.first_person) {
+                self.spawn_shadow_pane(commands, root, nodes[piece.node], &model.name, source, assets);
             }
         }
         // the bending parts, under the model's root node, given a mesh
@@ -3918,6 +4208,84 @@ impl LevelBuilder {
                 periodic_tables: crate::material::PERIODIC_TABLES.get().cloned().unwrap_or_default(),
             },
         }))
+    }
+
+    /// A model part's triangles kept for its shadow through glass, where its
+    /// transparent shader is a crystal's ([`SHADOW_CASTING_PANES`]) and
+    /// [`needle_shadows`] is on; how its shader's first map's animation cuts
+    /// it back, if it does (`PaneRetract`).
+    fn pane_source(&self, shader: ShaderUse, mesh: &Mesh) -> Option<Arc<PaneSource>> {
+        let tuned = needle_shadows()?;
+        let tag = self.cache.tag(shader.datum).ok()?;
+        let tint = SHADOW_CASTING_PANES.iter().find(|(name, _)| tag.name.eq_ignore_ascii_case(name)).map(|&(_, tint)| tint)?;
+        let tint = tuned.unwrap_or(tint);
+        let float3 = |attribute| match mesh.attribute(attribute) {
+            Some(VertexAttributeValues::Float32x3(values)) => values.iter().map(|&v| Vec3::from(v)).collect(),
+            _ => Vec::new(),
+        };
+        let uvs = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+            Some(VertexAttributeValues::Float32x2(values)) => values.iter().map(|&v| Vec2::from(v)).collect(),
+            _ => Vec::new(),
+        };
+        let tangents = match mesh.attribute(Mesh::ATTRIBUTE_TANGENT) {
+            Some(VertexAttributeValues::Float32x4(values)) => values.iter().map(|&v| Vec4::from(v)).collect(),
+            _ => Vec::new(),
+        };
+        let indices = match mesh.indices() {
+            Some(Indices::U32(indices)) => indices.clone(),
+            Some(Indices::U16(indices)) => indices.iter().map(|&i| i as u32).collect(),
+            None => Vec::new(),
+        };
+        // (its first map's u offset by an object function, the map clamped
+        // in u: what is past its first column shows)
+        let info = shader::shader_info(&self.cache, TagRef { group: 0, datum: Some(shader.datum) }).ok().flatten();
+        let map = info.as_ref().and_then(|info| info.transparent.as_ref()).and_then(|t| t.maps.first().cloned().flatten());
+        let retract = map.and_then(|map| {
+            let u = map.animation.u;
+            let width = map.bitmap.datum.and_then(|datum| bitmap_size(&self.cache, datum)).map_or(128.0, |size| size.x.max(1.0));
+            ((1..=4).contains(&u.source) && u.function == shader::PERIODIC_ONE).then(|| PaneRetract {
+                function: u.source as usize - 1,
+                scale: u.scale,
+                cut: 1.0 / width,
+            })
+        });
+        Some(Arc::new(PaneSource { tint, positions: float3(Mesh::ATTRIBUTE_POSITION), normals: float3(Mesh::ATTRIBUTE_NORMAL), uvs, tangents, indices, retract }))
+    }
+
+    /// A crystal part's shadow glass under its node (see [`ShadowPane`]),
+    /// out of the rays' scene until [`update_shadow_panes`] puts it in.
+    fn spawn_shadow_pane(&mut self, commands: &mut Commands, root: Entity, parent: Entity, model: &str, source: &Arc<PaneSource>, assets: &mut LevelAssets) {
+        let Some(whole) = source.mesh(None) else { return };
+        let [r, g, b] = source.tint;
+        let material = self
+            .shadow_pane_materials
+            .entry(source.tint.map(f32::to_bits))
+            .or_insert_with(|| {
+                // (a smooth thin pane as the map's glass, plain glass's
+                // reflectance: see glass_or_water_material)
+                assets.materials.add(StandardMaterial {
+                    base_color: Color::srgba(r, g, b, 1.0),
+                    perceptual_roughness: 0.05,
+                    reflectance: (PLAIN_GLASS_F0 / 0.16).sqrt(),
+                    specular_transmission: 1.0,
+                    alpha_mode: AlphaMode::Blend,
+                    cull_mode: None,
+                    double_sided: true,
+                    ..default()
+                })
+            })
+            .clone();
+        let mesh = assets.meshes.add(whole);
+        debug!("{model}: a crystal's shadow pane, cut back by {:?}", source.retract);
+        commands.spawn((
+            Name::new(format!("{model} (shadow pane)")),
+            TracedMesh(mesh.clone()),
+            MeshMaterial3d(material),
+            Visibility::Inherited,
+            Transform::default(),
+            ChildOf(parent),
+            ShadowPane { root, source: source.clone(), mesh, shown: None, empty: false },
+        ));
     }
 
     /// Glass and water as smooth, thin panes: Halo draws them in several
@@ -4860,6 +5228,21 @@ pub struct TracedMesh(pub Handle<Mesh>);
 #[derive(Component)]
 pub struct OnBsps(pub u32);
 
+/// Tells NRC the scene inside its bounds was replaced (the active BSP
+/// changed): `SolarikNrcSceneBounds::generation` bumped, which
+/// `SOLARIK_NRC_ON_SCENE_CHANGE` acts on. Nothing without the feature or
+/// before the bounds are set.
+pub(crate) fn nrc_scene_changed(commands: &mut Commands) {
+    #[cfg(feature = "nrc")]
+    commands.queue(|world: &mut World| {
+        if let Some(mut bounds) = world.get_resource_mut::<bevy_solarik::SolarikNrcSceneBounds>() {
+            bounds.generation = bounds.generation.wrapping_add(1);
+        }
+    });
+    #[cfg(not(feature = "nrc"))]
+    let _ = commands;
+}
+
 /// Puts hidden ray-traced meshes out of the ray-traced scene, and shown ones
 /// back; not a masked one (`RaytracingMask`), hidden for the camera alone:
 /// the first-person player's body, which shadows the world. (It went out
@@ -4873,15 +5256,21 @@ pub fn sync_traced_visibility(
     mut commands: Commands,
     traced: Query<
         (Entity, &TracedMesh, &InheritedVisibility, Has<RaytracingMesh3d>, Option<&bevy_solarik::scene::RaytracingMask>),
-        Or<(Changed<InheritedVisibility>, Changed<bevy_solarik::scene::RaytracingMask>)>,
+        (Or<(Changed<InheritedVisibility>, Changed<bevy_solarik::scene::RaytracingMask>)>, Without<ShadowPane>),
     >,
-    all: Query<(Entity, &TracedMesh, &InheritedVisibility, Has<RaytracingMesh3d>, Option<&bevy_solarik::scene::RaytracingMask>)>,
+    // (a crystal's shadow glass its own: update_shadow_panes)
+    all: Query<(Entity, &TracedMesh, &InheritedVisibility, Has<RaytracingMesh3d>, Option<&bevy_solarik::scene::RaytracingMask>), Without<ShadowPane>>,
     mut unmasked: RemovedComponents<bevy_solarik::scene::RaytracingMask>,
 ) {
     let unmasked: Vec<Entity> = unmasked.read().collect();
     for (entity, mesh, visibility, in_scene, mask) in traced.iter().chain(unmasked.iter().filter_map(|&e| all.get(e).ok())) {
+        // (a first-person pane's NEAR mask is for where it's met, not
+        // hidden for the camera: hidden, it goes out, see
+        // first_person_panes_near)
         let masked = mask.is_some_and(|mask| {
-            *mask != bevy_solarik::scene::RaytracingMask::LIGHT_ONLY && *mask != bevy_solarik::scene::RaytracingMask::REFLECTED
+            *mask != bevy_solarik::scene::RaytracingMask::LIGHT_ONLY
+                && *mask != bevy_solarik::scene::RaytracingMask::REFLECTED
+                && mask.0 != bevy_solarik::scene::RaytracingMask::NEAR
         });
         let wanted = visibility.get() || masked;
         if wanted && !in_scene {
@@ -5180,6 +5569,67 @@ fn card_under(card: &LuminanceGrid, corners: [Vec2; 3]) -> (f32, f32) {
 /// water is bounded by land.
 const WATER_SKIRTS: [(&str, f32); 1] = [("b30", 80_000.0)];
 
+/// A piece of a level's structure (its BSP's render triangles) placed above
+/// its ground, lowered onto it: the vertices of `shader`'s triangles on
+/// `map` within [`PLACEMENT_FIX_RADIUS`] across of `bottom` (the piece's
+/// bottom centre as the map has it, world units) and no lower than it, by
+/// `lower` world units.
+#[derive(Debug, Clone, Copy)]
+struct StructurePlacementFix {
+    map: &'static str,
+    shader: &'static str,
+    bottom: [f32; 3],
+    lower: f32,
+}
+
+/// The structure's pieces lowered onto their ground (the user on 29
+/// November, of a30: "is it possible to lower or remove this floating tree
+/// sprite?"; in the game too, shown by the traced shadow): one of a30's
+/// filler pines, a single upright card of `trees_filler` 14.5 units tall on
+/// the highland south-west of the first clearing, its bottom edge 0.70 to
+/// 1.69 units above the slope beneath it (1.00 under its trunk), the slope
+/// falling away toward the clearing so the trunk's shadow fell well short of
+/// it. The card has no collision (the BSP's collision has no surface along
+/// it), so the game's collision is unchanged and the viewer, which draws and
+/// traces the structure from the map, is the one place to move it. Lowered
+/// by 1.8, its whole bottom edge in the ground (the trunk's foot 0.8 under).
+/// `HALO_RT_PLACEMENT_FIXES=0` the old.
+const STRUCTURE_PLACEMENT_FIXES: [StructurePlacementFix; 1] =
+    [StructurePlacementFix { map: "a30", shader: "levels\\a30\\shaders\\trees_filler", bottom: [-113.20, -43.88, 87.95], lower: 1.8 }];
+
+/// How far across from a fix's bottom centre its vertices are (world units):
+/// the a30 card's bottom edge is 4.8 long, its neighbours' nearest corners
+/// 8 away.
+const PLACEMENT_FIX_RADIUS: f32 = 3.0;
+
+/// How far above its bottom centre a fix's vertices are at the most (world
+/// units): the card is 14.5 tall.
+const PLACEMENT_FIX_HEIGHT: f32 = 20.0;
+
+impl StructurePlacementFix {
+    /// Lowers the piece's vertices; how many were moved.
+    fn apply(&self, vertices: &mut [halo_map::bsp::Vertex]) -> usize {
+        let mut moved = 0;
+        for v in vertices.iter_mut().filter(|v| self.holds(v.position)) {
+            v.position[2] -= self.lower;
+            moved += 1;
+        }
+        moved
+    }
+
+    fn holds(&self, p: [f32; 3]) -> bool {
+        let across = ((p[0] - self.bottom[0]).powi(2) + (p[1] - self.bottom[1]).powi(2)).sqrt();
+        across <= PLACEMENT_FIX_RADIUS && p[2] >= self.bottom[2] - 0.01 && p[2] <= self.bottom[2] + PLACEMENT_FIX_HEIGHT
+    }
+}
+
+/// Whether [`STRUCTURE_PLACEMENT_FIXES`] apply: `HALO_RT_PLACEMENT_FIXES=0`
+/// the old.
+fn placement_fixes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HALO_RT_PLACEMENT_FIXES").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The skirt's pieces: each outline edge cut so that none spans more than
 /// this angle from the water's centre (radians), so that its far edge, a
 /// chord, stays near the circle (at 2°, within 1.5·10⁻⁴ of the radius).
@@ -5443,6 +5893,87 @@ fn build_mesh_oriented(vertices: impl Iterator<Item = SourceVertex>, indices: &[
 mod tests {
     use super::*;
     use halo_map::objects::ObjectKind;
+
+    /// The a30 card's fix moves its own four corners and none of its
+    /// neighbours' (corners as the map has them).
+    #[test]
+    fn placement_fix_moves_the_card_alone() {
+        let fix = STRUCTURE_PLACEMENT_FIXES[0];
+        let at = |p: [f32; 3]| halo_map::bsp::Vertex { position: p, ..Default::default() };
+        let mut vertices = vec![
+            at([-111.857, -45.865, 102.482]),
+            at([-114.541, -41.890, 87.952]),
+            at([-111.857, -45.865, 87.952]),
+            at([-114.541, -41.890, 102.482]),
+            // the neighbouring cards' bottom centres and the ground beneath the card
+            at([-104.71, -45.78, 81.13]),
+            at([-110.40, -52.67, 83.26]),
+            at([-113.20, -43.88, 86.96]),
+        ];
+        assert_eq!(fix.apply(&mut vertices), 4);
+        assert!((vertices[1].position[2] - (87.952 - 1.8)).abs() < 1e-4);
+        assert_eq!(vertices[4].position[2], 81.13);
+        assert_eq!(vertices[6].position[2], 86.96);
+    }
+
+    /// A strip of two needles along u (0 to 0.5 and 0.5 to 1), one quad each,
+    /// retracted by function C as the Needler's (scale -1, cut 1/128).
+    fn two_needles() -> PaneSource {
+        let mut positions = Vec::new();
+        let mut uvs = Vec::new();
+        let mut indices = Vec::new();
+        for (k, (u0, u1)) in [(0.0f32, 0.5f32), (0.5, 1.0)].into_iter().enumerate() {
+            let base = positions.len() as u32;
+            let x = k as f32;
+            positions.extend([Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0), Vec3::new(x + 1.0, 0.1, 0.0), Vec3::new(x, 0.1, 0.0)]);
+            uvs.extend([Vec2::new(u0, 0.0), Vec2::new(u1, 0.0), Vec2::new(u1, 1.0), Vec2::new(u0, 1.0)]);
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        PaneSource {
+            tint: [1.0; 3],
+            normals: vec![Vec3::Z; positions.len()],
+            tangents: vec![Vec4::new(1.0, 0.0, 0.0, 1.0); positions.len()],
+            positions,
+            uvs,
+            indices,
+            retract: Some(PaneRetract { function: 2, scale: -1.0, cut: 1.0 / 128.0 }),
+        }
+    }
+
+    fn mesh_uvs(mesh: &Mesh) -> Vec<[f32; 2]> {
+        match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+            Some(VertexAttributeValues::Float32x2(values)) => values.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A crystal's shadow glass is cut back where its texture's offset puts
+    /// its u before the map's black first column: whole at full ammunition
+    /// (but the sliver within that column), the first needle gone and the
+    /// second cut along its length halfway through, nothing at none.
+    #[test]
+    fn shadow_pane_retracts_by_its_function() {
+        let source = two_needles();
+        assert_eq!(source.mesh(None).map(|m| mesh_uvs(&m).len()), Some(12));
+        let full = source.cut(&[0.0, 0.7, 0.0, 0.0]).unwrap();
+        assert!((full - 1.0 / 128.0).abs() < 1e-3);
+        let half = source.cut(&[0.0, 0.0, 0.75, 0.0]).unwrap();
+        let mesh = source.mesh(Some(half)).unwrap();
+        let uvs = mesh_uvs(&mesh);
+        assert!(uvs.iter().all(|uv| uv[0] >= half - 1e-5));
+        // (the second needle alone, cut along x from 1.5ish to 2: its first
+        // triangle cut to a quad, two, its second to a triangle)
+        assert_eq!(uvs.len(), 9);
+        let positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+            Some(VertexAttributeValues::Float32x3(values)) => values.clone(),
+            _ => Vec::new(),
+        };
+        assert!(positions.iter().all(|p| p[0] >= 1.5 && p[0] <= 2.0 + 1e-5));
+        assert!(source.mesh(source.cut(&[0.0, 0.0, 1.0, 0.0])).is_none());
+        // (one with no animation is never cut back)
+        let still = PaneSource { retract: None, ..two_needles() };
+        assert_eq!(still.cut(&[1.0; 4]), None);
+    }
 
     /// A square sea round a square island, as two loops of boundary edges,
     /// its vertices split at a seam as a BSP's are by material: the outline

@@ -18,7 +18,8 @@ import bevy_solarik::scene::raytracing_scene_bindings::light_sources;
 import bevy_solarik::scene::raytracing_scene_bindings::directional_lights;
 import bevy_solarik::scene::raytracing_scene_bindings::has_sun;
 import bevy_pbr::render::utils::rand_u;
-import bevy_solarik::scene::sampling::trace_light_transmission_with_support;
+import bevy_solarik::scene::sampling::trace_hit_light_transmission_with_support;
+import bevy_solarik::scene::raytracing_scene_bindings::HIT_RAY_T_MIN;
 import bevy_solarik::scene::sampling::trace_shadow_transmission_impl;
 import bevy_solarik::scene::raytracing_scene_bindings::trace_ray;
 import bevy_solarik::scene::raytracing_scene_bindings::resolve_ray_hit_full;
@@ -104,7 +105,9 @@ fn sample_di(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
         let sun = calculate_resolved_light_contribution(resolved, geometry_data.world_position, geometry_data.world_normal);
         let contribution = sun.radiance * saturate(dot(sun.wi, geometry_data.world_normal)) * sun.inverse_pdf;
         if any(contribution > vec3(0.0)) {
-            let shadow = trace_light_transmission_with_support(geometry_data.world_position + (geometry_data.world_normal * ray_epsilon(geometry_data.world_position)), resolved.world_position);
+            // (from HIT_RAY_T_MIN: a cell made at a wall's foot took the sun
+            // through the floor, raytracing_scene_bindings' HIT_RAY_T_MIN)
+            let shadow = trace_hit_light_transmission_with_support(geometry_data.world_position + (geometry_data.world_normal * ray_epsilon(geometry_data.world_position)), resolved.world_position);
             new_radiance = vec4(new_radiance.rgb + contribution * shadow.energy.rgb, new_radiance.w);
         }
     }
@@ -148,7 +151,7 @@ fn sample_gi_ray(cell_index: u32, world_position: vec3<f32>, world_normal: vec3<
     // upstream's shorter ray had them.
     let offset = ray_epsilon(world_position);
     let origin = world_position + world_normal * offset;
-    let ray = trace_ray(origin, ray_direction, RAY_T_MIN, ray_max_distance(), RAY_FLAG_NONE);
+    let ray = trace_ray(origin, ray_direction, HIT_RAY_T_MIN, ray_max_distance(), RAY_FLAG_NONE);
     // trace_ray skips thin panes when finding the endpoint. Apply their energy
     // to this new cache sample once, excluding the endpoint itself (stopped
     // the hit's ray_epsilon short of it; the support, w, is the way from the

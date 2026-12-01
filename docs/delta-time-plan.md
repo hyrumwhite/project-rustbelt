@@ -1,0 +1,211 @@
+# Delta time: plan
+
+Asked for on 1 December 2026: replace the game's fixed 30 Hz tick with a
+simulation that advances by the frame's own time step. Branch `delta-time`.
+
+This file is the plan and the ledger. Each phase ends with the game playable,
+the old behaviour behind a switch, and its checks run. The ledger at the end
+says which systems have moved.
+
+## The idea
+
+The tick stays the **unit of time** (1/30 s). What changes is the size of a
+simulation **step**: a step advances `s` ticks, with `0 < s <= 1`, instead of
+always exactly one.
+
+Keeping the unit means the map's baked per-tick fields, the constants in the
+code, the scripts' sleeps and the 16-bit tick timers all keep their meaning. No
+tag data is converted. Each piece of code is changed only in how it applies its
+per-tick quantity to a step:
+
+| Kind of code today | In a step of `s` ticks |
+|---|---|
+| `position += velocity` | `position += velocity * s` |
+| `velocity += acceleration` | `velocity += acceleration * s` |
+| `value *= k` (damping) | `value *= step_decay(k, s)`, which is `k^s` and exactly `k` at `s == 1` |
+| `value += (target - value) * k` (easing) | `value += (target - value) * (1 - (1-k)^s)` |
+| integer countdown `timer--` | decrement only in a step that crosses a tick boundary (`whole == 1`) |
+| "every Nth tick" schedule | evaluated only in a boundary step, on the integer tick |
+| animation `frame++` | fractional frame position advanced by `s`; events fire when their frame is crossed |
+| once-per-tick decisions (AI, scripts, recorded input) | run in boundary steps only |
+
+Two values describe a step, the same for C and Rust:
+
+- `scale` (`s`): ticks this step advances, a real in `(0, 1]`.
+- `whole`: 1 if the step crosses an integer tick boundary, else 0. With
+  `s <= 1` it is never more than 1. `game_time_get()` (the integer tick) goes up
+  by `whole`.
+
+A frame longer than a tick is split into several steps of at most one tick, with
+the cap on catch-up the accumulator has today.
+
+### The invariant that keeps the checks
+
+**At `s == 1` every changed line must give bit-for-bit what it gives today.**
+`x * 1.0f` is exact; `step_decay(k, 1)` returns `k` by a branch, not by `pow`.
+So a run stepped at exactly 30 Hz is the old game, and the 63 Rust-against-C
+checks stay valid in that mode as proof against the original behaviour.
+
+At other step sizes there is no original to compare with. There the checks
+become:
+
+1. **C against Rust at the same `s`**: check mode still compares the two, since
+   both are given the same step. Shared helpers (`step_decay`, the easing form)
+   have one implementation so the two cannot differ by a math library.
+2. **Rate independence**: scripted scenarios run at fixed 30, 60, 120 and 144
+   steps a second and measured quantities are compared with the 30 Hz run
+   within a stated tolerance (see "Harness").
+
+### Continuous and boundary systems
+
+Every step of `game_tick` and every per-object update is one of:
+
+- **boundary**: runs only when `whole == 1`, as a full tick. This is today's
+  behaviour, and it is where every system starts.
+- **continuous**: runs every step, scaled by `s`.
+
+Phase 0 makes everything boundary, which is the old game exactly. Later phases
+move systems to continuous one at a time. A system that stays boundary by
+design (AI decisions, scripts, recorded cutscene input, the network) is listed
+as such; its outputs are consumed by continuous systems.
+
+### Render interpolation
+
+Today the picture blends the last two ticks and is one tick behind. An object
+whose state is continuous is drawn from its current state instead; the blend
+remains for what is still boundary. When everything drawn is continuous the
+blend and its 33 ms are gone.
+
+The camera follows the player, so the two move together in Phase 1.
+
+## Switches
+
+- `HALO_DELTA_TIME=1` turns the stepping on (off by default until played and
+  accepted; off is the untouched old path).
+- `HALO_DELTA_TIME_FIXED=<hz>` steps at exactly `30/hz` ticks regardless of the
+  clock, for repeatable runs. `=30` must reproduce the old game bit for bit.
+- `HALO_DELTA_TIME_SYSTEMS=<list>` names the systems that run continuous
+  (default: all that have moved); a system left out runs boundary, which is its
+  old behaviour. This is the per-system "old" switch.
+- `HALO_DELTA_TIME_TRACE=<file>` writes a per-step line (tick, `s`, `whole`,
+  the player's position and velocity, a hash of object state) for the harness.
+
+Network games and film playback force `s == 1` (Phase 7).
+
+## Phases
+
+### Phase 0: the step
+
+- `game_time.c`: in delta mode, turn a frame's time into steps of `s <= 1`;
+  expose `game_time_step_scale()`, `game_time_step_whole()`, and the tick phase.
+  The fraction render interpolation reads comes from the phase.
+- `game.c`: `game_step()` wraps `game_tick()`: with every system boundary it
+  calls the tick only when `whole == 1`.
+- Rust (`halo_map::game_tick`, `halo_sim`): the same two values handed across
+  the bridge; the tick order unchanged.
+- `step_decay` and the easing helper, one implementation, unit tests for the
+  `s == 1` identity and for `decay(k, a) * decay(k, b) == decay(k, a + b)`
+  within rounding.
+- The trace and the fixed-rate switch.
+
+Done when: delta mode with everything boundary gives the same trace as the old
+path at fixed 30, 60 and 144; all 63 checks agree in check mode with delta on.
+
+### Phase 1: the player and the camera
+
+Player-controlled bipeds: control input applied per step, movement, gravity,
+jumping, ground and wall collision, crouch and airborne easing. The camera
+(observer, director, first person) and the first-person weapon pose read the
+current state. The player's object leaves the render blend.
+
+Done when: walk speed, jump apex and air time, fall speed, crouch time and
+strafe acceleration at 60/120/144 are within 1% of 30 Hz (jump apex 2%); 30 Hz
+bit-exact; no visible camera/weapon judder against the world in a capture.
+
+### Phase 2: all object physics
+
+AI bipeds, vehicles (suspension, the 0.835 damping, hover), items, projectiles
+(flight, gravity, range, detonation timers by distance and time), device
+positions, falling and thrown objects. Collision per step. Their transforms
+leave the render blend.
+
+Done when: Warthog top speed and stopping distance, Ghost hover height,
+grenade landing point and fuse, plasma and bullet time-to-target, a dropped
+weapon's rest position, door open time: within 2% (rest positions within
+5 cm); 30 Hz bit-exact.
+
+### Phase 3: animation
+
+Fractional frame position per animation channel (base, overlay, replacement,
+aim, weapon, first person); the pose sampled between frames; key-frame events
+and sounds fired when crossed, once; root motion scaled by `s`; transition
+blends by time. Node poses leave the render blend.
+
+Done when: an animation's length and its events' times at any rate equal the
+30 Hz ones within a frame of display; root-motion distance within 1%; cutscene
+character marks hit (a10 and b30 openings compared by capture).
+
+### Phase 4: timers and rates
+
+Weapons (rate of fire with a fractional carry so the rate is not quantised to
+steps, heat, charge, reload, ready), shields and health recharge, damage over
+time, camouflage, effect delays, lights' and object functions' values, device
+power ramps, HUD timing. Integer tick fields keep their storage; where sub-tick
+precision matters a fractional carry is added beside them.
+
+Done when: rounds per second per weapon, overheat and recharge times, shield
+stun and recharge: within 1% over 10 s; 30 Hz bit-exact.
+
+### Phase 5: what stays on the boundary, on purpose
+
+AI decisions and its N-tick schedules, the script engine, recorded animations
+(cutscene input), game engine rules, save/checkpoint timing. Verified, not
+moved: their outputs (desired movement, aim) are applied by the continuous
+systems each step. Aim and look targets from the AI are eased per step so
+30 Hz decisions do not show as 30 Hz motion.
+
+### Phase 6: the blend removed
+
+Render interpolation off for everything in delta mode; the viewer's bridge
+(frame export, camera cuts, motion vectors) given current state; the remaining
+30 Hz visuals from the exploration (light colour and intensity, decal spawns,
+scripted camera frames) checked.
+
+### Phase 7: network and film
+
+Network games and film playback keep `s == 1` with a logged note. Whether to
+go further is a separate decision: inputs, prediction and hit times are
+stamped in ticks.
+
+### Phase 8: default
+
+`HALO_DELTA_TIME` on by default only after it has been played and accepted.
+
+## Harness
+
+`scripts/delta` (new): each scenario is a scripted run (existing
+`HALO_SIM_TELEPORT`, `HALO_SIM_HS_COMMAND`, `HALO_TEST_INPUT` hooks) at a fixed
+rate with a trace; `compare.py` reads traces and prints a table of measured
+quantity by rate with its deviation from 30 Hz, failing over the tolerance.
+Scenarios are added with the phase that needs them. The 30 Hz trace of each is
+also compared with the old path's, which must match exactly.
+
+## Risks
+
+- **Collision and stability at small steps**: resting contact, stairs and
+  vehicle suspension were tuned at one step size. Expect per-case fixes.
+- **Non-linear per-tick code missed**: anything not converted runs too fast at
+  high rates. The rate-independence table is what finds it.
+- **Order within a tick**: a boundary system reading a continuous one sees
+  state from mid-tick. Mostly harmless; noted where it matters.
+- **Random numbers**: continuous systems that draw per step draw more often at
+  high rates; they need a per-tick rule or a scaled probability.
+- **Twice the work**: every change is made in C and in Rust so check mode can
+  compare them.
+- **Cost**: object physics and collision run per frame, not 30 times a second.
+
+## Ledger
+
+| System | State | Phase | Old switch |
+|---|---|---|---|
+| (everything) | boundary | 0 | `HALO_DELTA_TIME=0` |

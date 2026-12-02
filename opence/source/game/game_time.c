@@ -113,6 +113,33 @@ static struct game_time_globals_struct *game_time_globals;
 
 #include "hs_game_fields.h" /* port: port/linux/game */
 #include "bevy_bridge.h" /* port: port/linux/game/bevy_bridge.c */
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
+/* port/linux/src/xbox_kernel.c */
+void platform_log(char const *format, ...);
+
+/* port: the simulation stepped by the frame's time (HALO_DELTA_TIME,
+port/linux/game/delta_time.h; bevy-rt-test's docs/delta-time-plan.md). Kept
+out of the game state: a revert or a saved game restores the tick, and the
+phase within it carries on. */
+static struct
+{
+	/* whether this frame is stepped so (on, a local game) */
+	boolean active;
+	/* whether the old path forced by a network game or a film was logged */
+	boolean noted_old_path;
+	/* the step being run, or the last: the ticks it advances, and whether
+	it crosses a tick */
+	real scale;
+	short whole;
+	/* how far the game clock is into the next tick, 0 to 1 */
+	double phase;
+	/* the frames game_time_update has run (the trace's) */
+	long frame;
+} game_time_steps = { FALSE, FALSE, 1.0f, 1, 0.0, 0 };
+
+/* (a step that reaches this close to a tick crosses it: the fixed rates'
+steps, as 30/144, add up to whole ticks only within rounding) */
+#define GAME_TIME_STEP_EPSILON 1e-9
 
 /* port: the speed the Rust port's game_speed sets (hs_runtime_port_game_fields) */
 void game_time_port_game_fields(
@@ -144,6 +171,7 @@ void game_time_initialize_for_new_map(
 	match_assert("c:\\halo\\SOURCE\\game\\game_time.c", 131, game_time_globals && !game_time_globals->initialized);
 	memset(game_time_globals, 0, sizeof(*game_time_globals));
 	game_time_globals->initialized = TRUE;
+	game_time_steps.phase = 0.0;
 	/* port: the Bevy renderer's hold on the new map's ticks
 	(port/linux/game/bevy_bridge.c) */
 	bevy_bridge_note_map_load();
@@ -288,6 +316,9 @@ real game_time_get_tick_fraction(
 
 	if (!game_time_globals || !game_time_globals->active || game_time_globals->paused)
 		return 1.0f;
+	/* port: stepped by the frame's time, the phase its steps left */
+	if (game_time_steps.active)
+		return PIN((real)game_time_steps.phase, 0.0f, 1.0f);
 	fraction = game_time_globals->leftover_dt * game_time_globals->speed * TICKS_PER_SECOND;
 	return PIN(fraction, 0.0f, 1.0f);
 }
@@ -356,6 +387,7 @@ void game_time_start(
 	game_time_globals->speed = 1.f;
 	game_time_globals->leftover_dt = 0;
 	game_time_globals->active = TRUE;
+	game_time_steps.phase = 0.0;
 
 	connection = game_connection();
 
@@ -376,6 +408,130 @@ void game_time_start(
 	}
 
 	return;
+}
+
+/* port: the step accessors (game.h) */
+int game_time_delta_active(
+	void)
+{
+	return game_time_steps.active;
+}
+
+real game_time_step_scale(
+	void)
+{
+	return game_time_steps.active ? game_time_steps.scale : 1.0f;
+}
+
+short game_time_step_whole(
+	void)
+{
+	return game_time_steps.active ? game_time_steps.whole : 1;
+}
+
+real game_time_step_phase(
+	void)
+{
+	return game_time_steps.active ? (real)game_time_steps.phase : game_time_get_tick_fraction();
+}
+
+/* port: whether a step of `scale` ticks from `*phase` crosses a tick; the
+phase moved on by it */
+static boolean game_time_step_crosses(
+	double *phase,
+	double scale)
+{
+	if (*phase + scale >= 1.0 - GAME_TIME_STEP_EPSILON)
+	{
+		*phase = *phase + scale - 1.0;
+		if (*phase < GAME_TIME_STEP_EPSILON)
+			*phase = 0.0;
+		return TRUE;
+	}
+	*phase = *phase + scale;
+	return FALSE;
+}
+
+/* port: a local game's frame stepped by its time (delta mode): the frame's
+ticks (HALO_DELTA_TIME_FIXED's 30/hz, or the clock's, at the game's speed,
+caught up no more than the old path's 7) split into equal steps of at most
+one; each step runs game_step, and a step that crosses a tick runs the tick
+with everything the old path runs with it. The frame's input is queued for
+all its ticks before the first, as the old path queues it. Returns the game
+time game_frame advances by. */
+static real game_time_update_steps(
+	real time_delta_sec,
+	real ticks_per_second)
+{
+	long fixed_rate = delta_time_fixed_rate();
+	double frame_ticks;
+	double scale;
+	double phase;
+	long step_count;
+	long step_index;
+	long whole_count = 0;
+	long final_server_time = game_time_globals->server_time;
+
+	if (fixed_rate)
+		frame_ticks = (double)game_time_globals->speed * (double)TICKS_PER_SECOND / (double)fixed_rate;
+	else
+		frame_ticks = (double)time_delta_sec * (double)ticks_per_second;
+	if (frame_ticks > 7.0)
+		frame_ticks = 7.0;
+	if (!(frame_ticks > 0.0))
+		return 0.0f;
+	step_count = (long)frame_ticks;
+	if ((double)step_count < frame_ticks)
+		step_count++;
+	scale = frame_ticks / (double)step_count;
+
+	/* the frame's ticks */
+	phase = game_time_steps.phase;
+	for (step_index = 0; step_index < step_count; step_index++)
+	{
+		if (game_time_step_crosses(&phase, scale))
+			whole_count++;
+	}
+	if (whole_count > 0)
+	{
+		long final_local_time = game_time_globals->local_time + whole_count;
+		long maximum_possible_server_time;
+
+		update_client_local_ticks((short)whole_count);
+		maximum_possible_server_time = update_client_get_maximum_possible_server_time();
+		if (maximum_possible_server_time > game_time_globals->server_time)
+			final_server_time = MIN(maximum_possible_server_time, final_local_time);
+	}
+
+	for (step_index = 0; step_index < step_count; step_index++)
+	{
+		boolean whole = game_time_step_crosses(&game_time_steps.phase, scale);
+
+		/* (a tick the input queue has no update for is not run) */
+		if (whole && game_time_globals->server_time >= final_server_time)
+			whole = FALSE;
+		game_time_steps.scale = (real)scale;
+		game_time_steps.whole = whole ? 1 : 0;
+		game_step();
+		if (whole)
+		{
+			render_interpolation_tick();
+			game_time_globals->server_time++;
+			game_time_globals->local_time++;
+			/* the distributed netcode's per-tick state */
+			network_distributed_tick();
+		}
+		if (delta_time_trace_enabled())
+		{
+			delta_time_trace_step(game_time_steps.frame, game_time_globals->local_time, (real)scale,
+				whole ? 1 : 0, (real)game_time_steps.phase);
+		}
+	}
+	game_time_globals->last_local_time_elapsed = (short)whole_count;
+	/* (the old path's leftover kept in step, should a frame take it) */
+	game_time_globals->leftover_dt = (real)(game_time_steps.phase / (double)ticks_per_second);
+
+	return (real)(frame_ticks / (double)TICKS_PER_SECOND);
 }
 
 void game_time_update(
@@ -399,6 +555,39 @@ void game_time_update(
 		{
 			game_time_globals->last_local_time_elapsed = 0;
 			game_time_globals->leftover_dt = 0;
+			game_time_steps.phase = 0.0;
+			return;
+		}
+
+		/* port: the simulation stepped by the frame's time (HALO_DELTA_TIME,
+		port/linux/game/delta_time.h): a local game only; a network game and
+		a film keep the old path, their inputs and clocks stamped in ticks */
+		game_time_steps.frame++;
+		game_time_steps.active = FALSE;
+		if (delta_time_enabled())
+		{
+			if (game_connection() == _game_connection_local)
+			{
+				game_time_steps.active = TRUE;
+				game_time_steps.noted_old_path = FALSE;
+			}
+			else if (!game_time_steps.noted_old_path)
+			{
+				game_time_steps.noted_old_path = TRUE;
+				platform_log("delta time: a network game or a film steps the old way, a tick at a time");
+			}
+		}
+		if (game_time_steps.active)
+		{
+			real frame_game_time = 0.0f;
+
+			game_time_globals->last_local_time_elapsed = 0;
+			if (ticks_per_second > 0.f)
+				frame_game_time = game_time_update_steps(time_delta_sec, ticks_per_second);
+			/* (as below; the frame's game time is its steps') */
+			render_interpolation_frame_begin();
+			game_frame(frame_game_time);
+			render_interpolation_frame_end();
 			return;
 		}
 
@@ -499,6 +688,10 @@ void game_time_update(
 						game_time_globals->local_time++;
 						/* the distributed netcode's per-tick state */
 						network_distributed_tick();
+						/* port: the delta time trace's line a tick
+						(port/linux/game/delta_time.c) */
+						if (delta_time_trace_enabled())
+							delta_time_trace_step(game_time_steps.frame, game_time_globals->local_time, 1.0f, 1, 0.0f);
 					}
 				}
 

@@ -71,6 +71,7 @@ unsigned char const *transition_function_table_get(short function_type); /* peri
 #include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 #include "bevy_bridge.h"
+#include "delta_time.h"
 #include "halo_sim.h"
 
 #include <math.h>
@@ -81,7 +82,7 @@ unsigned char const *transition_function_table_get(short function_type); /* peri
 /* ---------- constants */
 
 /* the interface version this side speaks (crates/halo_sim's VERSION) */
-#define HALO_SIM_VERSION 127
+#define HALO_SIM_VERSION 128
 
 /* ---------- structures */
 
@@ -1760,9 +1761,21 @@ struct halo_sim_game_tick_call
 	long difference_reason;
 };
 
+/* crates/halo_sim's StepC: the step being run (game.h's game_time_step_*;
+delta mode, port/linux/game/delta_time.h) */
+struct halo_sim_step
+{
+	float scale;
+	long whole;
+	float phase;
+	long delta;
+};
+
 struct halo_sim_game_tick_callbacks
 {
 	long (*call)(long kind, float f);
+	/* the step being run */
+	void (*step)(struct halo_sim_step *out);
 };
 
 /* crates/halo_sim's HsEventC, HsUpdateC and HsCallbacks */
@@ -2031,6 +2044,9 @@ typedef long (*halo_sim_particle_system_function)(struct halo_sim_particle_syste
 typedef long (*halo_sim_particle_system_new_function)(struct halo_sim_particle_system_new_call *call);
 typedef long (*halo_sim_player_effect_function)(struct halo_sim_player_effect_call_c *call);
 typedef long (*halo_sim_game_tick_function)(struct halo_sim_game_tick_call *call);
+/* crates/halo_sim's halo_sim_step_decay and halo_sim_step_ease (halo_map's
+step: delta_time.h's step_decay and step_ease) */
+typedef float (*halo_sim_step_helper_function)(float k, float s);
 typedef long (*halo_sim_hs_function)(struct halo_sim_hs_update_call *call);
 typedef long (*halo_sim_hs_body_function)(struct halo_sim_hs_body_call *call);
 typedef long (*halo_sim_ai_update_function)(struct halo_sim_ai_update_c *call);
@@ -2197,6 +2213,8 @@ static struct
 	halo_sim_player_effect_function player_effect_check;
 	halo_sim_game_tick_function game_tick;
 	halo_sim_game_tick_function game_tick_check;
+	halo_sim_step_helper_function step_decay;
+	halo_sim_step_helper_function step_ease;
 	halo_sim_hs_function hs_update;
 	halo_sim_hs_function hs_update_check;
 	halo_sim_hs_body_function hs_body_check;
@@ -4739,6 +4757,16 @@ static void halo_sim_update_slipping_footsteps(unsigned long biped_index, struct
 	halo_sim_moving_state_load((long)biped_index, halo_sim_moving_animation, state);
 }
 
+/* the step being run (game.h's game_time_step_*): crates/halo_sim's
+game_tick::current_step */
+static void halo_sim_game_step_callback(struct halo_sim_step *out)
+{
+	out->scale = game_time_step_scale();
+	out->whole = game_time_step_whole();
+	out->phase = game_time_step_phase();
+	out->delta = game_time_delta_active() ? 1 : 0;
+}
+
 /* (for the bridge's recording: a gathering of features) */
 static void halo_sim_features_call(void)
 {
@@ -4859,6 +4887,7 @@ static struct halo_sim_host const halo_sim_host_callbacks =
 	},
 	{
 		game_tick_call,
+		halo_sim_game_step_callback,
 	},
 	{
 		hs_runtime_call,
@@ -4984,6 +5013,8 @@ static void halo_sim_initialize(void)
 	halo_sim.player_effect_check = (halo_sim_player_effect_function)halo_sim_symbol(library, "halo_sim_player_effect_check");
 	halo_sim.game_tick = (halo_sim_game_tick_function)halo_sim_symbol(library, "halo_sim_game_tick");
 	halo_sim.game_tick_check = (halo_sim_game_tick_function)halo_sim_symbol(library, "halo_sim_game_tick_check");
+	halo_sim.step_decay = (halo_sim_step_helper_function)halo_sim_symbol(library, "halo_sim_step_decay");
+	halo_sim.step_ease = (halo_sim_step_helper_function)halo_sim_symbol(library, "halo_sim_step_ease");
 	halo_sim.hs_update = (halo_sim_hs_function)halo_sim_symbol(library, "halo_sim_hs_update");
 	halo_sim.hs_update_check = (halo_sim_hs_function)halo_sim_symbol(library, "halo_sim_hs_update_check");
 	halo_sim.hs_body_check = (halo_sim_hs_body_function)halo_sim_symbol(library, "halo_sim_hs_body_check");
@@ -5024,7 +5055,7 @@ static void halo_sim_initialize(void)
 		!halo_sim.contrail_new || !halo_sim.contrail_new_check ||
 		!halo_sim.particle_system_new || !halo_sim.particle_system_new_check ||
 		!halo_sim.player_effect || !halo_sim.player_effect_check ||
-		!halo_sim.game_tick || !halo_sim.game_tick_check ||
+		!halo_sim.game_tick || !halo_sim.game_tick_check || !halo_sim.step_decay || !halo_sim.step_ease ||
 		!halo_sim.hs_update || !halo_sim.hs_update_check ||
 		!halo_sim.ai_update || !halo_sim.ai_update_check ||
 		!halo_sim.ai_step || !halo_sim.ai_step_check ||
@@ -5036,6 +5067,36 @@ static void halo_sim_initialize(void)
 	}
 	halo_sim.loaded = TRUE;
 	halo_sim.set_host(&halo_sim_host_callbacks);
+	/* (the step helpers' one implementation is the DLL's: delta_time.c's
+	transcription of it, used without the DLL, compared with it) */
+	{
+		static float const factors[] = { 0.0f, 1e-30f, 1e-6f, 0.01f, 0.1f, 0.25f, 0.5f, 0.835f, 0.9f, 0.95f,
+			0.99f, 0.999f, 0.99999f, 1.0f, 1.5f, 3.0f };
+		static float const scales[] = { 1e-6f, 0.01f, 0.125f, 30.0f / 144.0f, 0.25f, 30.0f / 90.0f, 0.5f,
+			30.0f / 48.0f, 0.75f, 0.999f, 1.0f };
+		long agree = 0;
+		long count = 0;
+		long factor_index;
+		long scale_index;
+
+		for (factor_index = 0; factor_index < (long)NUMBEROF(factors); factor_index++)
+		{
+			for (scale_index = 0; scale_index < (long)NUMBEROF(scales); scale_index++)
+			{
+				float k = factors[factor_index];
+				float step = scales[scale_index];
+				float rust_decay = halo_sim.step_decay(k, step);
+				float rust_ease = halo_sim.step_ease(k, step);
+				float c_decay = step_decay_c(k, step);
+				float c_ease = step_ease_c(k, step);
+
+				count += 2;
+				agree += memcmp(&rust_decay, &c_decay, sizeof(float)) == 0 ? 1 : 0;
+				agree += memcmp(&rust_ease, &c_ease, sizeof(float)) == 0 ? 1 : 0;
+			}
+		}
+		platform_log("halo_sim: the step helpers: %ld of %ld values agree with the game's transcription", agree, count);
+	}
 
 	for (system = 0; system < NUMBER_OF_HALO_SIM_SYSTEMS; system++)
 	{
@@ -5106,6 +5167,18 @@ static boolean halo_sim_level_loaded(void)
 }
 
 /* ---------- public code */
+
+/* delta_time.c: the DLL's step helpers, when it is loaded */
+int halo_sim_step_helpers(float (**decay)(float k, float s), float (**ease)(float k, float s))
+{
+	if (!halo_sim.initialized)
+		halo_sim_initialize();
+	if (!halo_sim.loaded)
+		return FALSE;
+	*decay = halo_sim.step_decay;
+	*ease = halo_sim.step_ease;
+	return TRUE;
+}
 
 short halo_sim_mode(short system)
 {

@@ -141,6 +141,10 @@ void game_frame(real dt);
 void remove_quitting_players_from_game(
 	void);
 void game_tick(void);
+/* port: a step of the simulation stepped by the frame's time (delta mode,
+port/linux/game/delta_time.h): the tick when the step crosses one; every
+system is boundary yet */
+void game_step(void);
 void game_options_new(struct game_options *options);
 boolean game_options_verify(struct game_options *options);
 void game_initial_pulse(void);
@@ -196,6 +200,16 @@ void game_time_start(void);
 progress: the host's) */
 void game_time_set_distributed(long time);
 void game_time_update(real time_delta_sec);
+/* port: the simulation stepped by the frame's time (HALO_DELTA_TIME,
+port/linux/game/delta_time.h): whether this frame is stepped so (on, and
+neither a network game nor a film); the step being run (or the last): the
+ticks it advances, 0 to 1 (1 on the old path); whether it crosses a tick,
+which game_time_get() goes up by (1 on the old path); and how far the game
+clock is into the next tick, 0 to 1 */
+int game_time_delta_active(void);
+real game_time_step_scale(void);
+short game_time_step_whole(void);
+real game_time_step_phase(void);
 
 /* ---------- prototypes/MAIN.C */
 

@@ -507,6 +507,20 @@ void game_tick(
 	return;
 }
 
+/* port: a step of the simulation stepped by the frame's time (delta mode,
+game_time.c; port/linux/game/delta_time.h). Continuous systems
+(game_time_system_continuous) will run here every step, scaled by
+game_time_step_scale(); every system is boundary yet, and runs in the tick,
+which runs whole only in a step that crosses one: the old game exactly */
+void game_step(
+	void)
+{
+	if (game_time_step_whole())
+		game_tick();
+
+	return;
+}
+
 void game_options_new(
 	struct game_options *options)
 {

@@ -90,6 +90,10 @@ The camera follows the player, so the two move together in Phase 1.
 - `HALO_DELTA_TIME_TRACE=<file>` writes a per-step line (tick, `s`, `whole`,
   the player's position and velocity, a hash of object state) for the harness.
 
+- `HALO_DELTA_TIME_TRACE_TICKS=<n>` quits once tick n is traced;
+  `HALO_DELTA_TIME_TRACE_OBJECTS=<from>,<to>` adds a line per object for those
+  ticks, to find what two runs differ in.
+
 Network games and film playback force `s == 1` (Phase 7).
 
 ## Phases
@@ -209,3 +213,32 @@ also compared with the old path's, which must match exactly.
 | System | State | Phase | Old switch |
 |---|---|---|---|
 | (everything) | boundary | 0 | `HALO_DELTA_TIME=0` |
+
+## Results
+
+### Phase 0 (1 December 2026)
+
+Built: `delta_time.c/.h`, the step loop in `game_time.c`, `game_step()`,
+`halo_map::step` (Rust owns `step_decay`/`step_ease`; the C calls the DLL's and
+keeps a libm-free transcription, 352 of 352 grid values agreeing), the step
+handed to Rust by a host callback (`HALO_SIM_VERSION` 128), `scripts/delta`.
+
+- a10 (revert at tick 150, teleport, scripted fire, AI active): the old path
+  against delta at fixed 30, 60 and 144, 1200 ticks identical each. The player
+  does not move in this scenario.
+- Check mode with delta at 60, b30, 2000 ticks: all 63 systems agree, 0 left
+  out.
+- On the clock: 29.99 ticks a second at 144 and 288 steps a second, 30.005
+  through the viewer.
+
+Open:
+
+- **b30 does not repeat run to run** on the old path either: identical to tick
+  1170, then a grunt's velocity differs in its low bits (same random seed). Not
+  caused by this work; cause not found. Later phases need scenarios clear of it
+  or the cause.
+- Not run: the Rust-only simulation (`--simulation all`, the played mode) in
+  delta mode; any capture of the picture.
+- Scripted walk/look/drive inputs run on the wall clock; a tick-based walk
+  input is needed for Phase 1's measurements.
+- In fixed mode the cinematic skip advances `30/hz` ticks per call.

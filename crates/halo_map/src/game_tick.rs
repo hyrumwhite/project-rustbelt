@@ -51,6 +51,14 @@ const TICKS_PER_SECOND: f32 = 30.0;
 pub trait GameTickHost {
     /// A step (`f` its time, if it takes one): a question's answer.
     fn call(&self, kind: i32, f: f32) -> i32;
+
+    /// The simulation step being run (delta mode, `crate::step`): every
+    /// system is boundary yet, and the tick runs only in a step that crosses
+    /// one, which the game decides; a whole tick unless the host says
+    /// otherwise.
+    fn step(&self) -> crate::step::Step {
+        crate::step::Step::TICK
+    }
 }
 
 /// `game_tick`.

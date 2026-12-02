@@ -9,6 +9,7 @@
 use std::cell::Cell;
 
 use halo_map::game_tick::{GameTickHost, game_tick};
+use halo_map::step::Step;
 
 /// The game's side of the tick (halo_sim.c).
 #[repr(C)]
@@ -16,6 +17,42 @@ use halo_map::game_tick::{GameTickHost, game_tick};
 pub struct GameTickCallbacks {
     /// A step: a question's answer.
     pub call: unsafe extern "C" fn(kind: i32, f: f32) -> i32,
+    /// The simulation step being run (game.h's `game_time_step_*`).
+    pub step: unsafe extern "C" fn(out: *mut StepC),
+}
+
+/// The simulation step being run, as the game hands it (halo_sim.c's
+/// `struct halo_sim_step`; `halo_map::step::Step`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepC {
+    pub scale: f32,
+    pub whole: i32,
+    pub phase: f32,
+    pub delta: i32,
+}
+
+/// The step the game is running (a whole tick when no game is there): what
+/// every system ported to delta time reads, the same values the C reads.
+pub fn current_step() -> Step {
+    let Some(host) = crate::world::host() else { return Step::TICK };
+    let mut out = StepC::default();
+    // SAFETY: the game's callback fills `out`
+    unsafe { (host.game_tick.step)(&mut out) };
+    Step { scale: out.scale, whole: out.whole != 0, phase: out.phase, delta: out.delta != 0 }
+}
+
+/// `halo_map::step::step_decay` for the game (delta_time.c's `step_decay`):
+/// the one implementation.
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_sim_step_decay(k: f32, s: f32) -> f32 {
+    halo_map::step::step_decay(k, s)
+}
+
+/// `halo_map::step::step_ease` for the game (delta_time.c's `step_ease`).
+#[unsafe(no_mangle)]
+pub extern "C" fn halo_sim_step_ease(k: f32, s: f32) -> f32 {
+    halo_map::step::step_ease(k, s)
 }
 
 /// A step of the game's tick, recorded in check mode.
@@ -48,6 +85,10 @@ impl GameTickHost for LiveHost {
         // SAFETY: the game's callback
         unsafe { (self.callbacks.call)(kind, f) }
     }
+
+    fn step(&self) -> Step {
+        current_step()
+    }
 }
 
 struct CheckHost<'a> {
@@ -78,6 +119,12 @@ impl GameTickHost for CheckHost<'_> {
             self.differ(index, 2);
         }
         event.result
+    }
+
+    // (the game's step: the check replays the tick the game just ran, in
+    // the same step)
+    fn step(&self) -> Step {
+        current_step()
     }
 }
 

@@ -71,6 +71,7 @@ pub mod conversations;
 pub mod particle_systems;
 pub mod player_effects;
 pub mod game_tick;
+pub mod step;
 pub mod hs_runtime;
 pub mod items;
 pub mod markers;

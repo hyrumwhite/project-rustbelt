@@ -284,3 +284,18 @@ Open:
   continuous player at `s < 1`.
 - Still 30 Hz for the player: body and first-person weapon animation, body
   turning, fire, melee, grenades, jump trigger, vehicles.
+
+### Phase 1, the gaps (1 December 2026)
+
+- Ledges (`scripts/delta/ledge.sh`, prisoner): at 120 and 144 the biped slid
+  down an edge's rounding 17% too fast, the 1/128 ground reach being applied
+  every step; now `1/128 * max(s, 0.05)`. After it: fall times within 1.9% of
+  30 Hz (a 30 Hz tick loses contact half a tick late on average), landing
+  within 0.9%, fixed 30 identical for 520 ticks, the checks agree. No stairs
+  were found on the maps tried; not covered.
+- Knockback (`scripts/delta/knock.sh`, a frag at the feet): distance, apex and
+  rest position within 0.1%, air time within 0.4%. The late boundary event
+  shows nothing.
+- `bridge_probe` left replaying a whole tick (the recording would need the
+  step: a protocol change).
+- On the clock, stopping distance up to +2.9%.

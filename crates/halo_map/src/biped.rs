@@ -339,15 +339,19 @@ pub fn biped_update_physics(
         for k in 0..3 {
             step_move[k] += (physics.new_velocity[k] - physics.velocity[k]) * lag;
         }
-        // (on the ground, the move reaches as far into it as a tick's pull
-        // does, 1/128: the pull scaled to a short step would no longer reach
-        // the surface, and the biped would leave the ground for a step)
+        // (on the ground, the move reaches into it as far as a tick's pull
+        // does over the step, 1/128 of the step, and no less than a
+        // twentieth of that: the pull scaled to a short step, its velocity's
+        // share squared, would no longer reach the surface, and the biped
+        // would leave the ground for a step; a full 1/128 every step slid it
+        // down an edge's rounding several times as fast as a tick does)
         if grounded {
+            let probe = (1.0f32 / 128.0) * s.max(0.05);
             let n = [physics.ground_plane[0], physics.ground_plane[1], physics.ground_plane[2]];
             let into = dot3(step_move, n);
-            if into > -(1.0 / 128.0) {
+            if into > -probe {
                 for k in 0..3 {
-                    step_move[k] -= n[k] * (into + 1.0 / 128.0);
+                    step_move[k] -= n[k] * (into + probe);
                 }
             }
         }

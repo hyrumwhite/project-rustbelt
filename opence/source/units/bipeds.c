@@ -2671,18 +2671,22 @@ static void biped_update_physics(
 		move.i += (physics->new_velocity.i - physics->velocity.i) * lag;
 		move.j += (physics->new_velocity.j - physics->velocity.j) * lag;
 		move.k += (physics->new_velocity.k - physics->velocity.k) * lag;
-		/* (on the ground, the move reaches as far into it as a tick's pull
-		does, 1/128: the pull scaled to a short step would no longer reach
-		the surface, and the biped would leave the ground for a step) */
+		/* (on the ground, the move reaches into it as far as a tick's pull
+		does over the step, 1/128 of the step, and no less than a twentieth
+		of that: the pull scaled to a short step, its velocity's share
+		squared, would no longer reach the surface, and the biped would
+		leave the ground for a step; a full 1/128 every step slid it down an
+		edge's rounding several times as fast as a tick does) */
 		if (grounded)
 		{
+			real probe = (1.f / 128.f) * MAX(biped_movement_scale, 0.05f);
 			real into = dot_product3d(&move, &physics->ground_plane.n);
 
-			if (into > -(1.f / 128.f))
+			if (into > -probe)
 			{
-				move.i -= physics->ground_plane.n.i * (into + 1.f / 128.f);
-				move.j -= physics->ground_plane.n.j * (into + 1.f / 128.f);
-				move.k -= physics->ground_plane.n.k * (into + 1.f / 128.f);
+				move.i -= physics->ground_plane.n.i * (into + probe);
+				move.j -= physics->ground_plane.n.j * (into + probe);
+				move.k -= physics->ground_plane.n.k * (into + probe);
 			}
 		}
 	}

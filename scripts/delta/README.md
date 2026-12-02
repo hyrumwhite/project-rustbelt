@@ -45,6 +45,10 @@ Phase 1's scenario on bloodgulch (see its header for the ticks): a run, the
 stop, a strafe, a standing jump, a crouch, a fall from 3 units, a run up a
 slope with a running jump, a crouched walk.
 
+`ledge.sh` (prisoner: two walk-offs of 1.8 units, `compare.py ledge`) and
+`knock.sh` (hangemhigh: a frag thrown into a wall at the feet, the blast's
+knockback, `compare.py knock`; `throw@<tick>` in `move:`) are run the same way.
+
 ## compare.py
 
     python scripts/delta/compare.py exact <old trace> <delta trace>   # identical tick by tick

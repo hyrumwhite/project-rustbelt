@@ -581,6 +581,7 @@ frame's steps start: port/linux/game/delta_time.h):
 	yaw@<from>:<to>=<a>,<b>        the facing turned from yaw a to b degrees
 	                               (level), held at b after
 	fire@<from>:<to>               the primary trigger held
+	throw@<tick>                   a grenade thrown (the left trigger held 3 ticks)
 (<to> excluded). */
 #define TEST_MOVE_ITEMS 32
 enum
@@ -589,7 +590,8 @@ enum
 	_test_move_jump,
 	_test_move_crouch,
 	_test_move_yaw,
-	_test_move_fire
+	_test_move_fire,
+	_test_move_throw
 };
 static struct
 {
@@ -629,6 +631,11 @@ static void test_move_parse(const char *text)
 			kind = _test_move_crouch;
 		else if (sscanf(item, "fire@%lf:%lf", &from, &to) == 2)
 			kind = _test_move_fire;
+		else if (sscanf(item, "throw@%lf", &from) == 1)
+		{
+			kind = _test_move_throw;
+			to = from + 3;
+		}
 		else if (sscanf(item, "yaw@%lf:%lf=%lf,%lf", &from, &to, &a, &b) == 4)
 			kind = _test_move_yaw;
 		else if (sscanf(item, "%lf:%lf=%lf,%lf", &from, &to, &a, &b) == 4)
@@ -698,6 +705,9 @@ static void test_move_gamepad(XINPUT_GAMEPAD *pad)
 			break;
 		case _test_move_fire:
 			pad->bAnalogButtons[XINPUT_GAMEPAD_RIGHT_TRIGGER] = 255;
+			break;
+		case _test_move_throw:
+			pad->bAnalogButtons[XINPUT_GAMEPAD_LEFT_TRIGGER] = 255;
 			break;
 		}
 	}

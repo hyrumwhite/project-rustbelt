@@ -200,11 +200,47 @@ def quantities(series):
     return q
 
 
+def ledge_quantities(series):
+    """ledge.sh's quantities: the two walk-offs and the lip."""
+    q = {}
+    pos = lambda t: at(series, t, 1)
+    z = lambda s: s[1][2]
+    for name, start, end, floor_at, ground_at, final in (("east", 100, 190, 100, 180, 220), ("west", 335, 515, 335, 420, 480)):
+        floor = pos(floor_at)[2]
+        ground = pos(ground_at)[2]
+        left = crossing(series, start, end, z, floor - 0.01, rising=False)
+        landed = crossing(series, start, end, z, ground + 0.01, rising=False)
+        q[f"{name} edge left (tick)"] = left
+        q[f"{name} landed (tick)"] = landed
+        q[f"{name} fall time"] = None if left is None or landed is None else (landed - left) / 30.0
+        q[f"{name} landing x"] = None if landed is None else pos(landed)[0]
+        q[f"{name} x at {final}"] = pos(final)[0]
+    q["end x,y (515, sum)"] = pos(515)[0] + pos(515)[1]
+    return q
+
+
+def knock_quantities(series):
+    """knock.sh's quantities: where a grenade's blast sends the player."""
+    q = {}
+    pos = lambda t: at(series, t, 1)
+    start = pos(100)
+    moved = next((s for s in series if s[0] >= 100 and math.dist(s[1], start) > 0.001), None)
+    q["blast (tick)"] = None if moved is None else moved[0]
+    q["knockback distance (rest, 250)"] = horizontal(start, pos(250))
+    q["knockback apex"] = max(s[1][2] for s in series if 100 <= s[0] <= 250) - start[2]
+    left = crossing(series, 100, 250, lambda s: s[1][2], start[2] + 0.001)
+    landed = crossing(series, (left or 100) + 2, 250, lambda s: s[1][2], start[2] + 0.001, rising=False)
+    q["knockback air time"] = None if left is None or landed is None else (landed - left) / 30.0
+    q["rest x+y (250)"] = pos(250)[0] + pos(250)[1]
+    return q
+
+
 def table(args):
     names = None
     columns = []
+    measure = {"ledge": ledge_quantities, "knock": knock_quantities}.get(args.mode, quantities)
     for path in args.traces:
-        q = quantities(samples(parse(path)))
+        q = measure(samples(parse(path)))
         names = names or list(q)
         columns.append(q)
     failed = False
@@ -244,6 +280,14 @@ def main():
     p.add_argument("--skip-seconds", type=float, default=5.0)
     p.set_defaults(run=rate)
     p = sub.add_parser("table")
+    p.add_argument("traces", nargs="+")
+    p.add_argument("--tolerance", type=float, default=1.0)
+    p.set_defaults(run=table)
+    p = sub.add_parser("knock")
+    p.add_argument("traces", nargs="+")
+    p.add_argument("--tolerance", type=float, default=2.0)
+    p.set_defaults(run=table)
+    p = sub.add_parser("ledge")
     p.add_argument("traces", nargs="+")
     p.add_argument("--tolerance", type=float, default=1.0)
     p.set_defaults(run=table)

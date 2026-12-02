@@ -174,6 +174,17 @@ enum projectile_datum_flags
 	NUMBER_OF_PROJECTILE_DATUM_FLAGS,
 };
 
+/* port: delta time's fuse system (port/linux/game/delta_time.h): the
+projectile stopped after a collision in a step between ticks. A 30 Hz tick
+finds a stop in its own movement, after its timers, and the fuse that starts
+at rest (or, the game's fall-through, after the first bounce) starts the tick
+after; a stop found between ticks was seen by the next tick's timers, and
+the fuse started a tick early. That tick's timers take it as not yet stopped
+and clear the mark. Set by projectile_movement_step only with the system
+continuous; the Rust port reads and clears it alike (crates/halo_map's
+projectile.rs) */
+#define PROJECTILE_PORT_STOPPED_BETWEEN_TICKS_BIT 8
+
 enum projectile_definition_flags
 {
 	_projectile_oriented_along_velocity_bit = 0,
@@ -769,7 +780,8 @@ static boolean projectile_update_internal(
 		detonation_timer_running = TEST_FLAG(projectile->projectile.flags, _projectile_collided_once_bit);
 
 	case _projectile_detonation_timer_starts_when_at_rest:
-		detonation_timer_running = TEST_FLAG(projectile->projectile.flags, _projectile_stopped_after_collision_bit);
+		detonation_timer_running = TEST_FLAG(projectile->projectile.flags, _projectile_stopped_after_collision_bit) &&
+			!TEST_FLAG(projectile->projectile.flags, PROJECTILE_PORT_STOPPED_BETWEEN_TICKS_BIT);
 		break;
 
 	default:
@@ -792,6 +804,8 @@ static boolean projectile_update_internal(
 		if (projectile->projectile.detonation_timer >= 1.0f)
 			projectile_set_action(projectile_index, _projectile_action_detonate);
 	}
+	/* (port: delta time's fuse system, above) */
+	SET_FLAG(projectile->projectile.flags, PROJECTILE_PORT_STOPPED_BETWEEN_TICKS_BIT, FALSE);
 
 	projectile_export_function_values(projectile_index);
 	}
@@ -1152,9 +1166,25 @@ void projectile_movement_step(
 
 	if (!object_moves_continuously(projectile_index))
 		return;
-	saved = delta_time_movement_set(game_time_step_scale(), 0);
-	projectile_update_internal(projectile_index);
-	delta_time_movement_restore(saved);
+	{
+		boolean stopped = TEST_FLAG(projectile_get(projectile_index)->projectile.flags,
+			_projectile_stopped_after_collision_bit);
+		struct projectile_datum *projectile;
+
+		saved = delta_time_movement_set(game_time_step_scale(), 0);
+		projectile_update_internal(projectile_index);
+		delta_time_movement_restore(saved);
+		/* (delta time's fuse system: a stop found between ticks, marked for
+		the next tick's timers, above) */
+		projectile = (struct projectile_datum *)object_try_and_get_and_verify_type(projectile_index,
+			_object_mask_projectile);
+		if (projectile && !stopped &&
+			TEST_FLAG(projectile->projectile.flags, _projectile_stopped_after_collision_bit) &&
+			game_time_system_continuous(_game_time_system_fuse))
+		{
+			SET_FLAG(projectile->projectile.flags, PROJECTILE_PORT_STOPPED_BETWEEN_TICKS_BIT, TRUE);
+		}
+	}
 }
 
 /* ---------- private code */

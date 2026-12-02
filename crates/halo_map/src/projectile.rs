@@ -83,6 +83,11 @@ pub mod flags {
     pub const COUNTING_DOWN: u32 = 1 << 5;
     pub const ALREADY_SUPER_EXPLODED: u32 = 1 << 6;
     pub const WILL_SUPER_EXPLODE: u32 = 1 << 7;
+    /// The port's: stopped after a collision in a step between ticks (delta
+    /// time's fuse system, the game's projectiles.c): the next tick's timers
+    /// take it as not yet stopped, as a 30 Hz tick finds the stop after its
+    /// timers, and clear it. The game sets it after such a step.
+    pub const PORT_STOPPED_BETWEEN_TICKS: u32 = 1 << 8;
 }
 
 /// The object flags a projectile reads and sets.
@@ -694,7 +699,7 @@ pub fn projectile_update(
 
     // (the game's after-first-bounce case falls through to when-at-rest's)
     let mut detonation_timer_running = match definition.detonation_timer_starts {
-        1 | 2 => state.flags & flags::STOPPED_AFTER_COLLISION != 0,
+        1 | 2 => state.flags & flags::STOPPED_AFTER_COLLISION != 0 && state.flags & flags::PORT_STOPPED_BETWEEN_TICKS == 0,
         _ => true,
     };
     if state.flags & (flags::COUNTING_DOWN | flags::ATTACHED) != 0 {
@@ -707,6 +712,7 @@ pub fn projectile_update(
             set_action(state, ACTION_DETONATE);
         }
     }
+    state.flags &= !flags::PORT_STOPPED_BETWEEN_TICKS;
     host.timers_updated(state);
     }
 

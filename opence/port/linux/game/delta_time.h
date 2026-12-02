@@ -65,6 +65,55 @@ enum game_time_system
 	so too (first_person_weapons.c): the pose current, not a tick behind */
 	_game_time_system_animation,
 
+	/* a local player's aim and look as drawn, with animation: in a frame
+	whose input has turned since the tick, the unit's root is worked out again
+	with the unit pointed as the input points it now, the tick's pose and the
+	next tick's (render_interpolation.c's render_interpolation_local_facing,
+	objects.c's object_animation_ahead_frame, units.c's
+	unit_animation_frame_facing): the head, arms and body follow the view
+	every frame, not on the tick. Also, in the next tick's pose, a seated
+	unit's sway with its seat's acceleration eased a tick on (units.c's
+	unit_animation_ahead), and the first-person weapon's turning sway from the
+	turn the tick took (first_person_weapons.c's ahead). Nothing of the tick
+	changes */
+	_game_time_system_aim,
+
+	/* object function values, change colours and a vehicle's wheels,
+	suspension and steering as drawn: worked out for the next tick in the
+	animation's ahead (objects.c's object_functions_values_ahead, the game
+	time a tick on; object_functions_ahead for an object with no pose of its
+	own to work out), a vehicle's from the values its own ahead between ticks
+	leaves (vehicles.c's vehicle_animation_ahead_apply), and drawn between the
+	tick's and those by the phase (render_interpolation.c's
+	render_interpolation_object_functions, what bevy_bridge.c sends): a
+	function that jumps (square wave, steps) held to the tick's, an additive
+	one blended round 1; the tick's values untouched */
+	_game_time_system_functions,
+
+	/* lights as the viewer is sent them, with functions: an object light's
+	colour and radius made from its object's function values and change
+	colours as drawn, a transition light's fade by the tick plus the phase
+	(object_lights.c's lights_port_drawn_light, lights_port_list); the
+	game's own light state, which the tick reads, untouched */
+	_game_time_system_lights,
+
+	/* scripted cameras as drawn, current, not blended a tick behind the
+	characters (render_interpolation.c's render_interpolation_blended_camera):
+	one at a point not placed by an object as the observer has it in the
+	frame (the scripted camera's timer and the observer go by frame time), an
+	animated one between the frames of its animation by its timer
+	(camera_scripting.c's scripted_camera_port_animation_pose);
+	and the animated shaders' time the tick's and the phase since, not a tick
+	behind (render_interpolation_game_time_sec) */
+	_game_time_system_cameras,
+
+	/* a projectile's fuse that starts at rest: a stop found in a step
+	between ticks is not seen by the next tick's timers, as a 30 Hz tick finds
+	it after its own (projectiles.c's PROJECTILE_PORT_STOPPED_BETWEEN_TICKS_BIT,
+	the Rust port's alike): the fuse starts on the tick the 30 Hz game starts
+	it. Changes ticks at other rates, towards the 30 Hz game's */
+	_game_time_system_fuse,
+
 	NUMBER_OF_GAME_TIME_SYSTEMS
 };
 

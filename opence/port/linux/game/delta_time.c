@@ -12,6 +12,8 @@ test's docs/delta-time-plan.md). The stepping itself is game_time.c's.
 #include "cseries/cseries_windows.h"
 #include "math/real_math.h"
 #include "objects/objects.h"
+#include "objects/object_lights.h"
+#include "scenario/scenario.h"
 #include "game/game.h"
 #include "game/players.h"
 #include "units/units.h"
@@ -48,6 +50,11 @@ static char const *const delta_time_system_names[NUMBER_OF_GAME_TIME_SYSTEMS + 1
 	"devices",
 	"vehicles",
 	"animation",
+	"aim",
+	"functions",
+	"lights",
+	"cameras",
+	"fuse",
 	NULL
 };
 
@@ -62,6 +69,11 @@ static unsigned char const delta_time_system_moved[NUMBER_OF_GAME_TIME_SYSTEMS +
 	1, /* devices */
 	1, /* vehicles */
 	1, /* animation */
+	1, /* aim */
+	1, /* functions */
+	1, /* lights */
+	1, /* cameras */
+	1, /* fuse */
 	0
 };
 
@@ -824,6 +836,7 @@ void delta_time_trace_step(
 /* render_interpolation.c's */
 real_matrix4x3 *render_interpolation_object_trace(long object_index, char *state, short state_size);
 real render_interpolation_fraction(void);
+boolean render_interpolation_object_functions(long object_index, real *values, real_rgb_color *colors);
 
 /* The drawn poses, a line a frame for each object of the types
 HALO_DELTA_TIME_TRACE_POSES=<object type mask, hex> names (the animation
@@ -903,9 +916,60 @@ void delta_time_trace_frame(
 			delta_time_trace_frame_index, game_time_get(), render_interpolation_fraction(), (unsigned long)iterator.index,
 			(int)object->object.type, (unsigned long)object->object.parent_object_index, state, lag,
 			drawn[0].position.x, drawn[0].position.y, drawn[0].position.z);
+		/* (and the function values drawn: the functions system's) */
+		{
+			real values[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS];
+			real_rgb_color colors[NUMBER_OF_OBJECT_CHANGE_COLORS];
+
+			if (!render_interpolation_object_functions(iterator.index, values, colors))
+				memcpy(values, object->object.outgoing_function_values, sizeof(values));
+			fprintf(delta_time_globals.trace, " fn=%.6f,%.6f,%.6f,%.6f",
+				values[0], values[1], values[2], values[3]);
+		}
 		delta_time_trace_nodes(&drawn[0], drawn, node_count);
 	}
+	/* HALO_DELTA_TIME_TRACE_LIGHTS=1: the lights as the viewer is sent them
+	(object_lights.c's lights_port_list) */
+	if (getenv("HALO_DELTA_TIME_TRACE_LIGHTS") && global_scenario_index != NONE)
+	{
+		static struct lights_port_light lights[64];
+		short count = lights_port_list(lights, 64);
+		short index;
+
+		for (index = 0; index < count; index++)
+		{
+			fprintf(delta_time_globals.trace,
+				"  light frame=%ld tick=%ld phase=%.6f object=%08lx definition=%08lx position=%.5f,%.5f,%.5f color=%.5f,%.5f,%.5f radius=%.5f\n",
+				delta_time_trace_frame_index, game_time_get(), render_interpolation_fraction(),
+				(unsigned long)lights[index].object_index, (unsigned long)lights[index].definition_index,
+				lights[index].position.x, lights[index].position.y, lights[index].position.z,
+				lights[index].color.red, lights[index].color.green, lights[index].color.blue, lights[index].radius);
+		}
+	}
 	fflush(delta_time_globals.trace);
+}
+
+/* HALO_DELTA_TIME_TRACE_CAMERA=1: the camera drawn each frame
+(render_interpolation.c's render_interpolation_camera), with the way it went */
+void delta_time_trace_camera(
+	short local_player_index,
+	char const *branch,
+	real_point3d const *position,
+	real_vector3d const *forward)
+{
+	static int read = FALSE;
+	static int enabled;
+
+	if (!read)
+	{
+		read = TRUE;
+		enabled = getenv("HALO_DELTA_TIME_TRACE_CAMERA") != NULL;
+	}
+	if (!enabled || !delta_time_trace_enabled())
+		return;
+	fprintf(delta_time_globals.trace, "  camera frame=%ld tick=%ld phase=%.6f player=%d way=%s position=%.5f,%.5f,%.5f forward=%.5f,%.5f,%.5f\n",
+		delta_time_trace_frame_index, game_time_get(), render_interpolation_fraction(), (int)local_player_index,
+		branch, position->x, position->y, position->z, forward->i, forward->j, forward->k);
 }
 
 void delta_time_trace_first_person(

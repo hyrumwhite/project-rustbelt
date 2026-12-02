@@ -913,6 +913,77 @@ static long lights_port_fade_power(void)
 	return power;
 }
 
+/* port: delta time's lights system (port/linux/game/delta_time.h). A light's
+colour and reach are made each frame drawn (lights_preprocess_scene) from its
+object's function values and change colours, which change on the tick, and
+a transition light's fade from the integer tick: in a ray-traced picture a
+light's power stepping 30 times a second shows (the bridge's lightning). For
+the viewer the light's colour and radius are made as lights_preprocess_scene
+makes them from its object's values as drawn, between the tick's and the next
+tick's by the phase (render_interpolation.c's
+render_interpolation_object_functions, the functions system's), and a fade
+by the tick plus the phase. The game's own light state, which the tick reads
+(a unit's illumination), is left as it was. FALSE: none (the light's own). */
+boolean render_interpolation_object_functions(long object_index, real *values, real_rgb_color *colors);
+real render_interpolation_fraction(void);
+int game_time_system_continuous(short system);
+#define LIGHTS_PORT_LIGHTS_SYSTEM 9 /* delta_time.h's _game_time_system_lights */
+
+static boolean lights_port_drawn_light(
+	struct light_datum const *light,
+	struct point_light_definition const *definition,
+	real_rgb_color *color,
+	real *radius)
+{
+	real values[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS];
+	real_rgb_color colors[NUMBER_OF_OBJECT_CHANGE_COLORS];
+	real_rgb_color const *change_color;
+	struct object_datum *object;
+	real intensity;
+	long ultimate_parent_index;
+
+	if (!definition || light->parent_light_index != NONE || light->object_index == NONE ||
+		(object = object_try_and_get(light->object_index)) == NULL ||
+		!game_time_system_continuous(LIGHTS_PORT_LIGHTS_SYSTEM) ||
+		!render_interpolation_object_functions(light->object_index, values, colors))
+	{
+		return FALSE;
+	}
+	/* (object_get_function_value's, from the drawn values) */
+	if (light->function_index == NONE)
+		intensity = 1.0f;
+	else if (VALID_INDEX(light->function_index, NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS))
+		intensity = values[light->function_index];
+	else
+		return FALSE;
+	if (light->color_function_index == NONE)
+		change_color = global_real_rgb_white;
+	else if (VALID_INDEX(light->color_function_index, NUMBER_OF_OBJECT_CHANGE_COLORS))
+		change_color = &colors[light->color_function_index];
+	else
+		return FALSE;
+	rgb_colors_interpolate_and_scale(color, definition->color_interpolation_flags,
+		&definition->color_lower_bound, &definition->color_upper_bound, change_color, intensity);
+	ultimate_parent_index = object_get_ultimate_parent(light->object_index);
+	if (TEST_FLAG(_object_mask_unit, object_get(ultimate_parent_index)->object.type))
+	{
+		struct unit_datum *parent_unit = unit_get(ultimate_parent_index);
+
+		if (parent_unit->unit.active_camouflage > 0.0f &&
+			!TEST_FLAG(definition->flags, _light_definition_dont_fade_active_camouflage_bit))
+		{
+			real scale = 1.0f - parent_unit->unit.active_camouflage;
+
+			color->red *= scale;
+			color->green *= scale;
+			color->blue *= scale;
+		}
+	}
+	*radius = (definition->radius_modifier_lower_bound * (1.0f - intensity) +
+		definition->radius_modifier_upper_bound * intensity) * definition->radius;
+	return TRUE;
+}
+
 short lights_port_list(
 	struct lights_port_light *lights,
 	short maximum)
@@ -989,9 +1060,12 @@ short lights_port_list(
 		if (!flare && light->parent_light_index != NONE && definition && definition->transition_duration > 0.0f)
 		{
 			long power = lights_port_fade_power();
+			/* (and the phase since: delta time's lights system, above) */
+			real elapsed = (real)(game_time_get() - light->parent_light_index) +
+				(game_time_system_continuous(LIGHTS_PORT_LIGHTS_SYSTEM) ? render_interpolation_fraction() : 0.0f);
 			real intensity = (1.0f - transition_function_evaluate(
 				definition->falloff_function,
-				(real)(game_time_get() - light->parent_light_index) / definition->transition_duration))
+				elapsed / definition->transition_duration))
 				* light->intensity_scale;
 			real curved;
 			long i;
@@ -1010,6 +1084,11 @@ short lights_port_list(
 				curved);
 		}
 		lights[count].radius = flare ? definition->radius : light->radius;
+		/* (delta time's lights system: as drawn, above; a light whose drawn
+		colour goes out stays listed, dark, rather than dropping between
+		ticks) */
+		if (!flare)
+			lights_port_drawn_light(light, definition, &lights[count].color, &lights[count].radius);
 		lights[count].cutoff_angle = definition ? definition->cutoff_angle : _pi;
 		lights[count].falloff_angle = definition ? definition->falloff_angle : _pi;
 		lights[count].definition_index = light->definition_index;

@@ -394,6 +394,62 @@ long scripted_camera_object_relative_to(
 	return camera_script_globals.relative_object_index;
 }
 
+/* port: delta time's cameras system (port/linux/game/render_interpolation.c):
+an animated scripted camera (scripted_camera_update's animation mode, which
+stands on whole frames of its animation, 30 a second) as drawn, between the
+frame its timer stands at and the next by the timer's part of a frame; FALSE
+in any other mode */
+boolean scripted_camera_port_animation_pose(
+	real_point3d *position,
+	real_vector3d *forward,
+	real_vector3d *up)
+{
+	struct animation_graph *animation_graph;
+	struct animation *animation;
+	real frame;
+	long frame_count;
+	long first;
+	real fraction;
+	real_matrix4x3 a, b;
+	real along;
+
+	if (camera_script_globals.mode != _camera_script_mode_animation)
+		return FALSE;
+	animation_graph = animation_graph_definition_get(camera_script_globals.animation_graph_index);
+	animation = TAG_BLOCK_GET_ELEMENT(&animation_graph->animations, camera_script_globals.animation_index,
+		struct animation);
+	frame_count = animation->frame_count;
+	if (frame_count <= 0)
+		return FALSE;
+	frame = (real)frame_count - camera_script_globals.timer * 30.f;
+	if (frame < 0.f)
+		frame = 0.f;
+	if (frame > (real)(frame_count - 1))
+		frame = (real)(frame_count - 1);
+	first = (long)frame;
+	fraction = frame - (real)first;
+	animation_get_root_matrix(NULL, animation, (short)first, &a);
+	animation_get_root_matrix(NULL, animation, (short)MIN(first + 1, frame_count - 1), &b);
+	position->x = a.position.x + (b.position.x - a.position.x) * fraction;
+	position->y = a.position.y + (b.position.y - a.position.y) * fraction;
+	position->z = a.position.z + (b.position.z - a.position.z) * fraction;
+	forward->i = a.forward.i + (b.forward.i - a.forward.i) * fraction;
+	forward->j = a.forward.j + (b.forward.j - a.forward.j) * fraction;
+	forward->k = a.forward.k + (b.forward.k - a.forward.k) * fraction;
+	up->i = a.up.i + (b.up.i - a.up.i) * fraction;
+	up->j = a.up.j + (b.up.j - a.up.j) * fraction;
+	up->k = a.up.k + (b.up.k - a.up.k) * fraction;
+	if (normalize3d(forward) == 0.f)
+		*forward = a.forward;
+	along = dot_product3d(up, forward);
+	up->i -= forward->i * along;
+	up->j -= forward->j * along;
+	up->k -= forward->k * along;
+	if (normalize3d(up) == 0.f)
+		*up = a.up;
+	return TRUE;
+}
+
 short scripted_camera_time(
 	void)
 {

@@ -817,6 +817,21 @@ void object_type_export_function_values(
 	return;
 }
 
+/* port: delta time's functions system (objects.c's object_functions_values_ahead):
+the game's own exports, without the Rust port's hooks */
+void object_type_export_function_values_game(
+	long object_index)
+{
+	short i;
+	struct object_type_definition *definition = object_type_definition_get(object_get(object_index)->object.type);
+
+	for (i = 0; definition->part_definitions[i]; i++)
+	{
+		if (definition->part_definitions[i]->datum_export_function_values)
+			definition->part_definitions[i]->datum_export_function_values(object_index);
+	}
+}
+
 void object_type_handle_deleted_object(
 	long object_index,
 	long deleted_object_index)

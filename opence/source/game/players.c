@@ -4465,6 +4465,33 @@ void players_port_step_input(
 	}
 }
 
+/* port: delta time's aim system (units.c's unit_animation_frame_facing):
+the aiming vector players_update_before_game gives a local player's unit from
+its action, the facing as the input stands this frame; FALSE for a unit no
+local player's input points (players_update_before_game's conditions) */
+boolean players_port_frame_aiming_vector(
+	long unit_index,
+	real_vector3d *aiming_vector)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+
+	if (players_globals->input_disabled || unit_index == NONE)
+		return FALSE;
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		if (player->unit_index != unit_index)
+			continue;
+		if (player->local_player_index == NONE || !unit_controllable(unit_index))
+			return FALSE;
+		player_aiming_vector_from_facing(iterator.datum_index, aiming_vector,
+			&player_control_get(player->local_player_index)->desired_angles);
+		return TRUE;
+	}
+	return FALSE;
+}
+
 void player_aiming_vector_from_facing(
 	long player_index,
 	real_vector3d *aiming_vector,

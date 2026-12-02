@@ -427,6 +427,11 @@ void player_add_equipment(
 /* port: delta time's input in a step between ticks (players.c) */
 void players_port_step_input(
 	void);
+/* port: delta time's aim system: the aiming vector the next tick's action
+gives a local player's unit as the input stands this frame (players.c) */
+boolean players_port_frame_aiming_vector(
+	long unit_index,
+	real_vector3d *aiming_vector);
 void player_aiming_vector_from_facing(
 	long player_index,
 	real_vector3d *facing_direction,

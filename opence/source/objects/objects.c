@@ -4024,13 +4024,57 @@ runs (delta_time_any_object_ahead), and the random seeds are put back. */
 void unit_animation_ahead(long unit_index); /* units.c */
 void scenery_animation_ahead(long object_index); /* scenery.c */
 short animation_frame_ahead(long animation_graph_index, struct animation_state const *state, boolean restarts);
+boolean unit_animation_frame_facing(long unit_index, boolean ahead); /* units.c */
+boolean vehicle_animation_ahead_apply(long vehicle_index); /* vehicles.c */
+void object_type_export_function_values_game(long object_index); /* object_types.c */
+static void object_compute_function_values_game(long object_index);
+static void object_compute_change_colors_game(long object_index);
+
+/* port: delta time's functions system (delta_time.h): the object's function
+values and change colours as its next tick's update makes them (its exports,
+its functions, its colours: objects_update's), the game's own code without
+the Rust port's hooks, on a datum the caller puts back, the game time a tick
+on (game_time_port_shift) */
+static void object_functions_values_ahead(
+	long object_index)
+{
+	object_type_export_function_values_game(object_index);
+	object_compute_function_values_game(object_index);
+	object_compute_change_colors_game(object_index);
+}
+
+/* (what object_animation_ahead works out: the next tick's pose; the next
+tick's with a local player's unit pointed as the frame's input points it;
+the tick's pose so pointed: object_animation_ahead_frame's) */
+enum
+{
+	_object_ahead_tick,
+	_object_ahead_frame_next,
+	_object_ahead_frame_now
+};
 
 static void object_animation_ahead_state(
-	long object_index)
+	long object_index,
+	short mode)
 {
 	struct object_datum *object = object_get(object_index);
 	struct object_definition *object_definition = object_definition_get(object->definition_index);
 
+	if (mode!=_object_ahead_tick && TEST_FLAG(_object_mask_unit, object->object.type) &&
+		game_time_system_continuous(_game_time_system_aim))
+	{
+		unit_animation_frame_facing(object_index, mode==_object_ahead_frame_next);
+	}
+	if (mode==_object_ahead_frame_now)
+		return;
+	/* (delta time's functions system: a vehicle's wheels, suspension,
+	steering and speed as its next tick, worked out between ticks, leaves
+	them: vehicles.c's) */
+	if (mode==_object_ahead_frame_next && object->object.type==_object_type_vehicle &&
+		game_time_system_continuous(_game_time_system_functions))
+	{
+		vehicle_animation_ahead_apply(object_index);
+	}
 	/* (a transition a tick on: objects_update's) */
 	if (object->object.animation.interpolation_frame_count>0)
 	{
@@ -4101,9 +4145,10 @@ static void object_animation_ahead_nodes(
 	object_postprocess_node_matrices(object_index);
 }
 
-boolean object_animation_ahead(
+static boolean object_animation_ahead_internal(
 	long root_index,
-	void (*store)(long object_index, real_matrix4x3 const *node_matrices, short node_count))
+	void (*store)(long object_index, real_matrix4x3 const *node_matrices, short node_count),
+	short mode)
 {
 	static byte *buffer = NULL;
 	long objects[OBJECT_AHEAD_MAXIMUM_OBJECTS];
@@ -4140,10 +4185,17 @@ boolean object_animation_ahead(
 	saved_ahead = delta_time_object_ahead_set(root_index);
 
 	for (index = 0; index<count; index++)
-		object_animation_ahead_state(objects[index]);
-	game_time_port_shift(1);
+		object_animation_ahead_state(objects[index], mode);
+	if (mode!=_object_ahead_frame_now)
+		game_time_port_shift(1);
+	if (mode!=_object_ahead_frame_now && game_time_system_continuous(_game_time_system_functions))
+	{
+		for (index = 0; index<count; index++)
+			object_functions_values_ahead(objects[index]);
+	}
 	object_animation_ahead_nodes(root_index);
-	game_time_port_shift(-1);
+	if (mode!=_object_ahead_frame_now)
+		game_time_port_shift(-1);
 	for (index = 0; index<count; index++)
 	{
 		struct object_datum *object = object_get(objects[index]);
@@ -4166,6 +4218,112 @@ boolean object_animation_ahead(
 	*get_global_random_seed_address() = seed;
 	*get_global_local_random_seed_address() = local_seed;
 	return TRUE;
+}
+
+boolean object_animation_ahead(
+	long root_index,
+	void (*store)(long object_index, real_matrix4x3 const *node_matrices, short node_count))
+{
+	return object_animation_ahead_internal(root_index, store, _object_ahead_tick);
+}
+
+/* port: delta time's functions system: an object the animation's ahead
+leaves out (no animation graph, no children) whose function values the next
+tick makes again: only those worked out ahead, handed to `store` (which reads
+them from the datum) and the datum put back */
+boolean object_functions_ahead(
+	long object_index,
+	void (*store)(long object_index))
+{
+	static byte *buffer = NULL;
+	struct object_header_datum *header = object_header_get(object_index);
+	unsigned long seed;
+	unsigned long local_seed;
+	long saved_ahead;
+
+	if (!buffer)
+	{
+		buffer = (byte *)malloc(OBJECT_AHEAD_BUFFER_SIZE);
+		if (!buffer)
+			return FALSE;
+	}
+	if (header->data_size>OBJECT_AHEAD_BUFFER_SIZE)
+		return FALSE;
+	memcpy(buffer, header->datum, header->data_size);
+	seed = *get_global_random_seed_address();
+	local_seed = *get_global_local_random_seed_address();
+	saved_ahead = delta_time_object_ahead_set(object_index);
+	game_time_port_shift(1);
+	object_functions_values_ahead(object_index);
+	game_time_port_shift(-1);
+	store(object_index);
+	memcpy(header->datum, buffer, header->data_size);
+	delta_time_object_ahead_set(saved_ahead);
+	*get_global_random_seed_address() = seed;
+	*get_global_local_random_seed_address() = local_seed;
+	return TRUE;
+}
+
+/* whether an object's functions are made again by its next tick (it is
+updated: object_animation_ahead_wanted's rule, less the pose's) and it has
+any, for the above */
+boolean object_functions_ahead_wanted(
+	long object_index)
+{
+	struct object_header_datum *header = object_header_try_and_get(object_index);
+	boolean dont_update_object = ((game_time_get()+1)&1)!=0 && game_players_are_double_speed();
+
+	if (!header || !TEST_FLAG(header->flags, _object_header_active_bit) ||
+		TEST_FLAG(header->flags, _object_header_being_created_bit) ||
+		TEST_FLAG(header->flags, _object_header_being_deleted_bit))
+	{
+		return FALSE;
+	}
+	if (dont_update_object &&
+		!(TEST_FLAG(_object_mask_unit, header->type) && unit_get(object_index)->unit.player_index!=NONE))
+	{
+		return FALSE;
+	}
+	return object_definition_get(header->datum->definition_index)->object.functions.count>0;
+}
+
+/* how a function's value is drawn between the tick's and the next tick's
+(render_interpolation.c): 0 blended, 1 held to the tick's (a square wave or
+steps: it changes by jumps, on the tick), 2 blended the short way round 1 (an
+additive function, which wraps: object_compute_function_values_game's fmod) */
+short object_function_blend_kind(
+	long object_index,
+	short function_index)
+{
+	struct object_definition *object_definition = object_definition_get(object_get(object_index)->definition_index);
+	struct object_function_definition *function;
+
+	if (function_index<0 || function_index>=object_definition->object.functions.count)
+		return 1;
+	function = TAG_BLOCK_GET_ELEMENT(&object_definition->object.functions, function_index,
+		struct object_function_definition);
+	if (function->square_wave_threshold!=0.f || function->step_count>1)
+		return 1;
+	if (TEST_FLAG(function->flags, _object_function_clip_to_bounds_and_normalize))
+		return 2;
+	return 0;
+}
+
+/* port: delta time's aim system (delta_time.h): in a frame between ticks,
+a root whose tree holds a local player's unit worked out as above with that
+unit pointed as the frame's input points it (units.c's
+unit_animation_frame_facing): `next` the next tick's pose, otherwise the
+tick's (no frame, transition or turn a tick on). Each object's pose is made
+from its datum as it stands in the frame (a continuous object placed between
+ticks is posed there; the caller moves the poses back to the tick's place),
+handed to `store` (the root first), and the datums put back */
+boolean object_animation_ahead_frame(
+	long root_index,
+	void (*store)(long object_index, real_matrix4x3 const *node_matrices, short node_count),
+	boolean next)
+{
+	return object_animation_ahead_internal(root_index, store,
+		next ? _object_ahead_frame_next : _object_ahead_frame_now);
 }
 
 /* whether the next tick updates the object, a root, and it may pose

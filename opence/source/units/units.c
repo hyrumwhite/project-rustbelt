@@ -697,6 +697,7 @@ symbols in this file:
 #include "coop_enemies.h" /* port: port/linux/game/coop_enemies.c */
 #include "bevy_bridge.h" /* port: port/linux/game/bevy_bridge.c */
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
 long hs_runtime_effect(long kind, long a, long b, long c);
 
 /* port: the control and animation impulses the host's actors give their
@@ -11318,8 +11319,79 @@ void unit_animation_ahead(
 		}
 	}
 
+	/* (delta time's aim system: a seated unit's sway with its seat's
+	acceleration a tick on, from the acceleration its seat last wanted:
+	unit_update's) */
+	if (TEST_FLAG(unit->unit.animation.flags, _unit_animation_showing_acceleration_bit) &&
+		game_time_system_continuous(_game_time_system_aim))
+	{
+		unit->unit.seat_acceleration.i = unit->unit.seat_desired_acceleration.i*0.3f + unit->unit.seat_acceleration.i*0.7f;
+		unit->unit.seat_acceleration.j = unit->unit.seat_desired_acceleration.j*0.3f + unit->unit.seat_acceleration.j*0.7f;
+		unit->unit.seat_acceleration.k = unit->unit.seat_desired_acceleration.k*0.3f + unit->unit.seat_acceleration.k*0.7f;
+	}
+
 	if (unit->object.type==_object_type_biped && unit->object.parent_object_index==NONE)
 		biped_turning_ahead(unit_index);
+}
+
+/* port: delta time's aim system (port/linux/game/delta_time.h): a local
+player's unit pointed as the frame's input points it, on a datum the caller
+puts back after (objects.c's object_animation_ahead_frame). `ahead` (the next
+tick): its desired aim, look and facing the frame's, as its next tick's action
+gives them (players.c's players_port_frame_aiming_vector), for
+unit_animation_ahead to ease as the tick does. Otherwise (the tick's pose as
+the frame sees it): its aim and look turned by the frame's turn since the
+tick's desired aim, clipped to its bounds, so that it is the tick's pose
+exactly when the input has not turned. FALSE for a unit no local player's
+input points (dead, in a cinematic, input off) */
+static void unit_vector_turned(
+	real_vector3d *vector,
+	real_euler_angles2d const *turn)
+{
+	real_euler_angles2d angles;
+
+	euler_angles2d_from_vector3d(&angles, vector);
+	angles.yaw += turn->yaw;
+	angles.pitch = PIN(angles.pitch+turn->pitch, -1.55f, 1.55f);
+	vector3d_from_euler_angles2d(vector, &angles);
+}
+
+boolean unit_animation_frame_facing(
+	long unit_index,
+	boolean ahead)
+{
+	struct unit_datum *unit = unit_get(unit_index);
+	struct unit_definition *unit_definition = unit_definition_get(unit->definition_index);
+	real_vector3d aiming_vector;
+
+	if (TEST_FLAG(unit_definition->unit.flags, _unit_simple_creature_bit) ||
+		TEST_FLAG(unit->object.damage_flags, _object_dead_bit) ||
+		!players_port_frame_aiming_vector(unit_index, &aiming_vector))
+	{
+		return FALSE;
+	}
+	if (ahead)
+	{
+		unit->unit.desired_aiming_vector = aiming_vector;
+		unit->unit.desired_looking_vector = aiming_vector;
+		unit->unit.desired_facing_vector = aiming_vector;
+	}
+	else
+	{
+		real_euler_angles2d from, to, turn;
+
+		euler_angles2d_from_vector3d(&from, &unit->unit.desired_aiming_vector);
+		euler_angles2d_from_vector3d(&to, &aiming_vector);
+		turn.yaw = to.yaw-from.yaw;
+		turn.pitch = to.pitch-from.pitch;
+		if (turn.yaw==0.f && turn.pitch==0.f)
+			return TRUE;
+		unit_vector_turned(&unit->unit.aiming_vector, &turn);
+		unit_clip_to_aiming_bounds(unit_index, &unit->unit.aiming_vector, TRUE);
+		unit_vector_turned(&unit->unit.looking_vector, &turn);
+		unit_clip_to_aiming_bounds(unit_index, &unit->unit.looking_vector, FALSE);
+	}
+	return TRUE;
 }
 
 /* the animation's pose at a point (0 to 1) through its cycle */

@@ -1635,8 +1635,12 @@ static boolean update_suspension(
 		vehicle->definition_index);
 
 	/* port: (not for a vehicle worked out ahead: its wheels drawn as the
-	tick has them; delta time) */
-	if (delta_time_object_ahead(vehicle_index))
+	tick has them; delta time. With the functions system its wheels are
+	drawn as the next tick has them: worked out, without the sound, and
+	FALSE as before) */
+	boolean ahead = delta_time_object_ahead(vehicle_index);
+
+	if (ahead && !game_time_system_continuous(_game_time_system_functions))
 		return FALSE;
 
 	if (definition->unit.object.animation_graph.index!=NONE)
@@ -1741,7 +1745,7 @@ static boolean update_suspension(
 					}
 				}
 
-				if (definition->suspension_sound.index!=NONE && maximum_shift>0.3f)
+				if (definition->suspension_sound.index!=NONE && maximum_shift>0.3f && !ahead)
 				{
 					object_impulse_sound_new(vehicle_index, definition->suspension_sound.index, NONE,
 						global_origin3d, global_forward3d,
@@ -2496,6 +2500,75 @@ static struct
 /* (objects.c's: the pose made again between ticks) */
 void object_movement_nodes(long object_index);
 
+/* delta time's functions system: what of the vehicle its pose and
+functions are made from (its wheels, suspension, steering, speed, treads,
+hover; its velocity) as the next tick, worked out ahead between ticks
+(vehicle_movement_step), leaves it, for the next tick's drawn pose and
+function values (objects.c's object_animation_ahead_frame,
+render_interpolation.c), and a count that changes when they do */
+static struct
+{
+	long object_index;
+	long time;
+	unsigned long serial;
+	struct _vehicle_datum vehicle;
+	real_vector3d translational_velocity;
+} vehicle_ahead_values[MAXIMUM_OBJECTS_PER_MAP];
+
+static void vehicle_ahead_values_note(
+	long vehicle_index,
+	struct vehicle_datum const *ahead)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index);
+
+	if (absolute_index<0 || absolute_index>=MAXIMUM_OBJECTS_PER_MAP)
+		return;
+	if (vehicle_ahead_values[absolute_index].object_index==vehicle_index &&
+		vehicle_ahead_values[absolute_index].time==game_time_get() &&
+		!memcmp(&vehicle_ahead_values[absolute_index].vehicle, &ahead->vehicle, sizeof(ahead->vehicle)) &&
+		!memcmp(&vehicle_ahead_values[absolute_index].translational_velocity, &ahead->object.translational_velocity,
+			sizeof(real_vector3d)))
+	{
+		return;
+	}
+	vehicle_ahead_values[absolute_index].object_index = vehicle_index;
+	vehicle_ahead_values[absolute_index].time = game_time_get();
+	vehicle_ahead_values[absolute_index].serial++;
+	vehicle_ahead_values[absolute_index].vehicle = ahead->vehicle;
+	vehicle_ahead_values[absolute_index].translational_velocity = ahead->object.translational_velocity;
+}
+
+/* the count above for the vehicle's next tick, 0 when it has none worked
+out since the last tick */
+unsigned long vehicle_animation_ahead_serial(
+	long vehicle_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index);
+
+	if (absolute_index<0 || absolute_index>=MAXIMUM_OBJECTS_PER_MAP ||
+		vehicle_ahead_values[absolute_index].object_index!=vehicle_index ||
+		vehicle_ahead_values[absolute_index].time!=game_time_get())
+	{
+		return 0;
+	}
+	return vehicle_ahead_values[absolute_index].serial;
+}
+
+/* on a datum the caller puts back (objects.c's object_animation_ahead_frame):
+the values above set, FALSE when there are none */
+boolean vehicle_animation_ahead_apply(
+	long vehicle_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index);
+	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
+
+	if (!vehicle_animation_ahead_serial(vehicle_index))
+		return FALSE;
+	vehicle->vehicle = vehicle_ahead_values[absolute_index].vehicle;
+	vehicle->object.translational_velocity = vehicle_ahead_values[absolute_index].translational_velocity;
+	return TRUE;
+}
+
 static boolean vehicle_update_internal(
 	long vehicle_index);
 
@@ -2603,6 +2676,7 @@ void vehicle_movement_step(
 	saved_ahead = delta_time_object_ahead_set(vehicle_index);
 	vehicle_update_internal(vehicle_index);
 	delta_time_object_ahead_set(saved_ahead);
+	vehicle_ahead_values_note(vehicle_index, vehicle);
 	position = vehicle->object.position;
 	forward = vehicle->object.forward;
 	up = vehicle->object.up;

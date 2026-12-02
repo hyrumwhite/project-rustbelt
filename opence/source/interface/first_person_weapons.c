@@ -318,6 +318,36 @@ typedef char verify_object_outgoing_function_values_offset[
 	offsetof(struct object_datum, object.outgoing_function_values) == 0xE4 ? 1 : -1];
 typedef char verify_object_outgoing_change_colors_offset[
 	offsetof(struct object_datum, object.outgoing_change_colors) == 0x168 ? 1 : -1];
+
+/* port: delta time's functions system (port/linux/game/render_interpolation.c):
+the first-person models sent to a Bevy renderer with their object's function
+values and change colours as drawn, between the tick's and the next tick's by
+the phase, or the tick's (the hands', their unit's) */
+boolean render_interpolation_object_functions(long object_index, real *values, real_rgb_color *colors);
+static real first_person_drawn_value_storage[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS];
+static real_rgb_color first_person_drawn_color_storage[NUMBER_OF_OBJECT_CHANGE_COLORS];
+
+static real_rgb_color const *first_person_drawn_colors(
+	long object_index,
+	real_rgb_color const *tick_colors)
+{
+	real values[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS];
+
+	if (!render_interpolation_object_functions(object_index, values, first_person_drawn_color_storage))
+		return tick_colors;
+	return first_person_drawn_color_storage;
+}
+
+static real const *first_person_drawn_values(
+	long object_index,
+	real const *tick_values)
+{
+	real_rgb_color colors[NUMBER_OF_OBJECT_CHANGE_COLORS];
+
+	if (!render_interpolation_object_functions(object_index, first_person_drawn_value_storage, colors))
+		return tick_values;
+	return first_person_drawn_value_storage;
+}
 typedef char verify_game_globals_first_person_interface_offset[
 	offsetof(struct game_globals, first_person_interface) == 0x17C ? 1 : -1];
 typedef char verify_animation_graph_nodes_offset[
@@ -546,8 +576,8 @@ void first_person_weapon_draw(
 							(short)MIN(model_definition_get(
 								weapon_definition->weapon.interface_definition.first_person_model.index)->nodes.count,
 								MAXIMUM_NODES_PER_ANIMATION),
-							weapon->object.outgoing_change_colors,
-							weapon->object.outgoing_function_values,
+							first_person_drawn_colors(first_person_weapon->weapon_index, weapon->object.outgoing_change_colors),
+							first_person_drawn_values(first_person_weapon->weapon_index, weapon->object.outgoing_function_values),
 							unit->unit.active_camouflage);
 						/* port: camouflaged, not drawn over the Bevy bridge's
 						overlay (render_objects.c, overlay_camouflaged) */
@@ -582,8 +612,8 @@ void first_person_weapon_draw(
 							model_node_matrices,
 							(short)MIN(model_definition_get(first_person_interface->hands.index)->nodes.count,
 								MAXIMUM_NODES_PER_ANIMATION),
-							unit->object.outgoing_change_colors,
-							unit->object.outgoing_function_values,
+							first_person_drawn_colors(first_person_weapon->unit_index, unit->object.outgoing_change_colors),
+							first_person_drawn_values(first_person_weapon->unit_index, unit->object.outgoing_function_values),
 							unit->unit.active_camouflage);
 						/* port: camouflaged, not drawn over the Bevy bridge's
 						overlay (render_objects.c, overlay_camouflaged) */
@@ -1452,6 +1482,11 @@ void delta_time_trace_first_person(struct real_matrix4x3 const *node_matrices, s
 real render_interpolation_fraction(void);
 void pal_tags_first_person_hold(int hold);
 #define FIRST_PERSON_WEAPON_ANIMATION_SYSTEM 6 /* delta_time.h's _game_time_system_animation */
+#define FIRST_PERSON_WEAPON_AIM_SYSTEM 7 /* delta_time.h's _game_time_system_aim */
+/* the last facing before the first frame of the tick moved it on (the
+turning sway's, first_person_weapon_build_node_matrices): the turn the tick
+just took is from there to the last facing (delta time's aim system) */
+static real_euler_angles2d first_person_weapon_tick_turn_from[MAXIMUM_LOCAL_PLAYERS];
 
 static void first_person_weapon_ahead_pose(
 	short local_player_index)
@@ -1472,6 +1507,15 @@ static void first_person_weapon_ahead_pose(
 		unsigned long local_seed= *get_global_local_random_seed_address();
 
 		saved= *first_person_weapon;
+		/* (delta time's aim system: the next tick's turning sway from the
+		turn the tick just took, as the turn goes on at its rate; the frame
+		just drawn has moved the last facing on, and the sway would see one
+		frame's turn, not a tick's) */
+		if (game_time_system_continuous(FIRST_PERSON_WEAPON_AIM_SYSTEM))
+		{
+			first_person_weapon->render_facing= first_person_weapon->last_render_facing;
+			first_person_weapon->last_render_facing= first_person_weapon_tick_turn_from[local_player_index];
+		}
 		pal_tags_first_person_hold(TRUE);
 		first_person_weapon_working_ahead= TRUE;
 		first_person_weapon_update(local_player_index);
@@ -1539,6 +1583,8 @@ static void first_person_weapon_build_node_matrices(
 
 		if (!halo_interpolation_enabled() || last_render_ticks[local_player_index] != game_time_get())
 		{
+			/* (port: delta time's aim system, above) */
+			first_person_weapon_tick_turn_from[local_player_index]= first_person_weapon->last_render_facing;
 			first_person_weapon->last_render_facing= first_person_weapon->render_facing;
 			first_person_weapon->last_render_position= first_person_weapon->render_position;
 			last_render_ticks[local_player_index]= game_time_get();

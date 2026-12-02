@@ -63,6 +63,7 @@ const char *config_string(const char *name);
 void platform_log(const char *format, ...);
 /* render_interpolation.c: this frame's blended node matrices, or NULL */
 real_matrix4x3 *render_interpolation_object_node_matrices(long object_index);
+boolean render_interpolation_object_functions(long object_index, real *values, real_rgb_color *colors);
 /* delta_time.c */
 int delta_time_any_object_ahead(void);
 /* ... the same, and how they were found (the interpolation trace's) */
@@ -1035,16 +1036,25 @@ void bevy_bridge_export_frame(
 			out->parent_index = (unsigned long)object->object.parent_object_index;
 			out->location_cluster = object->object.location.cluster_index;
 			out->pad = 0;
-			memcpy(out->function_values, object->object.outgoing_function_values, sizeof(out->function_values));
 			memcpy(out->region_permutations, object->object.region_permutations, sizeof(out->region_permutations));
+			/* (delta time's functions system: the values between the tick's and
+			the next tick's by the phase, render_interpolation.c; else the tick's) */
 			{
+				real values[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS];
+				real_rgb_color colors[NUMBER_OF_OBJECT_CHANGE_COLORS];
 				short color_index;
 
+				if (!render_interpolation_object_functions(iterator.index, values, colors))
+				{
+					memcpy(values, object->object.outgoing_function_values, sizeof(values));
+					memcpy(colors, object->object.outgoing_change_colors, sizeof(colors));
+				}
+				memcpy(out->function_values, values, sizeof(out->function_values));
 				for (color_index = 0; color_index < 4; color_index++)
 				{
-					out->change_colors[color_index][0] = object->object.outgoing_change_colors[color_index].red;
-					out->change_colors[color_index][1] = object->object.outgoing_change_colors[color_index].green;
-					out->change_colors[color_index][2] = object->object.outgoing_change_colors[color_index].blue;
+					out->change_colors[color_index][0] = colors[color_index].red;
+					out->change_colors[color_index][1] = colors[color_index].green;
+					out->change_colors[color_index][2] = colors[color_index].blue;
 				}
 			}
 			for (node_index = 0; node_index < node_count; node_index++)

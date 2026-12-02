@@ -152,6 +152,24 @@ struct interpolated_object
 	the ahead, 'o' the latest moved by a continuous offset, 'b' blended */
 	char way;
 	real_point3d previous_snapshot_position;
+	/* delta time's aim system: the tick's pose as the frame's input points a
+	local player's unit (render_interpolation_local_facing), in nodes' fifth
+	place, its rotations in rotations' fourth, and the tick it was made in
+	(NONE: none; drawn in place of the latest) */
+	long now_tick;
+	boolean now_rotations_valid;
+	/* delta time's functions system: the function values and change
+	colours at the latest snapshot and the next tick's, worked out ahead
+	(render_interpolation_store_values), the tick they were worked out after
+	(NONE: none); and a vehicle's ahead values' count its ahead pose was last
+	made from (render_interpolation_frame_aheads) */
+	real latest_values[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS];
+	real ahead_values[NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS];
+	real_rgb_color latest_colors[NUMBER_OF_OBJECT_CHANGE_COLORS];
+	real_rgb_color ahead_colors[NUMBER_OF_OBJECT_CHANGE_COLORS];
+	long values_tick;
+	unsigned long vehicle_serial;
+	long vehicle_serial_tick;
 };
 
 struct interpolated_camera
@@ -429,6 +447,36 @@ static real distance_squared(real_point3d const *a, real_point3d const *b)
 boolean object_animation_ahead(long root_index,
 	void (*store)(long object_index, real_matrix4x3 const *node_matrices, short node_count));
 boolean object_animation_ahead_wanted(long object_index);
+boolean scripted_camera_port_animation_pose(real_point3d *position, real_vector3d *forward, real_vector3d *up);
+boolean object_functions_ahead(long object_index, void (*store)(long object_index));
+boolean object_functions_ahead_wanted(long object_index);
+short object_function_blend_kind(long object_index, short function_index);
+static void render_interpolation_store_values(long object_index);
+
+/* delta time's functions system: an object's function values and change
+colours as the next tick makes them, worked out ahead (objects.c's
+object_animation_ahead or object_functions_ahead, the datum as that tick
+leaves it while this runs): kept with its latest snapshot */
+static void render_interpolation_store_values(
+	long object_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	struct interpolated_object *record;
+	struct object_datum *object;
+
+	if (!interpolated_objects || absolute_index < 0 || absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS ||
+		!game_time_system_continuous(_game_time_system_functions))
+	{
+		return;
+	}
+	record = &interpolated_objects[absolute_index];
+	if (record->object_index != object_index || record->tick != interpolation_tick)
+		return;
+	object = object_get(object_index);
+	memcpy(record->ahead_values, object->object.outgoing_function_values, sizeof(record->ahead_values));
+	memcpy(record->ahead_colors, object->object.outgoing_change_colors, sizeof(record->ahead_colors));
+	record->values_tick = interpolation_tick;
+}
 
 /* an object's next pose, worked out ahead (object_animation_ahead): kept
 with its latest snapshot, of as many nodes */
@@ -448,6 +496,7 @@ static void render_interpolation_store_ahead(
 	memcpy(record->nodes + 3 * record->node_capacity, node_matrices, node_count * sizeof(real_matrix4x3));
 	record->ahead_tick = interpolation_tick;
 	record->ahead_rotations_valid = FALSE;
+	render_interpolation_store_values(object_index);
 }
 
 void render_interpolation_tick(void)
@@ -499,8 +548,8 @@ void render_interpolation_tick(void)
 		}
 		if (record->node_capacity < node_count)
 		{
-			/* (the two snapshots, the drawn, the ahead) */
-			real_matrix4x3 *nodes = realloc(record->nodes, 4 * node_count * sizeof(real_matrix4x3));
+			/* (the two snapshots, the drawn, the ahead, the now) */
+			real_matrix4x3 *nodes = realloc(record->nodes, 5 * node_count * sizeof(real_matrix4x3));
 			struct interpolation_rotation *rotations;
 
 			if (!nodes)
@@ -509,7 +558,7 @@ void render_interpolation_tick(void)
 				continue;
 			}
 			record->nodes = nodes;
-			rotations = realloc(record->rotations, 3 * node_count * sizeof(struct interpolation_rotation));
+			rotations = realloc(record->rotations, 4 * node_count * sizeof(struct interpolation_rotation));
 			if (!rotations)
 			{
 				record->object_index = NONE;
@@ -545,6 +594,10 @@ void render_interpolation_tick(void)
 		record->has_previous = continuing;
 		record->blended_frame = NONE;
 		record->ahead_tick = NONE;
+		record->now_tick = NONE;
+		record->values_tick = NONE;
+		memcpy(record->latest_values, object->object.outgoing_function_values, sizeof(record->latest_values));
+		memcpy(record->latest_colors, object->object.outgoing_change_colors, sizeof(record->latest_colors));
 	}
 
 	/* delta time's animation system: each root's next pose, and its
@@ -556,6 +609,24 @@ void render_interpolation_tick(void)
 		{
 			if (object_animation_ahead_wanted(iterator.index))
 				object_animation_ahead(iterator.index, render_interpolation_store_ahead);
+		}
+	}
+	/* delta time's functions system: the function values of an object the
+	poses' ahead left out, worked out ahead alone (objects.c) */
+	if (game_time_system_continuous(_game_time_system_functions))
+	{
+		object_iterator_new(&iterator, _object_mask_all, 0);
+		while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+		{
+			long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.index);
+
+			if (absolute_index < MAXIMUM_INTERPOLATED_OBJECTS &&
+				interpolated_objects[absolute_index].object_index == iterator.index &&
+				interpolated_objects[absolute_index].values_tick != interpolation_tick &&
+				object_functions_ahead_wanted(iterator.index))
+			{
+				object_functions_ahead(iterator.index, render_interpolation_store_values);
+			}
 		}
 	}
 }
@@ -581,11 +652,207 @@ void render_interpolation_reset(void)
 
 /* ---------- frames */
 
+/* Delta time's aim system (delta_time.h): a local player's unit is posed
+from its aim and look, which its tick takes from the input (players.c), so
+that between ticks a seated Chief's head and arms, or a biped's body, turned
+with the view on ticks alone. In each frame whose input has turned since the
+last, the unit's root is worked out twice more with the unit pointed as the
+input points it now (objects.c's object_animation_ahead_frame): the tick's
+pose so pointed, drawn in place of the latest, and the next tick's, in place
+of the ahead. Both are made where the root stands in the frame and moved back
+to where it stood at the tick (by the root's latest node against the one the
+frame made), as the poses worked out at the tick are. Only the unit and what
+it carries are kept. */
+static struct
+{
+	long tick;
+	long unit_index;
+	real_euler_angles2d facing;
+} local_facing_done[MAXIMUM_LOCAL_PLAYERS];
+static long local_facing_unit_index;
+static boolean local_facing_next;
+static boolean local_facing_map_valid;
+static real_matrix4x3 local_facing_map;
+/* (the vehicles' refresh, below: the move back found from the next tick's
+pose, whose root is the latest's) */
+static boolean local_facing_map_from_next;
+
+/* vehicles.c's */
+unsigned long vehicle_animation_ahead_serial(long vehicle_index);
+
+boolean object_animation_ahead_frame(long root_index,
+	void (*store)(long object_index, real_matrix4x3 const *node_matrices, short node_count), boolean next);
+
+
+
+static void render_interpolation_store_frame(
+	long object_index,
+	real_matrix4x3 const *node_matrices,
+	short node_count)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	struct interpolated_object *record;
+	long ancestor_index;
+	real_matrix4x3 *nodes;
+	short node_index;
+
+	if (absolute_index < 0 || absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+		return;
+	record = &interpolated_objects[absolute_index];
+	if (record->object_index != object_index || record->tick != interpolation_tick || record->node_count != node_count)
+		return;
+	/* (the root first: the move from where the frame posed it back to where
+	the tick did, from the tick's pose so pointed, whose root is the
+	latest's) */
+	if ((!local_facing_next || local_facing_map_from_next) &&
+		object_get(object_index)->object.parent_object_index == NONE)
+	{
+		real_matrix4x3 const *latest = record->nodes + record->latest * record->node_capacity;
+		real_matrix4x3 inverse;
+
+		matrix4x3_inverse(&node_matrices[0], &inverse);
+		matrix4x3_multiply(&latest[0], &inverse, &local_facing_map);
+		local_facing_map_valid = TRUE;
+	}
+	if (!local_facing_map_valid)
+		return;
+	/* (the unit and what it carries alone) */
+	for (ancestor_index = object_index; ancestor_index != NONE && ancestor_index != local_facing_unit_index;
+		ancestor_index = object_get(ancestor_index)->object.parent_object_index)
+	{
+	}
+	if (ancestor_index == NONE)
+		return;
+	if (local_facing_next ? record->ahead_tick != interpolation_tick : FALSE)
+		return;
+	nodes = record->nodes + (local_facing_next ? 3 : 4) * record->node_capacity;
+	for (node_index = 0; node_index < node_count; node_index++)
+		matrix4x3_multiply(&local_facing_map, &node_matrices[node_index], &nodes[node_index]);
+	if (local_facing_next)
+	{
+		record->ahead_rotations_valid = FALSE;
+		render_interpolation_store_values(object_index);
+	}
+	else
+	{
+		record->now_tick = interpolation_tick;
+		record->now_rotations_valid = FALSE;
+	}
+	record->blended_frame = NONE;
+}
+
+/* Delta time's functions system: a vehicle's wheels, suspension and
+steering are posed from values its tick sets (vehicles.c), and the next
+tick's are known only once a step between ticks has worked that tick out
+ahead (vehicle_movement_step). In each frame whose vehicle's ahead values
+have changed, its root is worked out again as the next tick (objects.c's
+object_animation_ahead_frame, with those values), in place of the ahead
+made at the tick, moved back to the tick's place by its root. */
+static void render_interpolation_vehicle_aheads(void)
+{
+	struct object_iterator iterator;
+	struct object_datum *object;
+
+	if (!game_time_system_continuous(_game_time_system_functions) ||
+		!game_time_system_continuous(_game_time_system_vehicles))
+	{
+		return;
+	}
+	object_iterator_new(&iterator, _object_mask_vehicle, 0);
+	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.index);
+		struct interpolated_object *record;
+		unsigned long serial;
+
+		if (object->object.parent_object_index != NONE || absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+			continue;
+		record = &interpolated_objects[absolute_index];
+		if (record->object_index != iterator.index || record->tick != interpolation_tick ||
+			record->ahead_tick != interpolation_tick)
+		{
+			continue;
+		}
+		serial = vehicle_animation_ahead_serial(iterator.index);
+		if (!serial || (record->vehicle_serial_tick == interpolation_tick && record->vehicle_serial == serial))
+			continue;
+		record->vehicle_serial = serial;
+		record->vehicle_serial_tick = interpolation_tick;
+		local_facing_unit_index = iterator.index;
+		local_facing_map_valid = FALSE;
+		local_facing_next = TRUE;
+		local_facing_map_from_next = TRUE;
+		object_animation_ahead_frame(iterator.index, render_interpolation_store_frame, TRUE);
+		local_facing_map_from_next = FALSE;
+		local_facing_map_valid = FALSE;
+	}
+}
+
+static void render_interpolation_local_facing(void)
+{
+	short local_player_index;
+
+	if (!interpolation_rendering || !interpolated_objects)
+		return;
+	render_interpolation_vehicle_aheads();
+	if (!game_time_system_continuous(_game_time_system_aim) ||
+		!game_time_system_continuous(_game_time_system_animation))
+	{
+		return;
+	}
+	for (local_player_index = 0; local_player_index < MAXIMUM_LOCAL_PLAYERS; local_player_index++)
+	{
+		long unit_index = player_control_get_unit_index(local_player_index);
+		real_euler_angles2d const *facing;
+		long root_index;
+		long absolute_index;
+		struct interpolated_object const *root_record;
+
+		if (unit_index == NONE || !object_try_and_get_and_verify_type(unit_index, _object_mask_unit))
+			continue;
+		root_index = object_get_ultimate_parent(unit_index);
+		absolute_index = root_index == NONE ? NONE : DATUM_INDEX_TO_ABSOLUTE_INDEX(root_index);
+		if (absolute_index < 0 || absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+			continue;
+		root_record = &interpolated_objects[absolute_index];
+		if (root_record->object_index != root_index || root_record->tick != interpolation_tick ||
+			root_record->ahead_tick != interpolation_tick)
+		{
+			continue;
+		}
+		facing = player_control_get_facing_angles(local_player_index);
+		if (!facing ||
+			(local_facing_done[local_player_index].tick == interpolation_tick &&
+			local_facing_done[local_player_index].unit_index == unit_index &&
+			local_facing_done[local_player_index].facing.yaw == facing->yaw &&
+			local_facing_done[local_player_index].facing.pitch == facing->pitch))
+		{
+			continue;
+		}
+		local_facing_done[local_player_index].tick = interpolation_tick;
+		local_facing_done[local_player_index].unit_index = unit_index;
+		local_facing_done[local_player_index].facing = *facing;
+
+		local_facing_unit_index = unit_index;
+		local_facing_map_valid = FALSE;
+		local_facing_next = FALSE;
+		if (!object_animation_ahead_frame(root_index, render_interpolation_store_frame, FALSE) ||
+			!local_facing_map_valid)
+		{
+			continue;
+		}
+		local_facing_next = TRUE;
+		object_animation_ahead_frame(root_index, render_interpolation_store_frame, TRUE);
+	}
+	local_facing_map_valid = FALSE;
+}
+
 void render_interpolation_frame_begin(void)
 {
 	interpolation_rendering = halo_interpolation_enabled();
 	interpolation_frame++;
 	interpolation_fraction = game_time_get_tick_fraction();
+	render_interpolation_local_facing();
 }
 
 void render_interpolation_frame_end(void)
@@ -655,11 +922,13 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 	long object_index,
 	struct interpolated_object *record)
 {
-	real_matrix4x3 const *latest = record->nodes + record->latest * record->node_capacity;
+	boolean now = record->now_tick == interpolation_tick;
+	real_matrix4x3 const *latest = record->nodes + (now ? 4 : record->latest) * record->node_capacity;
 	real_matrix4x3 const *ahead = record->nodes + 3 * record->node_capacity;
 	real_matrix4x3 *drawn = record->nodes + 2 * record->node_capacity;
-	struct interpolation_rotation *latest_rotations = record->rotations + record->latest * record->node_capacity;
+	struct interpolation_rotation *latest_rotations = record->rotations + (now ? 3 : record->latest) * record->node_capacity;
 	struct interpolation_rotation *ahead_rotations = record->rotations + 2 * record->node_capacity;
+	boolean *latest_rotations_valid = now ? &record->now_rotations_valid : &record->rotations_valid[record->latest];
 	long root_index = object_get_ultimate_parent(object_index);
 	long root_absolute_index;
 	struct interpolated_object const *root_record;
@@ -726,11 +995,11 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 	}
 	else
 	{
-		if (!record->rotations_valid[record->latest])
+		if (!*latest_rotations_valid)
 		{
 			for (node_index = 0; node_index < record->node_count; node_index++)
 				rotation_from_matrix(&latest[node_index], &latest_rotations[node_index]);
-			record->rotations_valid[record->latest] = TRUE;
+			*latest_rotations_valid = TRUE;
 		}
 		if (!record->ahead_rotations_valid)
 		{
@@ -896,6 +1165,74 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 		record->blended_frame = interpolation_frame;
 	}
 	return record->nodes + 2 * record->node_capacity;
+}
+
+/* Delta time's functions system: the object's function values and change
+colours drawn this frame, between the latest snapshot's and the next tick's
+worked out ahead by the phase (a function that jumps held to the tick's, an
+additive one blended the short way round 1: objects.c's
+object_function_blend_kind); FALSE (the datum's, the tick's, drawn) when
+there are none */
+boolean render_interpolation_object_functions(
+	long object_index,
+	real *values,
+	real_rgb_color *colors)
+{
+	struct interpolated_object const *record;
+	long absolute_index;
+	real t = interpolation_fraction;
+	short index;
+
+	if (!interpolation_rendering || !interpolated_objects || object_index == NONE ||
+		!game_time_system_continuous(_game_time_system_functions))
+	{
+		return FALSE;
+	}
+	absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+		return FALSE;
+	record = &interpolated_objects[absolute_index];
+	if (record->object_index != object_index || record->tick != interpolation_tick ||
+		record->values_tick != interpolation_tick)
+	{
+		return FALSE;
+	}
+	for (index = 0; index < NUMBER_OF_OUTGOING_OBJECT_FUNCTIONS; index++)
+	{
+		real a = record->latest_values[index], b = record->ahead_values[index];
+
+		switch (object_function_blend_kind(object_index, index))
+		{
+		case 0:
+			values[index] = a + (b - a) * t;
+			break;
+		case 2:
+		{
+			real difference = b - a;
+
+			if (difference > 0.5f)
+				difference -= 1.0f;
+			else if (difference < -0.5f)
+				difference += 1.0f;
+			values[index] = a + difference * t;
+			if (values[index] < 0.0f)
+				values[index] += 1.0f;
+			else if (values[index] >= 1.0f)
+				values[index] -= 1.0f;
+			break;
+		}
+		default:
+			values[index] = a;
+			break;
+		}
+	}
+	for (index = 0; index < NUMBER_OF_OBJECT_CHANGE_COLORS; index++)
+	{
+		colors[index].red = lerp(record->latest_colors[index].red, record->ahead_colors[index].red, t);
+		colors[index].green = lerp(record->latest_colors[index].green, record->ahead_colors[index].green, t);
+		colors[index].blue = lerp(record->latest_colors[index].blue, record->ahead_colors[index].blue, t);
+	}
+	return TRUE;
 }
 
 /* For the interpolation trace (bevy_bridge.c, HALO_INTERPOLATION_TRACE): the
@@ -1102,14 +1439,27 @@ static struct observer_result const *render_interpolation_direct_camera(
 #endif
 }
 
+/* delta_time.c's: the drawn camera's trace line */
+void delta_time_trace_camera(short local_player_index, char const *branch, real_point3d const *position,
+	real_vector3d const *forward);
+
 struct observer_result const *render_interpolation_camera(
 	short local_player_index,
 	struct observer_result const *observer)
 {
+	struct observer_result const *drawn;
+	real_point3d observer_position;
+
 	if (local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS)
 		return observer;
-	return render_interpolation_direct_camera(local_player_index,
+	drawn = render_interpolation_direct_camera(local_player_index,
 		render_interpolation_blended_camera(local_player_index, observer));
+	if (drawn)
+	{
+		delta_time_trace_camera(local_player_index,
+			render_interpolation_camera_trace(local_player_index, &observer_position), &drawn->position, &drawn->forward);
+	}
+	return drawn;
 }
 
 /* between two of the observer's results: the position, the axes (up kept
@@ -1279,6 +1629,36 @@ static struct observer_result const *render_interpolation_blended_camera(
 			return &camera->blended;
 		}
 	}
+	/* Delta time's cameras system: a scripted camera is drawn current, not
+	blended a tick behind the characters: an animated one, which stands on
+	whole frames of its animation (30 a second by its timer, which goes by
+	the frame's time), between them by its timer (camera_scripting.c's
+	scripted_camera_port_animation_pose); one at a point as below. A cut is
+	the camera's own. */
+	if (director_get_perspective(local_player_index) == _director_perspective_scripted &&
+		game_time_system_continuous(_game_time_system_cameras))
+	{
+		camera->blended = *observer;
+		if (scripted_camera_port_animation_pose(&camera->blended.position, &camera->blended.forward,
+			&camera->blended.up))
+		{
+			camera->valid = FALSE;
+			camera_trace(local_player_index, "anim", observer);
+			return &camera->blended;
+		}
+		/* a camera at a point, not placed by an object: as the observer has
+		it in the frame (the scripted camera's timer and the observer go by
+		the frame's time: on the clock the main menu's camera speed changed
+		0.9% frame to frame drawn so, 2.4% blended); one placed by an object
+		that the branch above could not follow stays blended (the object
+		stands as at the tick) */
+		if (scripted_camera_object_relative_to() == NONE)
+		{
+			camera->valid = FALSE;
+			camera_trace(local_player_index, "now", observer);
+			return observer;
+		}
+	}
 	/* the observer as it stood after each tick (the first frame drawn
 	after the tick) */
 	if (!camera->valid || camera->tick != interpolation_tick)
@@ -1425,6 +1805,10 @@ real render_interpolation_game_time_sec(long ticks)
 
 	if (!interpolation_rendering)
 		return (real)ticks * (1.0f / TICKS_PER_SECOND);
+	/* (delta time's cameras system: the objects and the camera drawn are
+	current, and so the time: the tick's and the phase since) */
+	if (game_time_system_continuous(_game_time_system_cameras))
+		return ((real)ticks + interpolation_fraction) * (1.0f / TICKS_PER_SECOND);
 	time = ((real)ticks - 1.0f + interpolation_fraction) * (1.0f / TICKS_PER_SECOND);
 	return time > 0.0f ? time : 0.0f;
 }

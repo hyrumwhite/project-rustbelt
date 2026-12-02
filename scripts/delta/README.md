@@ -96,6 +96,16 @@ camera's frame).
     python scripts/delta/poses.py <trace> [--fp | --index <hex>] [--from T --to T] [--bound B]
     python scripts/delta/poses_shift.py <current trace> <other trace> [--fp] --from T --to T
 
+Each `pose` line also carries `fn=`, the object's four function values as drawn (the
+`functions` system's blend, else the tick's). `HALO_DELTA_TIME_TRACE_LIGHTS=1` (with
+`HALO_DELTA_TIME_TRACE_POSES` set) adds a `light` line a frame for each light the viewer is sent
+(position, colour, radius: the `lights` system's), and `HALO_DELTA_TIME_TRACE_CAMERA=1` a
+`camera` line a frame for the drawn camera and the way it went (`blend`, `now`, `anim`, `rel`,
+`cut`, ...; `anim` the `cameras` system's). In fixed-rate runs the observer and the scripted
+camera's timer still go by the wall clock's frame time: a camera drawn as the observer has it is
+uneven frame to frame there (about 10% on a10's opening). `scratchpad cam.py`-style reading: the
+share of the camera's motion on tick-crossing frames and its evenness frame to frame.
+
 `poses.py`: per object the largest node move a frame, at tick-crossing frames against the
 others (a pose held to the tick or a tick behind moves at the crossing frames alone), the frames
 over the bound (pops), the lag at a phase of 0. `poses_shift.py`: how many frames one series
@@ -103,6 +113,10 @@ runs behind another (the old blend is a tick behind).
 
 `run.sh` deletes the game's map caches (`cache*.map`, about 600 MB) from the run's scratch
 settings folder after each run: hundreds of runs filled the disk.
+
+The drawn-only systems (`aim`, `functions`, `lights`, `cameras`) change no tick: each is checked
+by a run at 144 with and without its name (`SYSTEMS=...`) compared with `compare.py exact`, and
+measured by the share of change on tick-crossing frames (21% is even at 144).
 
 ## compare.py
 

@@ -220,6 +220,12 @@ also compared with the old path's, which must match exactly.
 | `devices`: machines' positions, lift riders | continuous | 2 | the same |
 | `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase) | continuous in pose, 30 Hz in physics | 2 | the same |
 | `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick | continuous in pose | 3 | the same |
+| `aim`: the local player's aim and look in the drawn pose from the frame's input | drawn only | 4 | the same |
+| `functions`: object function values, change colours, wheels and suspension as drawn | drawn only | 4 | the same |
+| `lights`: the lights the viewer is sent, from the drawn values; fades by the phase | drawn only | 4 | the same |
+| `cameras`: scripted cameras and animated-shader time current | drawn only | 6 | the same |
+| `fuse`: a projectile stopped between ticks starts its timers on the tick the 30 Hz game would | changes ticks at rates other than 30 | 4 | the same |
+| timers, fire rate, recharge, AI, scripts, recorded animations, network | boundary, on purpose | 5, 7 | |
 
 ## Results
 
@@ -468,3 +474,60 @@ Open:
 **The disk filled during this phase.** Each scripted run left a 290 MB map
 cache in its scratch APPDATA; 785 of them (229 GB) took C: to 0 bytes free.
 Deleted, and `scripts/delta/run.sh` now deletes its run's cache.
+
+### Phases 4 and 6 as rescoped, and the defaults build (2 December 2026)
+
+Phase 4's text above (fractional carries for fire rate and timers) was not
+built: after the vehicles' result, timers and rates stay on the tick and the
+work was on what is drawn. "Share" is the share of motion or change landing on
+tick-crossing frames at 144; 21% is even.
+
+- `aim`: seated Chief with the view turning, share 70% to 45% (the aim-driven
+  nodes 21%); in a slalom 97% to 53% (the seat's own acceleration noise); the
+  body on foot while turning 91% to 38%; the first-person weapon while turning
+  44% to 35%. A turret's aim from a local driver or gunner still on the tick.
+- `functions`: the Warthog's nodes 91% to 27% (wheels 21%), pops 40 to 0;
+  function values 100% to 21%. Square and stepped functions held to the tick.
+- `lights`: a frag's fade light 100% to 21%. The game's own light state is
+  left alone (ticks read it).
+- First-person firing left on the tick on purpose: the kick before the flash
+  and the projectile would be wrong, and easing it in would delay it.
+- `cameras`: a10's opening through the viewer on the clock, the camera's speed
+  varies 0.2% frame to frame, cuts clean; the menu 0.9% against 2.4% blended.
+  The animated-camera branch was exercised by no run. Still a tick behind:
+  objects moved by scripts or recorded animations alone, cameras placed by an
+  object, HUD elements.
+- `fuse`: the blast is on the same tick at every rate (a tick early before).
+  The knockback's -1.9% stays, so it was not the fuse; not looked into.
+- Input on the clock: inherent. A frame's input is sampled once a frame (mean
+  latency about 3.5 ms at 144 against 16.7 ms on the old path); the stopping
+  distance figure comes of the scripted release seen half a frame late.
+
+The defaults build, every moved system on:
+
+| Scenario | Fixed 30 = old | Tables 60/120/144 | Check 60/120/144 | Rust-only 144 = C |
+|---|---|---|---|---|
+| player | 1000 ticks | within 0.5% | agree, 0 left out | identical |
+| first-person weapon | 650 | | agree, 0 left out | identical |
+| vehicle | 900 | fails as before by the scripted yaw read at frame times; identical tick for tick with the new systems out | agree, 0 left out | identical |
+| b30 AI | 1100 | | agree, 0 left out | parts at tick 932, as C alone does run to run |
+| knock | 300 | pass | agree at 144 | identical |
+| ledge | 520 | east fall time +1.7% to +1.9%, as recorded | not run | not run |
+| proj, item, door, lift | 420, 400, 1000, 1600 | pass | not run | not run |
+| a10 with a revert | 1200 | | not run | not run |
+
+- A save and revert on a10 at 144 and on the clock, and a level change (a10
+  won, a30 loads and plays): no halt, no pops.
+- Through the viewer on the clock: the menu and a10's start, no halt.
+- Cost, game alone at 144: b30's beach 0.96 ms of work a frame on the old
+  path, 1.41 ms with the defaults; b30 with Banshees 0.68 to 1.02.
+- b30's run-to-run variation shows at tick 932 too (C alone, old path).
+- a30's lifepod draws snapped to the tick (a node moves over 0.4 units a
+  tick), with or without the new systems.
+
+Pitfalls: on the clock frames differ in length, so the per-frame share needs
+dividing by game time; in fixed-rate runs the observer still uses wall-clock
+frame time.
+
+**Not done by anyone: play.** Split screen not run. `HALO_DELTA_TIME` is off
+by default (Phase 8).

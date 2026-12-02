@@ -278,6 +278,20 @@ symbols in this file:
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
 #include "bevy_bridge.h" /* port: port/linux/game/bevy_bridge.c */
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
+
+/* port: the simulation stepped by the frame's time (delta mode,
+port/linux/game/delta_time.h). With the player system continuous, a player's
+biped on foot moves every step, by the step's ticks (biped_movement_step
+between ticks, biped_update in the step that crosses one): its movement's
+per-tick quantities (acceleration, gravity, the pull to the ground, the
+crouch's transition, the move itself) are scaled by `biped_movement_scale`,
+and what counts ticks (the elevator's, the jump's recovery, the bumps) runs
+only in the step that crosses a tick (`biped_movement_whole`). 1 and TRUE
+otherwise: the old game exactly. halo_sim.c hands both to the Rust port
+(biped_movement_get), which reads them where the C does. */
+static real biped_movement_scale = 1.0f;
+static boolean biped_movement_whole = TRUE;
 
 /* port: port/linux/game/network_objects.c's (a client deletes the host's
 objects on the host's word alone) */
@@ -2399,12 +2413,22 @@ static void biped_update_physics(
 	struct collision_plane collisions[16];
 	short collision_count;
 	unsigned long collision_flags;
+	/* port: delta time's step's (biped_movement_scale) */
+	real acceleration_maximum;
+	real airborne_acceleration_maximum;
+	real gravity;
+	real_vector3d move;
+	boolean grounded = FALSE;
 
 	match_assert_valid_real_point3d("c:\\halo\\SOURCE\\units\\bipeds.c", 0xBCC, &physics->position);
 	match_assert_valid_real_vector3d("c:\\halo\\SOURCE\\units\\bipeds.c", 0xBCD, &physics->velocity);
 
 	in_flags = physics->in_flags;
 	physics->out_flags = 0;
+	/* port: delta time's step (above) */
+	acceleration_maximum = physics->acceleration_maximum * biped_movement_scale;
+	airborne_acceleration_maximum = physics->airborne_acceleration_maximum * biped_movement_scale;
+	gravity = global_gravity * biped_movement_scale;
 	if (TEST_FLAG(in_flags, _biped_physics_in_flying_bit))
 	{
 		real_vector3d up;
@@ -2429,8 +2453,8 @@ static void biped_update_physics(
 		acceleration.j = desired_velocity.j - physics->velocity.j;
 		acceleration.k = desired_velocity.k - physics->velocity.k;
 		direction = acceleration;
-		if (normalize3d(&direction) > physics->acceleration_maximum)
-			scale_vector3d(&direction, physics->acceleration_maximum, &velocity_change);
+		if (normalize3d(&direction) > acceleration_maximum)
+			scale_vector3d(&direction, acceleration_maximum, &velocity_change);
 		else
 			velocity_change = acceleration;
 		add_vectors3d(&velocity_change, &physics->velocity, &physics->new_velocity);
@@ -2462,13 +2486,13 @@ static void biped_update_physics(
 		acceleration.i = desired_velocity.i - physics->velocity.i;
 		acceleration.j = desired_velocity.j - physics->velocity.j;
 		direction = acceleration;
-		if (normalize2d(&direction) > physics->airborne_acceleration_maximum)
-			scale_vector2d(&direction, physics->airborne_acceleration_maximum, &velocity_change);
+		if (normalize2d(&direction) > airborne_acceleration_maximum)
+			scale_vector2d(&direction, airborne_acceleration_maximum, &velocity_change);
 		else
 			velocity_change = acceleration;
 		physics->new_velocity.i = velocity_change.i + physics->velocity.i;
 		physics->new_velocity.j = velocity_change.j + physics->velocity.j;
-		physics->new_velocity.k = physics->velocity.k - global_gravity;
+		physics->new_velocity.k = physics->velocity.k - gravity;
 		physics->out_flags = TEST_FLAG(in_flags, _biped_physics_in_slipping_bit) ?
 			FLAG(_biped_physics_out_slipping_bit) : 0;
 	}
@@ -2477,6 +2501,8 @@ static void biped_update_physics(
 		real speed = magnitude3d(&physics->movement_desired);
 		real_vector3d const *ground_normal = &physics->ground_plane.n;
 		real_vector3d move_direction;
+
+		grounded = TRUE;
 
 		if (TEST_FLAG(in_flags, _biped_physics_in_climb_anything_bit))
 		{
@@ -2587,24 +2613,24 @@ static void biped_update_physics(
 			acceleration.j = desired_velocity.j - physics->velocity.j;
 			acceleration.k = desired_velocity.k - physics->velocity.k;
 			direction = acceleration;
-			if (normalize3d(&direction) > physics->acceleration_maximum)
+			if (normalize3d(&direction) > acceleration_maximum)
 			{
 				if (!TEST_FLAG(in_flags, _biped_physics_in_climb_anything_bit))
 					slipping = TEST_FLAG(in_flags, _biped_physics_in_slipping_bit);
-				scale_vector3d(&direction, physics->acceleration_maximum, &velocity_change);
+				scale_vector3d(&direction, acceleration_maximum, &velocity_change);
 			}
 			else
 			{
 				velocity_change = acceleration;
 			}
 
-			velocity_change.i -= ground_normal->i * (1.f / 128.f);
-			velocity_change.j -= ground_normal->j * (1.f / 128.f);
-			velocity_change.k -= ground_normal->k * (1.f / 128.f);
+			velocity_change.i -= ground_normal->i * ((1.f / 128.f) * biped_movement_scale);
+			velocity_change.j -= ground_normal->j * ((1.f / 128.f) * biped_movement_scale);
+			velocity_change.k -= ground_normal->k * ((1.f / 128.f) * biped_movement_scale);
 			physics->out_flags = slipping ? FLAG(_biped_physics_out_slipping_bit) : 0;
 			add_vectors3d(&velocity_change, &physics->velocity, &physics->new_velocity);
 			if (TEST_FLAG(physics->out_flags, _biped_physics_out_slipping_bit))
-				physics->new_velocity.k -= global_gravity;
+				physics->new_velocity.k -= gravity;
 		}
 	}
 
@@ -2628,6 +2654,38 @@ static void biped_update_physics(
 	position = physics->position;
 	velocity = physics->new_velocity;
 	velocity.k += physics->crouch_velocity;
+	/* port: the step's move, the velocity over its ticks (the clipped move
+	turned back into a velocity below). A tick moves by the velocity after
+	its change (velocity += acceleration, then position += velocity), so
+	that over n ticks of a steady acceleration a it moves a*n*(n+1)/2: a
+	step of s ticks moves s*v_new + (v_new - v)*(1 - s)/2 to follow the
+	same path through the ticks at any step (v the velocity before this
+	step's change). None of it at s == 1, by a branch: the old move. */
+	move.i = velocity.i * biped_movement_scale;
+	move.j = velocity.j * biped_movement_scale;
+	move.k = velocity.k * biped_movement_scale;
+	if (biped_movement_scale != 1.0f)
+	{
+		real lag = (1.0f - biped_movement_scale) * 0.5f;
+
+		move.i += (physics->new_velocity.i - physics->velocity.i) * lag;
+		move.j += (physics->new_velocity.j - physics->velocity.j) * lag;
+		move.k += (physics->new_velocity.k - physics->velocity.k) * lag;
+		/* (on the ground, the move reaches as far into it as a tick's pull
+		does, 1/128: the pull scaled to a short step would no longer reach
+		the surface, and the biped would leave the ground for a step) */
+		if (grounded)
+		{
+			real into = dot_product3d(&move, &physics->ground_plane.n);
+
+			if (into > -(1.f / 128.f))
+			{
+				move.i -= physics->ground_plane.n.i * (into + 1.f / 128.f);
+				move.j -= physics->ground_plane.n.j * (into + 1.f / 128.f);
+				move.k -= physics->ground_plane.n.k * (into + 1.f / 128.f);
+			}
+		}
+	}
 	if (debug_biped_skip_collision)
 	{
 		collisions[0].t = 0.f;
@@ -2639,7 +2697,7 @@ static void biped_update_physics(
 		collisions[0].flags = 0;
 		collisions[0].breakable_surface_index = 0;
 		collisions[0].material_index = NONE;
-		clipped_velocity = velocity;
+		clipped_velocity = move;
 		clipped_position.x = position.x + clipped_velocity.i;
 		clipped_position.y = position.y + clipped_velocity.j;
 		clipped_position.z = position.z;
@@ -2651,7 +2709,7 @@ static void biped_update_physics(
 		collision_count = collision_move_pill(
 			collision_flags,
 			&position,
-			&velocity,
+			&move,
 			physics->height,
 			physics->width,
 			physics->biped_index,
@@ -2659,6 +2717,27 @@ static void biped_update_physics(
 			&clipped_velocity,
 			16,
 			collisions);
+	}
+	/* port: (a step shorter than a tick: the velocity after the move is the
+	velocity slid along each plane the move hit, not the clipped move over
+	the step, which would multiply what the move is pushed out of a surface
+	by, a distance of its own, by the step's inverse) */
+	if (biped_movement_scale != 1.0f)
+	{
+		short plane_index;
+
+		clipped_velocity = velocity;
+		for (plane_index = 0; plane_index < collision_count; plane_index++)
+		{
+			real into = dot_product3d(&clipped_velocity, &collisions[plane_index].plane.n);
+
+			if (into < 0.f)
+			{
+				clipped_velocity.i -= collisions[plane_index].plane.n.i * into;
+				clipped_velocity.j -= collisions[plane_index].plane.n.j * into;
+				clipped_velocity.k -= collisions[plane_index].plane.n.k * into;
+			}
+		}
 	}
 
 	if (debug_biped_physics &&
@@ -3942,8 +4021,9 @@ static void biped_update_moving(
 
 	{
 		real crouch_delta;
+		/* port: (a step's share: delta time, above) */
 		real crouch_transition_velocity =
-			definition->biped.runtime_crouch_transition_velocity;
+			definition->biped.runtime_crouch_transition_velocity * biped_movement_scale;
 
 		if (biped->unit.animation.base_seat_index == _unit_base_seat_crouch)
 		{
@@ -3972,12 +4052,14 @@ static void biped_update_moving(
 			}
 		}
 
-		if (fabs(crouch_delta) > 0.01f &&
+		/* port: (the step's delta against a tick's; the velocity a tick's, its
+		move the step's: delta time, above) */
+		if (fabs(crouch_delta) > 0.01f * biped_movement_scale &&
 			TEST_FLAG(biped->biped.flags, _biped_airborne_bit))
 		{
 			physics.crouch_velocity =
 				(definition->biped.collision_height_standing -
-					definition->biped.collision_height_crouching) * crouch_delta;
+					definition->biped.collision_height_crouching) * crouch_delta / biped_movement_scale;
 		}
 	}
 
@@ -4038,7 +4120,8 @@ static void biped_update_moving(
 	{
 		if (biped->biped.elevator_ticks <= 0)
 			biped->biped.elevator_object_index = NONE;
-		else
+		/* port: (counted in the step that crosses a tick: delta time, above) */
+		else if (biped_movement_whole)
 			--biped->biped.elevator_ticks;
 	}
 	else
@@ -4095,16 +4178,21 @@ static void biped_update_moving(
 		biped->biped.ground_plane = physics.ground_plane;
 		if (physics.landing_velocity > 0.f)
 			biped_start_landing(biped_index, physics.landing_velocity);
-		if (!TEST_FLAG(out_flags, _biped_physics_out_cannot_stand_bit))
+		/* port: the jump and the bumps, which count ticks, in the step that
+		crosses a tick (delta time, above) */
+		if (!TEST_FLAG(out_flags, _biped_physics_out_cannot_stand_bit) && biped_movement_whole)
 			biped_update_jumping(biped_index, animation);
 
 		/* port: (its own function, which the Rust port calls back) */
 		biped_melee_impact(biped_index, &physics.position, &physics.new_position);
 
-		biped_bumped_object(
-			biped_index,
-			physics.bumped_object_index,
-			&physics.velocity);
+		if (biped_movement_whole)
+		{
+			biped_bumped_object(
+				biped_index,
+				physics.bumped_object_index,
+				&physics.velocity);
+		}
 		biped_falling_damage(biped_index, physics.landing_velocity);
 
 		SET_FLAG(
@@ -4174,6 +4262,14 @@ boolean biped_update(
 
 	if (debug_biped_skip_update)
 		return TRUE;
+
+	/* port: a player's biped moving every step: its movement in this step,
+	the one that crosses the tick (delta time, above) */
+	if (biped_moves_continuously(biped_index))
+	{
+		biped_movement_scale = game_time_step_scale();
+		biped_movement_whole = TRUE;
+	}
 
 	profile_enter(biped_update_section);
 	biped_verify_object_vectors(biped_index, "pre-update");
@@ -4470,8 +4566,84 @@ boolean biped_update(
 
 	biped_verify_object_vectors(biped_index, "post-update");
 	profile_exit(biped_update_section);
+	biped_movement_scale = 1.0f;
+	biped_movement_whole = TRUE;
 
 	return TRUE;
+}
+
+/* port: whether a biped moves every step (delta time, above): the player
+system continuous, a player's, on foot */
+boolean biped_moves_continuously(
+	long biped_index)
+{
+	struct biped_datum *biped = biped_get(biped_index);
+
+	return game_time_system_continuous(_game_time_system_player) &&
+		biped->unit.player_index != NONE &&
+		biped->object.parent_object_index == NONE;
+}
+
+/* port: the movement of a step between ticks (delta time, above; game.c's
+game_step): biped_update_moving alone, by the step's ticks, its tick
+counters left for the step that crosses the tick; the rest of the update
+(the turning, the animation, the melee, the footsteps) runs in that step's
+tick. The Rust port's in place of the game's, or checked against it, as in
+biped_update. */
+void biped_movement_step(
+	long biped_index)
+{
+	struct biped_datum *biped = biped_get(biped_index);
+	struct biped_definition *definition = biped_definition_get(biped->definition_index);
+	struct unit_animation_update_data animation;
+
+	if (!biped_moves_continuously(biped_index) || debug_biped_skip_update)
+		return;
+	biped_movement_scale = game_time_step_scale();
+	biped_movement_whole = FALSE;
+	animation.state_desired = _unit_state_idle;
+	animation.crouching = TEST_FLAG(biped->unit.control_flags, _unit_control_crouch_modifier_bit);
+	if (halo_sim_mode(_halo_sim_biped_moving) == _halo_sim_mode_c)
+	{
+		biped_update_moving(biped_index, &animation);
+	}
+	else
+	{
+		real_vector3d aiming;
+		float aiming_vector[3];
+
+		if (TEST_FLAG(definition->unit.flags, _unit_simple_creature_bit))
+			aiming = biped->object.forward;
+		else
+			unit_get_aiming_vector(biped_index, &aiming);
+		aiming_vector[0] = aiming.i;
+		aiming_vector[1] = aiming.j;
+		aiming_vector[2] = aiming.k;
+		if (!halo_sim_biped_moving_update(biped_index, &animation, aiming_vector,
+			game_difficulty_get_value(_game_difficulty_value_infection_forms),
+			biped->unit.player_index != NONE ? player_get(biped->unit.player_index)->speed_multiplier : 1.f,
+			cinematic_in_progress(),
+			game_players_are_double_speed(),
+			network_coop_player_collisions(),
+			biped->unit.actor_index != NONE && actor_is_leaping(biped->unit.actor_index),
+			recorded_animation_controlling_unit(biped_index)))
+		{
+			biped_update_moving(biped_index, &animation);
+		}
+		halo_sim_biped_moving_check(biped_index, &animation);
+	}
+	biped_movement_scale = 1.0f;
+	biped_movement_whole = TRUE;
+}
+
+/* port: the step a biped's movement is in (halo_sim.c's step callback, for
+the Rust port) */
+void biped_movement_get(
+	float *scale,
+	long *whole)
+{
+	*scale = biped_movement_scale;
+	*whole = biped_movement_whole ? 1 : 0;
 }
 
 /* ---------- port: the Rust port's callbacks (halo_sim.c) */

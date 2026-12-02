@@ -235,7 +235,8 @@ fn run(call: &mut MovingCall, check: bool) -> i32 {
         host: if check { None } else { Some(&live) },
     };
     let mut state = call.state;
-    let outcome = biped_update_moving(&world, &definition, &player_information, &inputs, &mut state, stand_test);
+    let movement = crate::game_tick::current_step().movement;
+    let outcome = biped_update_moving(&world, &definition, &player_information, &inputs, &mut state, stand_test, movement);
     call.state = state;
     call.aborted_animation = outcome.aborted_animation as u32;
     0
@@ -383,6 +384,7 @@ fn run_update(call: &mut UpdateCall, check: bool) -> i32 {
         &[],
         &mut state,
         if check { None } else { Some(&live_update) },
+        crate::game_tick::current_step().movement,
     );
     call.state = state;
     call.moving.aborted_animation = outcome.aborted_animation as u32;

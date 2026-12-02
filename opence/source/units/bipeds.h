@@ -167,6 +167,16 @@ boolean biped_update(
 void biped_preprocess_node_orientations(
 	long biped_index,
 	struct real_orientation *node_orientations);
+/* port: delta time (bipeds.c, port/linux/game/delta_time.h): whether a
+biped moves every step, its movement in a step between ticks, and the step
+its movement is in (halo_sim.c's, for the Rust port) */
+boolean biped_moves_continuously(
+	long biped_index);
+void biped_movement_step(
+	long biped_index);
+void biped_movement_get(
+	float *scale,
+	long *whole);
 
 /* ---------- globals */
 

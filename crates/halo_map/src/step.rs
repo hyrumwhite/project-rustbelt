@@ -19,17 +19,51 @@
 /// (the integer tick goes up by `whole`); `phase` is how far the game clock
 /// is into the next tick, and `delta` whether the game is stepped by its
 /// frame's time at all (outside delta mode every step is a whole tick).
+/// `continuous` holds the systems that run every step (the game's
+/// `enum game_time_system`, a bit each: [`system`]); `movement` is the step
+/// the biped being moved moves by (the game's `biped_movement_get`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Step {
     pub scale: f32,
     pub whole: bool,
     pub phase: f32,
     pub delta: bool,
+    pub continuous: u32,
+    pub movement: Movement,
 }
 
 impl Step {
     /// A whole tick, the old game's only step.
-    pub const TICK: Step = Step { scale: 1.0, whole: true, phase: 0.0, delta: false };
+    pub const TICK: Step = Step { scale: 1.0, whole: true, phase: 0.0, delta: false, continuous: 0, movement: Movement::TICK };
+}
+
+/// The game's systems that can run every step (delta_time.h's `enum
+/// game_time_system`), as bits of [`Step::continuous`].
+pub mod system {
+    /// Player-controlled bipeds on foot.
+    pub const PLAYER: u32 = 1 << 0;
+}
+
+/// The step a biped's movement is in (delta mode, the player system: a
+/// player's biped on foot moves every step): the ticks its per-tick
+/// quantities are scaled by (acceleration, gravity, the pull to the ground,
+/// the crouch's transition, the move), and whether it counts its ticks (the
+/// elevator's, the jump's recovery, the bumps), which only the step that
+/// crosses a tick does. [`Movement::TICK`] everywhere else: the old game.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Movement {
+    pub scale: f32,
+    pub whole: bool,
+}
+
+impl Movement {
+    pub const TICK: Movement = Movement { scale: 1.0, whole: true };
+}
+
+impl Default for Movement {
+    fn default() -> Self {
+        Movement::TICK
+    }
 }
 
 impl Default for Step {

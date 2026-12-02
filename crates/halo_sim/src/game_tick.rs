@@ -30,6 +30,9 @@ pub struct StepC {
     pub whole: i32,
     pub phase: f32,
     pub delta: i32,
+    pub continuous: u32,
+    pub movement_scale: f32,
+    pub movement_whole: i32,
 }
 
 /// The step the game is running (a whole tick when no game is there): what
@@ -39,7 +42,14 @@ pub fn current_step() -> Step {
     let mut out = StepC::default();
     // SAFETY: the game's callback fills `out`
     unsafe { (host.game_tick.step)(&mut out) };
-    Step { scale: out.scale, whole: out.whole != 0, phase: out.phase, delta: out.delta != 0 }
+    Step {
+        scale: out.scale,
+        whole: out.whole != 0,
+        phase: out.phase,
+        delta: out.delta != 0,
+        continuous: out.continuous,
+        movement: halo_map::step::Movement { scale: out.movement_scale, whole: out.movement_whole != 0 },
+    }
 }
 
 /// `halo_map::step::step_decay` for the game (delta_time.c's `step_decay`):

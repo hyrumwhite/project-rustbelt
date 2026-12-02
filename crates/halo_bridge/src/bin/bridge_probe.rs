@@ -1123,7 +1123,7 @@ impl CollisionCheck {
                 collision_height_standing: record.stand_height,
                 collision_radius: record.stand_radius,
             });
-            halo_map::biped::biped_update_physics(bsp, &mut physics, stand, halo_map::biped::BipedObjects::Visited(&objects));
+            halo_map::biped::biped_update_physics(bsp, &mut physics, stand, halo_map::biped::BipedObjects::Visited(&objects), halo_map::step::Movement::TICK);
             bsp.breakable_surfaces.set(None);
             self.bipeds_replayed += 1;
             let bytes = |p: &halo_map::biped::BipedPhysics| {
@@ -1271,7 +1271,7 @@ impl CollisionCheck {
             let world = PhysicsWorld { bsp, clusters, objects: halo_map::biped::BipedObjects::Visited(objects), host: None };
             let mut state = record.before;
             let outcome =
-                halo_map::biped_moving::biped_update_moving(&world, &definition, &player_information, &inputs, &mut state, stand);
+                halo_map::biped_moving::biped_update_moving(&world, &definition, &player_information, &inputs, &mut state, stand, halo_map::step::Movement::TICK);
             if let Some(Some(bsp)) = self.bsps.get_mut(&structure_bsp_index) {
                 bsp.breakable_surfaces.set(None);
             }
@@ -1443,7 +1443,7 @@ impl CollisionCheck {
             };
             let world = PhysicsWorld { bsp, clusters, objects: halo_map::biped::BipedObjects::Visited(objects), host: None };
             let mut state = record.before;
-            halo_map::biped_update::biped_update(&world, &definition, &player_information, &inputs, &moving_inputs, stand, &[], &mut state, None);
+            halo_map::biped_update::biped_update(&world, &definition, &player_information, &inputs, &moving_inputs, stand, &[], &mut state, None, halo_map::step::Movement::TICK);
             if let Some(Some(bsp)) = self.bsps.get_mut(&structure_bsp_index) {
                 bsp.breakable_surfaces.set(None);
             }

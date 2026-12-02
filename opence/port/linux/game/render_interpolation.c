@@ -42,6 +42,7 @@ with their unit, and with what it rides.
 #include "game/players.h"
 #include "render/render_cameras.h"
 #include "units/units.h"
+#include "units/bipeds.h"
 
 /* port/linux/src/port_config.c */
 int config_boolean(const char *name);
@@ -136,6 +137,9 @@ struct interpolated_object
 	/* ... the two snapshots' rotations, found when first blended */
 	struct interpolation_rotation *rotations;
 	boolean rotations_valid[2];
+	/* its position at the latest snapshot (delta time's continuous player,
+	render_interpolation_continuous_offset) */
+	real_point3d snapshot_position;
 };
 
 struct interpolated_camera
@@ -495,6 +499,7 @@ void render_interpolation_tick(void)
 			object_get_node_matrices(iterator.index),
 			node_count * sizeof(real_matrix4x3));
 		record->rotations_valid[record->latest] = FALSE;
+		record->snapshot_position = object->object.position;
 		record->object_index = iterator.index;
 		record->node_count = node_count;
 		record->tick = interpolation_tick;
@@ -541,10 +546,43 @@ real render_interpolation_fraction(void)
 	return interpolation_rendering ? interpolation_fraction : 1.0f;
 }
 
+/* Delta time (port/linux/game/delta_time.h): a player's biped that moves
+every step (bipeds.c's biped_moves_continuously), and what it carries, is
+drawn where it is now, not blended a tick behind: its pose as of the last
+tick moved by how far the biped has moved since (its node matrices are made
+once a tick, its movement every step). Whether the object is one, and the
+move. */
+static boolean render_interpolation_continuous_offset(
+	long object_index,
+	real_vector3d *offset)
+{
+	long root_index = object_get_ultimate_parent(object_index);
+	long root_absolute_index;
+	struct object_datum *root;
+	struct interpolated_object const *root_record;
+
+	if (root_index == NONE)
+		return FALSE;
+	root = object_get(root_index);
+	if (root->object.type != _object_type_biped || !biped_moves_continuously(root_index))
+		return FALSE;
+	root_absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(root_index);
+	if (root_absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+		return FALSE;
+	root_record = &interpolated_objects[root_absolute_index];
+	if (root_record->object_index != root_index || root_record->tick != interpolation_tick)
+		return FALSE;
+	offset->i = root->object.position.x - root_record->snapshot_position.x;
+	offset->j = root->object.position.y - root_record->snapshot_position.y;
+	offset->k = root->object.position.z - root_record->snapshot_position.z;
+	return TRUE;
+}
+
 real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 {
 	struct interpolated_object *record;
 	long absolute_index;
+	real_vector3d continuous_offset;
 
 	if (!interpolation_rendering || !interpolated_objects || object_index == NONE)
 		return NULL;
@@ -552,6 +590,28 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 	if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
 		return NULL;
 	record = &interpolated_objects[absolute_index];
+	/* (delta time's continuous player, above: the latest pose, moved) */
+	if (record->object_index == object_index && record->tick == interpolation_tick &&
+		render_interpolation_continuous_offset(object_index, &continuous_offset))
+	{
+		real_matrix4x3 const *latest = record->nodes + record->latest * record->node_capacity;
+		real_matrix4x3 *drawn = record->nodes + 2 * record->node_capacity;
+		short node_index;
+
+		if (record->blended_frame != interpolation_frame)
+		{
+			for (node_index = 0; node_index < record->node_count; node_index++)
+			{
+				drawn[node_index] = latest[node_index];
+				drawn[node_index].position.x += continuous_offset.i;
+				drawn[node_index].position.y += continuous_offset.j;
+				drawn[node_index].position.z += continuous_offset.k;
+			}
+			record->snap_node = NONE;
+			record->blended_frame = interpolation_frame;
+		}
+		return drawn;
+	}
 	if (record->object_index != object_index || record->tick != interpolation_tick || !record->has_previous)
 		return NULL;
 	if (record->blended_frame != interpolation_frame)
@@ -932,6 +992,22 @@ static struct observer_result const *render_interpolation_blended_camera(
 		return observer;
 	}
 	camera = &interpolated_cameras[local_player_index];
+	/* Delta time's continuous player (above): on foot, its camera is posed
+	from where its biped is now (unit_get_camera_position: the biped's
+	origin and crouch, which move every step), as the observer has it this
+	frame: not blended a tick behind. (Its snapshots start again after.) */
+	{
+		long unit_index = player_control_get_unit_index(local_player_index);
+
+		if (unit_index != NONE && object_get(unit_index)->object.type == _object_type_biped &&
+			biped_moves_continuously(unit_index) &&
+			director_get_perspective(local_player_index) == _director_perspective_first_person)
+		{
+			camera->valid = FALSE;
+			camera_trace(local_player_index, "now", observer);
+			return observer;
+		}
+	}
 	/* A scripted camera that moves with an object (a cinematic's camera
 	point relative to a lifepod or dropship, or a unit's eyes in one) is
 	placed by the object as it stands after the last tick. Blended from its

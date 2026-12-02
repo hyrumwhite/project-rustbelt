@@ -27,6 +27,11 @@ their names to delta_time.c's delta_time_system_names (none has moved yet:
 every system is boundary, which is the old game exactly) */
 enum game_time_system
 {
+	/* player-controlled bipeds on foot: their movement every step
+	(bipeds.c's biped_movement_step), their camera and their drawing from
+	their state as it stands (render_interpolation.c) */
+	_game_time_system_player,
+
 	NUMBER_OF_GAME_TIME_SYSTEMS
 };
 
@@ -40,6 +45,9 @@ long delta_time_fixed_rate(void);
 delta mode, and named by HALO_DELTA_TIME_SYSTEMS (or moved, when that is
 unset); FALSE on the old path */
 int game_time_system_continuous(short system);
+/* the systems game_time_system_continuous answers TRUE for, a bit each (the
+Rust port's, halo_sim.c) */
+unsigned long game_time_systems_continuous(void);
 
 /* k^s, exactly k when s == 1 (a branch, not a power): a per-tick damping
 factor applied over a step of s ticks. One implementation: crates/halo_map's

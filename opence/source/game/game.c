@@ -183,6 +183,8 @@ struct game_options;
 #include "units/units.h"
 #include "units/vehicles.h"
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
+#include "units/bipeds.h"
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
 
 /* network_game_globals.c's */
 boolean network_game_distributed_client(void);
@@ -516,7 +518,29 @@ void game_step(
 	void)
 {
 	if (game_time_step_whole())
+	{
 		game_tick();
+	}
+	/* the players' bipeds on foot moving every step (the player system,
+	bipeds.c's biped_movement_step): between ticks their movement alone;
+	in the step that crosses a tick, the tick's update moves them */
+	else if (game_time_system_continuous(_game_time_system_player))
+	{
+		struct data_iterator iterator;
+		struct player_datum *player;
+
+		/* (the input as it stands: players.c) */
+		players_port_step_input();
+		data_iterator_new(&iterator, player_data);
+		while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+		{
+			if (player->unit_index != NONE &&
+				object_get(player->unit_index)->object.type == _object_type_biped)
+			{
+				biped_movement_step(player->unit_index);
+			}
+		}
+	}
 
 	return;
 }

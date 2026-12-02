@@ -110,6 +110,7 @@ pub fn biped_update(
     directions: &[[f32; 3]],
     state: &mut UpdateState,
     host: Option<&dyn UpdateHost>,
+    movement: crate::step::Movement,
 ) -> MovingOutcome {
     let flags = definition.flags;
     let mut moving_inputs = *moving;
@@ -161,7 +162,7 @@ pub fn biped_update(
     if let Some(host) = host {
         host.moving_begins(state);
     }
-    let outcome = biped_moving::biped_update_moving(world, definition, player_information, &moving_inputs, &mut state.moving, stand_test);
+    let outcome = biped_moving::biped_update_moving(world, definition, player_information, &moving_inputs, &mut state.moving, stand_test, movement);
     if let Some(host) = host {
         host.moving_ends(state);
     }

@@ -72,6 +72,7 @@ unsigned char const *transition_function_table_get(short function_type); /* peri
 #include "tag_files/tag_groups.h"
 #include "bevy_bridge.h"
 #include "delta_time.h"
+#include "units/bipeds.h"
 #include "halo_sim.h"
 
 #include <math.h>
@@ -82,7 +83,7 @@ unsigned char const *transition_function_table_get(short function_type); /* peri
 /* ---------- constants */
 
 /* the interface version this side speaks (crates/halo_sim's VERSION) */
-#define HALO_SIM_VERSION 128
+#define HALO_SIM_VERSION 129
 
 /* ---------- structures */
 
@@ -1769,6 +1770,13 @@ struct halo_sim_step
 	long whole;
 	float phase;
 	long delta;
+	/* the systems that run every step (delta_time.h's, a bit each) */
+	unsigned long continuous;
+	/* the step the biped being moved moves by, and whether it counts its
+	ticks (bipeds.c's biped_movement_get: 1 and 1 but for a player's biped
+	moving every step) */
+	float movement_scale;
+	long movement_whole;
 };
 
 struct halo_sim_game_tick_callbacks
@@ -4765,6 +4773,8 @@ static void halo_sim_game_step_callback(struct halo_sim_step *out)
 	out->whole = game_time_step_whole();
 	out->phase = game_time_step_phase();
 	out->delta = game_time_delta_active() ? 1 : 0;
+	out->continuous = game_time_systems_continuous();
+	biped_movement_get(&out->movement_scale, &out->movement_whole);
 }
 
 /* (for the bridge's recording: a gathering of features) */

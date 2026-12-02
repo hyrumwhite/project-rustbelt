@@ -13,10 +13,14 @@
       past the level's load), steps a second, and the steps' sizes.
 
   compare.py table <trace@30> <trace@rate> ... [--tolerance PERCENT]
-      Measured quantities by rate, with each one's deviation from the first
-      trace's (the 30 Hz run), failing over the tolerance (default 1%). A
-      stub for the later phases: its one quantity so far is the distance
-      player 0 travels between two ticks (--between A,B).
+      Measured quantities of the player scenario (player.sh) by rate, with
+      each one's deviation from the first trace's (the 30 Hz run), failing
+      over the tolerance (default 1%; a jump's apex 2%). Every step's line is
+      used, at its game time (the tick and the phase into the next), the
+      player's place and velocity between lines found linearly. A
+      "(sub-tick)" row is shown and not judged: a finer step lands between
+      ticks, where the 30 Hz one can only land on one; its "(at ticks)" row,
+      the path as it stands at each tick, is judged.
 """
 
 import argparse
@@ -49,7 +53,7 @@ def ticks_of(lines):
     return by_tick
 
 
-EXACT_FIELDS = ("pos_bits", "vel_bits", "objects", "hash", "seed")
+EXACT_FIELDS = ("pos_bits", "vel_bits", "objects", "hash", "seed", "crouch", "air")
 
 
 def exact(args):
@@ -102,34 +106,127 @@ def rate(args):
     return 0
 
 
-def distance(lines, a, b):
-    """Player 0's distance between ticks a and b (world units)."""
-    ticks = ticks_of(lines)
-    if a not in ticks or b not in ticks:
-        return None
-    pa = [float(x) for x in ticks[a]["pos"].split(",")]
-    pb = [float(x) for x in ticks[b]["pos"].split(",")]
-    return math.dist(pa, pb)
+def samples(lines):
+    """(game time, position, velocity, crouch, airborne) of every step's line,
+    in order (a revert's repeated ticks are not expected in the scenario)."""
+    out = []
+    for line in lines:
+        t = int(line["tick"]) + float(line.get("phase", "0"))
+        position = [float(x) for x in line["pos"].split(",")]
+        velocity = [float(x) for x in line["vel"].split(",")]
+        out.append((t, position, velocity, float(line.get("crouch", "0")), int(line.get("air", "0"))))
+    out.sort(key=lambda sample: sample[0])
+    return out
+
+
+def at(series, t, index):
+    """Field `index` of the series at game time t, linearly between lines."""
+    for (t0, *a), (t1, *b) in zip(series, series[1:]):
+        if t0 <= t <= t1:
+            f = 0.0 if t1 == t0 else (t - t0) / (t1 - t0)
+            va, vb = a[index - 1], b[index - 1]
+            if isinstance(va, list):
+                return [x + (y - x) * f for x, y in zip(va, vb)]
+            return va + (vb - va) * f
+    return None
+
+
+def crossing(series, start, end, value_of, threshold, rising=True):
+    """The first game time in [start, end] at which value_of(sample) crosses
+    the threshold, found linearly between lines."""
+    window = [s for s in series if start <= s[0] <= end]
+    for a, b in zip(window, window[1:]):
+        va, vb = value_of(a), value_of(b)
+        if (rising and va < threshold <= vb) or (not rising and va > threshold >= vb):
+            return a[0] + (b[0] - a[0]) * (threshold - va) / (vb - va)
+    return None
+
+
+def horizontal_speed(sample):
+    return math.hypot(sample[2][0], sample[2][1]) * 30.0
+
+
+def horizontal(a, b):
+    return math.hypot(b[0] - a[0], b[1] - a[1])
+
+
+def quantities(series):
+    """The player scenario's measured quantities (player.sh's ticks). Speeds
+    in world units a second, times in seconds, lengths in world units."""
+    q = {}
+    pos = lambda t: at(series, t, 1)
+    q["run speed (120-150)"] = horizontal(pos(120), pos(150)) / 1.0
+    steady = q["run speed (120-150)"]
+    reached = crossing(series, 60, 150, horizontal_speed, 0.95 * steady)
+    q["time to 95% run speed"] = None if reached is None else (reached - 60) / 30.0
+    q["distance to 95% run speed"] = None if reached is None else horizontal(pos(60), pos(reached))
+    q["distance 60-75 (accelerating)"] = horizontal(pos(60), pos(75))
+    stopped = crossing(series, 150, 210, horizontal_speed, 0.05 * steady, rising=False)
+    q["stopping time to 5%"] = None if stopped is None else (stopped - 150) / 30.0
+    q["stopping distance (150-210)"] = horizontal(pos(150), pos(210))
+    q["strafe speed (270-300)"] = horizontal(pos(270), pos(300))
+    z0 = pos(330)[2]
+    window = [s for s in series if 330 <= s[0] <= 390]
+    q["standing jump apex"] = max(s[1][2] for s in window) - z0
+    landed = crossing(series, 340, 390, lambda s: s[1][2], z0 + 0.001, rising=False)
+    took_off = crossing(series, 329, 340, lambda s: s[1][2], z0 + 0.001)
+    q["jump air time (sub-tick)"] = None if landed is None or took_off is None else (landed - took_off) / 30.0
+    # (the same on the path as it stands at each tick, as the 30 Hz trace
+    # has it: a finer step lands between ticks, where the 30 Hz one can't)
+    ticks = [(t, pos(t)) for t in range(325, 395)]
+    up = next((t for t, p in ticks if p[2] > z0 + 0.001), None)
+    down = next((t for t, p in ticks if up is not None and t > up + 3 and p[2] <= z0 + 0.001), None)
+    q["jump air ticks (at ticks)"] = None if up is None or down is None else float(down - up)
+    half = crossing(series, 400, 460, lambda s: s[3], 0.5)
+    full = crossing(series, 400, 460, lambda s: s[3], 0.999)
+    q["crouch to half (from 400)"] = None if half is None else (half - 400) / 30.0
+    q["crouch to full (from 400)"] = None if full is None else (full - 400) / 30.0
+    # (from 0.1 below where the move put it, whatever part of the tick the
+    # move fell in, to the ground)
+    ground = pos(580)[2]
+    top = next(s[1][2] for s in series if s[0] >= 500 and s[1][2] > ground + 2.0)
+    began = crossing(series, 500, 580, lambda s: s[1][2], top - 0.1, rising=False)
+    fell = crossing(series, 500, 580, lambda s: s[1][2], ground + 0.001, rising=False)
+    q["fall time (0.1 below to ground)"] = None if fell is None or began is None else (fell - began) / 30.0
+    q["fall landing z"] = ground
+    q["fall landing x,y (sum)"] = pos(580)[0] + pos(580)[1]
+    q["run east distance (600-800)"] = horizontal(pos(600), pos(800))
+    q["run east end z (800)"] = pos(800)[2]
+    z1 = pos(700)[2]
+    q["running jump apex (700-740)"] = max(s[1][2] for s in series if 700 <= s[0] <= 740) - z1
+    q["crouch walk speed (900-950)"] = horizontal(pos(900), pos(950)) / (50.0 / 30.0)
+    q["crouch walk crouch (925)"] = at(series, 925, 3)
+    q["end x (1000)"] = pos(1000)[0]
+    return q
 
 
 def table(args):
-    a, b = (int(x) for x in args.between.split(","))
-    rows = []
+    names = None
+    columns = []
     for path in args.traces:
-        lines = parse(path)
-        rows.append((path, distance(lines, a, b)))
-    base = rows[0][1]
+        q = quantities(samples(parse(path)))
+        names = names or list(q)
+        columns.append(q)
     failed = False
-    print(f"{'trace':60} {'distance':>12} {'deviation':>10}")
-    for path, value in rows:
-        if value is None or base is None:
-            print(f"{path:60} {'-':>12} {'-':>10}")
-            failed = True
-            continue
-        deviation = 0.0 if base == 0 else 100.0 * (value - base) / base
-        mark = "" if abs(deviation) <= args.tolerance else "  FAIL"
-        failed |= bool(mark)
-        print(f"{path:60} {value:12.6f} {deviation:9.3f}%{mark}")
+    labels = [p.replace("\\", "/").rstrip("/").split("/")[-2] if "/" in p.replace("\\", "/") else p for p in args.traces]
+    print(f"{'quantity':34}" + "".join(f"{l[-14:]:>16}" for l in labels))
+    for name in names:
+        base = columns[0][name]
+        row = f"{name:34}"
+        for column in columns:
+            value = column[name]
+            if value is None or base is None:
+                row += f"{'-':>16}"
+                failed = True
+                continue
+            deviation = 0.0 if abs(base) < 1e-9 else 100.0 * (value - base) / abs(base)
+            # (a sub-tick time is the finer step's own: shown, not judged)
+            tolerance = None if "sub-tick" in name else 2.0 if "apex" in name else args.tolerance
+            mark = "!" if tolerance is not None and abs(deviation) > tolerance else " "
+            failed |= mark == "!"
+            row += f"{value:9.4f}{deviation:+6.2f}%{mark}"[:16].rjust(16) if column is not columns[0] else f"{value:16.5f}"
+        print(row)
+    print("FAIL (! over the tolerance)" if failed else "PASS")
     return 1 if failed else 0
 
 
@@ -148,7 +245,6 @@ def main():
     p.set_defaults(run=rate)
     p = sub.add_parser("table")
     p.add_argument("traces", nargs="+")
-    p.add_argument("--between", default="300,600")
     p.add_argument("--tolerance", type=float, default=1.0)
     p.set_defaults(run=table)
     args = parser.parse_args()

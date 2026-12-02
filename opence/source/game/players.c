@@ -4421,6 +4421,50 @@ void player_add_equipment(
 	return;
 }
 
+/* port: delta time (port/linux/game/delta_time.h, game.c's game_step): in a
+step between ticks, each local player's biped that moves every step
+(bipeds.c's biped_moves_continuously) takes the input as it stands, its
+throttle and facing as the next tick's action will give them
+(players_update_before_game, unit_control, biped_update's throttle and
+facing rules), so that it answers the stick from the step it is moved, not
+from the tick after */
+struct player_control *player_control_get(short local_player_index);
+void players_port_step_input(
+	void)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+
+	if (players_globals->input_disabled)
+		return;
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		struct player_control *control;
+		struct unit_datum *unit;
+		real_vector3d facing;
+
+		if (player->local_player_index == NONE || player->unit_index == NONE ||
+			!unit_controllable(player->unit_index) ||
+			object_get(player->unit_index)->object.type != _object_type_biped ||
+			!biped_moves_continuously(player->unit_index))
+		{
+			continue;
+		}
+		control = player_control_get(player->local_player_index);
+		unit = unit_get(player->unit_index);
+		unit->unit.throttle.i = control->throttle.i;
+		unit->unit.throttle.j = control->throttle.j;
+		unit->unit.throttle.k = 0.f;
+		if (magnitude_squared3d(&unit->unit.throttle) < 0.1f * 0.1f)
+			unit->unit.throttle = *global_zero_vector3d;
+		player_aiming_vector_from_facing(iterator.datum_index, &facing, &control->desired_angles);
+		facing.k = 0.f;
+		if (normalize3d(&facing) != 0.f)
+			unit->unit.desired_facing_vector = facing;
+	}
+}
+
 void player_aiming_vector_from_facing(
 	long player_index,
 	real_vector3d *aiming_vector,

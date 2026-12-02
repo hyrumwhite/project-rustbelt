@@ -29,6 +29,8 @@
 #   MAX_FPS=<n>          HALO_MAX_FPS
 #   TIMEOUT=600          seconds before the run is stopped
 #   EXTRA_ENV="A=1 B=2"  more environment for the game
+#   SHOTS="--screenshot-every 50 --screenshot-from 3000 --screenshot-after 4000"
+#                        with VIEWER=1: the viewer's captures (x_<frame>.png in the run's folder)
 set -u
 map=${1:?map}; rate=${2:?rate: old, clock or a rate in hz}; label=${3:?label}
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -78,13 +80,16 @@ if [ -n "${VIEWER:-}" ]; then
     export HALO_SIM_DLL="$(winpath "$dll")" HALO_RT_STATS=0 HALO_RT_DISPLAY=fixed
     env | grep -E '^(HALO_|SOLARIK_|APPDATA)' | sort > "$out/env.txt"
     timeout ${TIMEOUT:-600} ./target/release/halo_rt.exe "$map" --opence 'opence\build\windows\halo.exe' \
-        --simulation "${simulation:-none}" > "$out/log.txt" 2>&1
+        --simulation "${simulation:-none}" ${SHOTS:+--screenshot "$(winpath "$out")\x.png" $SHOTS} > "$out/log.txt" 2>&1
     status=$?
     # the game of a viewer that is gone (only this repo's, and only one whose viewer is gone)
     powershell -NoProfile -ExecutionPolicy Bypass -File "$(winpath "$REPO/scripts/delta/orphans.ps1")"
 else
     export HALO_DATA_ROOT="$(winpath "$(dirname "$(cygpath -u "$HALO_MAPS" 2>/dev/null || echo "$HALO_MAPS")")")"
-    export HALO_BEVY_BRIDGE_MAP="levels\\$map\\$map" HALO_HIDDEN_WINDOW=1 HALO_DISPLAY_MODE=windowed \
+    # (a campaign level's scenario, or a multiplayer map's under levels\test)
+    scenario="levels\\$map\\$map"
+    case "$map" in a10|a30|a50|b30|b40|c10|c20|c40|d20|d40) ;; *) scenario="levels\\test\\$map\\$map" ;; esac
+    export HALO_BEVY_BRIDGE_MAP="$scenario" HALO_HIDDEN_WINDOW=1 HALO_DISPLAY_MODE=windowed \
         HALO_WINDOW_SIZE=640x480 HALO_NO_AUDIO=1
     if [ -n "$simulation" ]; then
         export HALO_RUST_SIMULATION="$simulation" HALO_SIM_DLL="$(winpath "$dll")"

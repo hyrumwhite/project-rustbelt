@@ -587,6 +587,7 @@ pub fn biped_update_moving(
     inputs: &MovingInputs,
     state: &mut MovingState,
     stand_test: Option<crate::biped::StandTest>,
+    movement: crate::step::Movement,
 ) -> MovingOutcome {
     let mut outcome = MovingOutcome::default();
     if state.object_flags & object_flags::AT_REST != 0 && inputs.dead && inputs.ignore_translation {
@@ -775,7 +776,8 @@ pub fn biped_update_moving(
 
     // crouching and standing up
     {
-        let crouch_transition_velocity = definition.runtime_crouch_transition_velocity;
+        // (a step's share: crate::step::Movement)
+        let crouch_transition_velocity = definition.runtime_crouch_transition_velocity * movement.scale;
         let crouch_delta;
         if inputs.base_seat_index == BASE_SEAT_CROUCH {
             let delta = 1.0 - state.crouch;
@@ -797,8 +799,11 @@ pub fn biped_update_moving(
             }
         }
         // (fabs(...) > 0.01: a double comparison)
-        if (crouch_delta as f64).abs() > 0.01 && state.biped_flags & state_flags::AIRBORNE != 0 {
-            physics.crouch_velocity = (definition.collision_height_standing - definition.collision_height_crouching) * crouch_delta;
+        // (the step's delta against a tick's; the velocity a tick's, its move
+        // the step's)
+        if (crouch_delta as f64).abs() > 0.01 * movement.scale as f64 && state.biped_flags & state_flags::AIRBORNE != 0 {
+            physics.crouch_velocity =
+                (definition.collision_height_standing - definition.collision_height_crouching) * crouch_delta / movement.scale;
         }
     }
 
@@ -842,7 +847,7 @@ pub fn biped_update_moving(
     if let Some(host) = world.host {
         host.physics_begin(&physics, stand_test);
     }
-    crate::biped::biped_update_physics(world.bsp, &mut physics, stand_test, world.objects);
+    crate::biped::biped_update_physics(world.bsp, &mut physics, stand_test, world.objects, movement);
     if let Some(host) = world.host {
         host.physics_end(&physics);
     }
@@ -850,7 +855,8 @@ pub fn biped_update_moving(
     if physics.elevator_object_index == NONE {
         if state.elevator_ticks <= 0 {
             state.elevator_object_index = NONE;
-        } else {
+        } else if movement.whole {
+            // (counted in the step that crosses a tick)
             state.elevator_ticks -= 1;
         }
     } else {
@@ -889,13 +895,17 @@ pub fn biped_update_moving(
     if physics.landing_velocity > 0.0 {
         start_landing(definition, state, physics.landing_velocity);
     }
-    if out & out_flags::CANNOT_STAND == 0 {
+    // (the jump and the bumps, which count ticks, in the step that crosses
+    // a tick)
+    if out & out_flags::CANNOT_STAND == 0 && movement.whole {
         update_jumping(world, definition, player_information, inputs, state);
     }
     if let Some(host) = world.host {
         host.melee_impact(state, physics.position, physics.new_position);
     }
-    bumped_object(world, inputs, state, physics.bumped_object_index, physics.velocity);
+    if movement.whole {
+        bumped_object(world, inputs, state, physics.bumped_object_index, physics.velocity);
+    }
     if let Some(host) = world.host {
         host.falling_damage(state, physics.landing_velocity);
     }

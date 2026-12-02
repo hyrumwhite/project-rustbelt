@@ -424,6 +424,9 @@ void player_add_equipment(
 	long unit_index,
 	short starting_profile_index,
 	boolean reset_equipment);
+/* port: delta time's input in a step between ticks (players.c) */
+void players_port_step_input(
+	void);
 void player_aiming_vector_from_facing(
 	long player_index,
 	real_vector3d *facing_direction,

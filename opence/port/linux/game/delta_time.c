@@ -14,6 +14,8 @@ test's docs/delta-time-plan.md). The stepping itself is game_time.c's.
 #include "objects/objects.h"
 #include "game/game.h"
 #include "game/players.h"
+#include "units/units.h"
+#include "units/bipeds.h"
 #include "delta_time.h"
 
 #include <stdio.h>
@@ -29,9 +31,10 @@ int halo_sim_step_helpers(float (**decay)(float k, float s), float (**ease)(floa
 
 /* ---------- globals */
 
-/* (none yet: a later phase's system adds its name, in the enum's order) */
+/* (in the enum's order) */
 static char const *const delta_time_system_names[NUMBER_OF_GAME_TIME_SYSTEMS + 1] =
 {
+	"player",
 	NULL
 };
 
@@ -39,6 +42,7 @@ static char const *const delta_time_system_names[NUMBER_OF_GAME_TIME_SYSTEMS + 1
 continuous when HALO_DELTA_TIME_SYSTEMS is unset */
 static unsigned char const delta_time_system_moved[NUMBER_OF_GAME_TIME_SYSTEMS + 1] =
 {
+	1, /* player */
 	0
 };
 
@@ -158,6 +162,20 @@ int game_time_system_continuous(
 	if (system < 0 || system >= NUMBER_OF_GAME_TIME_SYSTEMS || !game_time_delta_active())
 		return FALSE;
 	return delta_time_globals.continuous[system];
+}
+
+unsigned long game_time_systems_continuous(
+	void)
+{
+	unsigned long mask = 0;
+	short system;
+
+	for (system = 0; system < NUMBER_OF_GAME_TIME_SYSTEMS; system++)
+	{
+		if (game_time_system_continuous(system))
+			mask |= 1UL << system;
+	}
+	return mask;
 }
 
 /* ---------- the step helpers */
@@ -375,6 +393,8 @@ void delta_time_trace_step(
 	struct object_datum *object;
 	unsigned long hash = 2166136261UL;
 	long object_count = 0;
+	real crouch = 0.0f;
+	int airborne = 0;
 
 	if (!delta_time_trace_enabled())
 		return;
@@ -388,6 +408,13 @@ void delta_time_trace_step(
 		object = object_get(player_get(player_index)->unit_index);
 		position = object->object.position;
 		velocity = object->object.translational_velocity;
+		if (object->object.type == _object_type_biped)
+		{
+			struct biped_datum *biped = biped_get(player_get(player_index)->unit_index);
+
+			crouch = biped->biped.crouch;
+			airborne = TEST_FLAG(biped->biped.flags, _biped_airborne_bit) ? 1 : 0;
+		}
 	}
 
 	/* every object's index, place, orientation and velocities */
@@ -406,11 +433,11 @@ void delta_time_trace_step(
 	fprintf(delta_time_globals.trace,
 		"frame=%ld tick=%ld s=%.9g s_bits=%08lx whole=%d phase=%.9g time=%.3f seed=%08lx "
 		"pos=%.9g,%.9g,%.9g pos_bits=%08lx,%08lx,%08lx vel=%.9g,%.9g,%.9g vel_bits=%08lx,%08lx,%08lx "
-		"objects=%ld hash=%08lx\n",
+		"objects=%ld hash=%08lx crouch=%.9g air=%d\n",
 		frame, tick, scale, float_bits(scale), whole, phase, seconds, *get_global_random_seed_address(),
 		position.x, position.y, position.z, float_bits(position.x), float_bits(position.y), float_bits(position.z),
 		velocity.i, velocity.j, velocity.k, float_bits(velocity.i), float_bits(velocity.j), float_bits(velocity.k),
-		object_count, hash);
+		object_count, hash, crouch, airborne);
 	if (whole && tick >= delta_time_globals.trace_objects_from && tick <= delta_time_globals.trace_objects_to)
 	{
 		object_iterator_new(&iterator, _object_mask_all, 0);

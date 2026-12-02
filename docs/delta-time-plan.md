@@ -212,7 +212,8 @@ also compared with the old path's, which must match exactly.
 
 | System | State | Phase | Old switch |
 |---|---|---|---|
-| (everything) | boundary | 0 | `HALO_DELTA_TIME=0` |
+| (everything else) | boundary | 0 | `HALO_DELTA_TIME=0` |
+| `player`: a player biped's movement on foot, its camera and drawing | continuous | 1 | `HALO_DELTA_TIME_SYSTEMS=none` |
 
 ## Results
 
@@ -242,3 +243,44 @@ Open:
 - Scripted walk/look/drive inputs run on the wall clock; a tick-based walk
   input is needed for Phase 1's measurements.
 - In fixed mode the cinematic skip advances `30/hz` ticks per call.
+
+
+### Phase 1 (1 December 2026)
+
+The system `player`. Between ticks a player biped on foot runs its movement
+alone (`biped_movement_step` → `biped_update_moving`, by `s`), after the
+frame's input is copied into the unit (`players_port_step_input`); the step
+that crosses a tick runs the whole `biped_update`, its movement by that step's
+`s`. Everything else of the biped (turning, animation, melee, weapons, jump
+trigger, landing, all of the unit update) is once a tick as before. A crossing
+step is cut at the tick when a system is continuous. The player's biped and
+what it carries are drawn as the last tick's pose moved by the biped's movement
+since, and the first-person camera is unblended.
+
+Three things found by measuring: a step moves by
+`s*v_new + (v_new - v)(1 - s)/2` so the path passes through the 30 Hz one at
+every tick; the velocity after a short step is the slid velocity, not the
+clipped move over `s`; a grounded move still reaches 1/128 into the ground.
+
+Scenario: bloodgulch without AI (`scripts/delta/player.sh`), input by
+`HALO_TEST_INPUT=move:...` on game time.
+
+- Fixed 30 with `player` continuous against the old path: 1000 ticks identical.
+- Fixed 60, 120, 144 against fixed 30: run speed, acceleration, stopping,
+  strafe, jump apex, crouch, fall, slope run, crouch-walk all within 0.5%.
+- Check mode at 60 and 144: 63 systems agree, 0 left out. Rust-only at 144
+  identical to C at 144. `SYSTEMS=none` at 144 identical to the old path.
+- On the clock: all within 1% but stopping distance, +1.5% to +2.0% (input is
+  sampled at frame starts, not on the tick).
+- One viewer run on the clock, 31 captures of a circle with jumps: weapon and
+  horizon steady, no 30 Hz pattern in the camera's speed.
+
+Open:
+
+- Not covered: stairs, walking off a ledge, a steep slide, split screen, play.
+- An event applied on the tick before that tick's movement (script teleport,
+  damage impulse) now acts up to a tick later on the player.
+- `bridge_probe` replays biped physics as a whole tick and will disagree for a
+  continuous player at `s < 1`.
+- Still 30 Hz for the player: body and first-person weapon animation, body
+  turning, fire, melee, grenades, jump trigger, vehicles.

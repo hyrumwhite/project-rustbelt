@@ -160,6 +160,7 @@ pub fn biped_update_physics(
     physics: &mut BipedPhysics,
     stand_test: Option<StandTest>,
     objects: BipedObjects<'_>,
+    movement: crate::step::Movement,
 ) {
     let visited = |call: usize| objects.visited(call);
     let object = |index: i32| objects.object(index);
@@ -169,6 +170,12 @@ pub fn biped_update_physics(
     let md = physics.movement_desired;
     let f = physics.forward;
     physics.out_flags = 0;
+    let mut grounded = false;
+    // (delta time's step: crate::step::Movement)
+    let s = movement.scale;
+    let acceleration_maximum = physics.acceleration_maximum * s;
+    let airborne_acceleration_maximum = physics.airborne_acceleration_maximum * s;
+    let gravity = GLOBAL_GRAVITY * s;
 
     if in_flags & in_flags::FLYING != 0 {
         let (left, up) = flying_axes(f);
@@ -180,8 +187,8 @@ pub fn biped_update_physics(
         desired = scale3(desired, 1.0 - physics.movement_penalty);
         let acceleration = sub3(desired, physics.velocity);
         let mut direction = acceleration;
-        let change = if normalize3(&mut direction) > physics.acceleration_maximum {
-            scale3(direction, physics.acceleration_maximum)
+        let change = if normalize3(&mut direction) > acceleration_maximum {
+            scale3(direction, acceleration_maximum)
         } else {
             acceleration
         };
@@ -208,17 +215,18 @@ pub fn biped_update_physics(
         } else {
             0.0
         };
-        let change = if magnitude > physics.airborne_acceleration_maximum {
-            let c = physics.airborne_acceleration_maximum;
+        let change = if magnitude > airborne_acceleration_maximum {
+            let c = airborne_acceleration_maximum;
             [c * direction[0], c * direction[1]]
         } else {
             acceleration
         };
         physics.new_velocity[0] = change[0] + physics.velocity[0];
         physics.new_velocity[1] = change[1] + physics.velocity[1];
-        physics.new_velocity[2] = physics.velocity[2] - GLOBAL_GRAVITY;
+        physics.new_velocity[2] = physics.velocity[2] - gravity;
         physics.out_flags = if in_flags & in_flags::SLIPPING != 0 { out_flags::SLIPPING } else { 0 };
     } else {
+        grounded = true;
         let mut speed = magnitude3(md);
         let n = [physics.ground_plane[0], physics.ground_plane[1], physics.ground_plane[2]];
         let mut move_direction;
@@ -281,22 +289,22 @@ pub fn biped_update_physics(
         let acceleration = sub3(desired, physics.velocity);
         let mut direction = acceleration;
         let mut slipping = false;
-        let mut change = if normalize3(&mut direction) > physics.acceleration_maximum {
+        let mut change = if normalize3(&mut direction) > acceleration_maximum {
             if in_flags & in_flags::CLIMB_ANYTHING == 0 {
                 slipping = in_flags & in_flags::SLIPPING != 0;
             }
-            scale3(direction, physics.acceleration_maximum)
+            scale3(direction, acceleration_maximum)
         } else {
             acceleration
         };
-        change[0] -= n[0] * (1.0 / 128.0);
-        change[1] -= n[1] * (1.0 / 128.0);
-        change[2] -= n[2] * (1.0 / 128.0);
+        change[0] -= n[0] * ((1.0 / 128.0) * s);
+        change[1] -= n[1] * ((1.0 / 128.0) * s);
+        change[2] -= n[2] * ((1.0 / 128.0) * s);
         physics.out_flags = if slipping { out_flags::SLIPPING } else { 0 };
         let v = physics.velocity;
         physics.new_velocity = [change[0] + v[0], change[1] + v[1], change[2] + v[2]];
         if physics.out_flags & out_flags::SLIPPING != 0 {
-            physics.new_velocity[2] -= GLOBAL_GRAVITY;
+            physics.new_velocity[2] -= gravity;
         }
     }
 
@@ -319,18 +327,59 @@ pub fn biped_update_physics(
     let position = physics.position;
     let mut velocity = physics.new_velocity;
     velocity[2] += physics.crouch_velocity;
+    // (the step's move, the velocity over its ticks; the clipped move a
+    // velocity again after)
+    // A tick moves by the velocity after its change, so that over n ticks of
+    // a steady acceleration a it moves a*n*(n+1)/2: a step of s ticks moves
+    // s*v_new + (v_new - v)*(1 - s)/2 to follow the same path through the
+    // ticks at any step. None of it at s == 1: the old move.
+    let mut step_move = [velocity[0] * s, velocity[1] * s, velocity[2] * s];
+    if s != 1.0 {
+        let lag = (1.0 - s) * 0.5;
+        for k in 0..3 {
+            step_move[k] += (physics.new_velocity[k] - physics.velocity[k]) * lag;
+        }
+        // (on the ground, the move reaches as far into it as a tick's pull
+        // does, 1/128: the pull scaled to a short step would no longer reach
+        // the surface, and the biped would leave the ground for a step)
+        if grounded {
+            let n = [physics.ground_plane[0], physics.ground_plane[1], physics.ground_plane[2]];
+            let into = dot3(step_move, n);
+            if into > -(1.0 / 128.0) {
+                for k in 0..3 {
+                    step_move[k] -= n[k] * (into + 1.0 / 128.0);
+                }
+            }
+        }
+    }
     let (mut clipped_position, mut clipped_velocity, mut collisions) =
         features::move_pill(
             bsp,
             collision_flags,
             position,
-            velocity,
+            step_move,
             physics.height,
             physics.width,
             physics.biped_index,
             visited(0),
             MAXIMUM_COLLISIONS,
         );
+    // (a step shorter than a tick: the velocity after the move is the
+    // velocity slid along each plane the move hit, not the clipped move over
+    // the step, which would multiply what the move is pushed out of a surface
+    // by, a distance of its own, by the step's inverse)
+    if s != 1.0 {
+        clipped_velocity = velocity;
+        for collision in &collisions {
+            let n = [collision.plane[0], collision.plane[1], collision.plane[2]];
+            let into = dot3(clipped_velocity, n);
+            if into < 0.0 {
+                for k in 0..3 {
+                    clipped_velocity[k] -= n[k] * into;
+                }
+            }
+        }
+    }
 
     if collisions.len() >= MAXIMUM_COLLISIONS {
         physics.out_flags |= out_flags::SPLATTER;

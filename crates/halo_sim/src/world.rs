@@ -397,6 +397,6 @@ pub unsafe extern "C" fn halo_sim_biped_physics_update(call: *const BipedPhysics
         collision_radius: call.collision_radius,
     });
     let objects = halo_map::biped::BipedObjects::Live { clusters: &structure.clusters, source: &source };
-    halo_map::biped::biped_update_physics(&structure.collision, physics, stand_test, objects);
+    halo_map::biped::biped_update_physics(&structure.collision, physics, stand_test, objects, crate::game_tick::current_step().movement);
     0
 }

@@ -570,6 +570,139 @@ firing falls at the same point of the game in every run, after the hold the
 viewer keeps a level's start at tick 0) */
 static int test_input_holding_action;
 
+/* debug.test_input "move:<items>": a scripted player on game time, not the
+wall clock, so that a run repeats at any frame rate and step (bevy-rt-test's
+scripts/delta, the delta time harness). Items separated by ';', each over
+game ticks (in delta mode the tick and the phase into the next, as the
+frame's steps start: port/linux/game/delta_time.h):
+	<from>:<to>=<forward>,<left>  the left stick (-1 to 1; left is to the left)
+	jump@<tick>                    jump held for 3 ticks from it
+	crouch@<from>:<to>             crouch held
+	yaw@<from>:<to>=<a>,<b>        the facing turned from yaw a to b degrees
+	                               (level), held at b after
+	fire@<from>:<to>               the primary trigger held
+(<to> excluded). */
+#define TEST_MOVE_ITEMS 32
+enum
+{
+	_test_move_stick,
+	_test_move_jump,
+	_test_move_crouch,
+	_test_move_yaw,
+	_test_move_fire
+};
+static struct
+{
+	int kind;
+	double from, to;
+	double a, b;
+} test_move_items[TEST_MOVE_ITEMS];
+static int test_move_item_count;
+
+/* (the game's clock and the step's phase, game_time.c; the facing,
+player_control.c) */
+int game_time_delta_active(void);
+unsigned char game_time_initialized(void);
+long game_time_get(void);
+float game_time_step_phase(void);
+unsigned char game_in_progress(void);
+void player_control_set_facing(short local_player_index, float const *facing_direction);
+
+static void test_move_parse(const char *text)
+{
+	char buffer[1024];
+	char *item;
+
+	strncpy(buffer, text, sizeof(buffer) - 1);
+	buffer[sizeof(buffer) - 1] = 0;
+	for (item = strtok(buffer, ";"); item && test_move_item_count < TEST_MOVE_ITEMS; item = strtok(NULL, ";"))
+	{
+		double from = 0, to = 0, a = 0, b = 0;
+		int kind = -1;
+
+		if (sscanf(item, "jump@%lf", &from) == 1)
+		{
+			kind = _test_move_jump;
+			to = from + 3;
+		}
+		else if (sscanf(item, "crouch@%lf:%lf", &from, &to) == 2)
+			kind = _test_move_crouch;
+		else if (sscanf(item, "fire@%lf:%lf", &from, &to) == 2)
+			kind = _test_move_fire;
+		else if (sscanf(item, "yaw@%lf:%lf=%lf,%lf", &from, &to, &a, &b) == 4)
+			kind = _test_move_yaw;
+		else if (sscanf(item, "%lf:%lf=%lf,%lf", &from, &to, &a, &b) == 4)
+			kind = _test_move_stick;
+		if (kind < 0)
+		{
+			SDL_Log("test input: \"%s\" is no move item; left out", item);
+			continue;
+		}
+		test_move_items[test_move_item_count].kind = kind;
+		test_move_items[test_move_item_count].from = from;
+		test_move_items[test_move_item_count].to = to;
+		test_move_items[test_move_item_count].a = a;
+		test_move_items[test_move_item_count].b = b;
+		test_move_item_count++;
+	}
+}
+
+static void test_move_gamepad(XINPUT_GAMEPAD *pad)
+{
+	double t;
+	int index;
+
+	pad->sThumbLX = pad->sThumbLY = pad->sThumbRX = pad->sThumbRY = 0;
+	if (!game_time_initialized() || !game_in_progress())
+		return;
+	t = (double)game_time_get();
+	if (game_time_delta_active())
+		t += (double)game_time_step_phase();
+	for (index = 0; index < test_move_item_count; index++)
+	{
+		double from = test_move_items[index].from;
+		double to = test_move_items[index].to;
+
+		if (test_move_items[index].kind == _test_move_yaw)
+		{
+			if (t >= from)
+			{
+				double f = to > from ? (t - from) / (to - from) : 1.0;
+				double yaw;
+				float facing[3];
+
+				if (f > 1.0)
+					f = 1.0;
+				yaw = (test_move_items[index].a + (test_move_items[index].b - test_move_items[index].a) * f) *
+					(3.14159265358979 / 180.0);
+				facing[0] = (float)cos(yaw);
+				facing[1] = (float)sin(yaw);
+				facing[2] = 0.0f;
+				player_control_set_facing(0, facing);
+			}
+			continue;
+		}
+		if (t < from || t >= to)
+			continue;
+		switch (test_move_items[index].kind)
+		{
+		case _test_move_stick:
+			pad->sThumbLY = (SHORT)(test_move_items[index].a * 32767.0);
+			pad->sThumbLX = (SHORT)(-test_move_items[index].b * 32767.0);
+			break;
+		case _test_move_jump:
+			pad->bAnalogButtons[XINPUT_GAMEPAD_A] = 255;
+			break;
+		case _test_move_crouch:
+			pad->wButtons |= XINPUT_GAMEPAD_LEFT_THUMB;
+			break;
+		case _test_move_fire:
+			pad->bAnalogButtons[XINPUT_GAMEPAD_RIGHT_TRIGGER] = 255;
+			break;
+		}
+	}
+}
+
 /* (the game's clock, port/linux/src/d3d8_gl.c declaring it so too) */
 unsigned char game_time_initialized(void);
 long game_time_get(void);
@@ -596,6 +729,7 @@ static void test_input_gamepad(XINPUT_GAMEPAD *pad)
 	static double throwing_from;
 	static int firing;
 	static long firing_from, firing_to, firing_period, firing_held;
+	static int moving;
 	double t;
 
 	if (!checked)
@@ -640,6 +774,12 @@ static void test_input_gamepad(XINPUT_GAMEPAD *pad)
 			seed = atoi(setting + 5);
 			walking = 1;
 		}
+		else if (!strncmp(setting, "move:", 5))
+		{
+			seed = 0;
+			moving = 1;
+			test_move_parse(setting + 5);
+		}
 		else if (!strncmp(setting, "drive:", 6))
 		{
 			seed = atoi(setting + 6);
@@ -653,6 +793,11 @@ static void test_input_gamepad(XINPUT_GAMEPAD *pad)
 		/* (standing still, the button held from a second on) */
 		if (SDL_GetTicks() - test_input_holding_action_since >= 1000)
 			pad->bAnalogButtons[XINPUT_GAMEPAD_X] = 255;
+		return;
+	}
+	if (moving)
+	{
+		test_move_gamepad(pad);
 		return;
 	}
 	if (firing)

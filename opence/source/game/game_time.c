@@ -135,11 +135,19 @@ static struct
 	double phase;
 	/* the frames game_time_update has run (the trace's) */
 	long frame;
-} game_time_steps = { FALSE, FALSE, 1.0f, 1, 0.0, 0 };
+	/* the clock's ticks of frames too short to step, carried */
+	double carry;
+} game_time_steps = { FALSE, FALSE, 1.0f, 1, 0.0, 0, 0.0 };
 
 /* (a step that reaches this close to a tick crosses it: the fixed rates'
 steps, as 30/144, add up to whole ticks only within rounding) */
 #define GAME_TIME_STEP_EPSILON 1e-9
+/* (the shortest step a continuous system is given, in ticks, 33
+microseconds: a movement's clipped move is turned back into a velocity by
+dividing by its step, which no shorter step should amplify; a frame shorter
+is carried into the next, and a crossing step is split at its tick only
+when both parts are longer) */
+#define GAME_TIME_STEP_MINIMUM 1e-3
 
 /* port: the speed the Rust port's game_speed sets (hs_runtime_port_game_fields) */
 void game_time_port_game_fields(
@@ -475,7 +483,15 @@ static real game_time_update_steps(
 	if (fixed_rate)
 		frame_ticks = (double)game_time_globals->speed * (double)TICKS_PER_SECOND / (double)fixed_rate;
 	else
-		frame_ticks = (double)time_delta_sec * (double)ticks_per_second;
+	{
+		frame_ticks = (double)time_delta_sec * (double)ticks_per_second + game_time_steps.carry;
+		game_time_steps.carry = 0.0;
+		if (frame_ticks > 0.0 && frame_ticks < GAME_TIME_STEP_MINIMUM && game_time_systems_continuous() != 0)
+		{
+			game_time_steps.carry = frame_ticks;
+			return 0.0f;
+		}
+	}
 	if (frame_ticks > 7.0)
 		frame_ticks = 7.0;
 	if (!(frame_ticks > 0.0))
@@ -505,26 +521,52 @@ static real game_time_update_steps(
 
 	for (step_index = 0; step_index < step_count; step_index++)
 	{
+		double phase_before = game_time_steps.phase;
 		boolean whole = game_time_step_crosses(&game_time_steps.phase, scale);
+		double phase_after = game_time_steps.phase;
+		/* A step that crosses a tick and runs on past it, while a system runs
+		every step, is split at the tick: the part up to it is the tick's
+		step (its continuous systems move up to the tick, the tick's
+		decisions are made there), the rest a step after it, which moves on
+		from what the tick decided. With no system continuous, or a step that
+		ends on the tick (30 Hz, 60 Hz), one step: Phase 0's. */
+		boolean split = whole && phase_after >= GAME_TIME_STEP_MINIMUM && 1.0 - phase_before >= GAME_TIME_STEP_MINIMUM &&
+			game_time_systems_continuous() != 0;
+		short part;
 
 		/* (a tick the input queue has no update for is not run) */
 		if (whole && game_time_globals->server_time >= final_server_time)
+		{
 			whole = FALSE;
-		game_time_steps.scale = (real)scale;
-		game_time_steps.whole = whole ? 1 : 0;
-		game_step();
-		if (whole)
-		{
-			render_interpolation_tick();
-			game_time_globals->server_time++;
-			game_time_globals->local_time++;
-			/* the distributed netcode's per-tick state */
-			network_distributed_tick();
+			split = FALSE;
 		}
-		if (delta_time_trace_enabled())
+		for (part = 0; part < (split ? 2 : 1); part++)
 		{
-			delta_time_trace_step(game_time_steps.frame, game_time_globals->local_time, (real)scale,
-				whole ? 1 : 0, (real)game_time_steps.phase);
+			double part_scale = scale;
+			boolean part_whole = whole;
+
+			if (split)
+			{
+				part_scale = part == 0 ? 1.0 - phase_before : phase_after;
+				part_whole = part == 0;
+				game_time_steps.phase = part == 0 ? 0.0 : phase_after;
+			}
+			game_time_steps.scale = (real)part_scale;
+			game_time_steps.whole = part_whole ? 1 : 0;
+			game_step();
+			if (part_whole)
+			{
+				render_interpolation_tick();
+				game_time_globals->server_time++;
+				game_time_globals->local_time++;
+				/* the distributed netcode's per-tick state */
+				network_distributed_tick();
+			}
+			if (delta_time_trace_enabled())
+			{
+				delta_time_trace_step(game_time_steps.frame, game_time_globals->local_time, (real)part_scale,
+					part_whole ? 1 : 0, (real)game_time_steps.phase);
+			}
 		}
 	}
 	game_time_globals->last_local_time_elapsed = (short)whole_count;

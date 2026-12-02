@@ -24,6 +24,7 @@ test's docs/delta-time-plan.md). The stepping itself is game_time.c's.
 #include "units/vehicles.h"
 #include "delta_time.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,7 @@ static char const *const delta_time_system_names[NUMBER_OF_GAME_TIME_SYSTEMS + 1
 	"bipeds",
 	"devices",
 	"vehicles",
+	"animation",
 	NULL
 };
 
@@ -59,6 +61,7 @@ static unsigned char const delta_time_system_moved[NUMBER_OF_GAME_TIME_SYSTEMS +
 	1, /* bipeds */
 	1, /* devices */
 	1, /* vehicles */
+	1, /* animation */
 	0
 };
 
@@ -816,6 +819,114 @@ void delta_time_trace_step(
 		platform_log("delta time: traced to tick %ld; quitting", tick);
 		platform_request_quit();
 	}
+}
+
+/* render_interpolation.c's */
+real_matrix4x3 *render_interpolation_object_trace(long object_index, char *state, short state_size);
+real render_interpolation_fraction(void);
+
+/* The drawn poses, a line a frame for each object of the types
+HALO_DELTA_TIME_TRACE_POSES=<object type mask, hex> names (the animation
+system's measures): the way it was drawn (render_interpolation_object_trace),
+its drawn root node's place, and every node's place in the drawn root node's
+frame; and with HALO_DELTA_TIME_TRACE_FP=1 the first-person weapon's nodes
+in the camera's frame (delta_time_trace_first_person). After the frame's
+steps, at the fraction the frame is drawn at. */
+static long delta_time_trace_frame_index;
+
+static void delta_time_trace_nodes(
+	real_matrix4x3 const *frame,
+	real_matrix4x3 const *nodes,
+	short node_count)
+{
+	real_matrix4x3 inverse;
+	short node_index;
+
+	matrix4x3_inverse(frame, &inverse);
+	fprintf(delta_time_globals.trace, " nodes=");
+	for (node_index = 0; node_index < node_count; node_index++)
+	{
+		real_point3d local;
+
+		matrix4x3_transform_point(&inverse, &nodes[node_index].position, &local);
+		fprintf(delta_time_globals.trace, "%s%.6f,%.6f,%.6f", node_index ? ";" : "", local.x, local.y, local.z);
+	}
+	fprintf(delta_time_globals.trace, "\n");
+}
+
+void delta_time_trace_frame(
+	void)
+{
+	static int read = FALSE;
+	static unsigned long types;
+	struct object_iterator iterator;
+	struct object_datum *object;
+
+	delta_time_trace_frame_index++;
+	if (!read)
+	{
+		read = TRUE;
+		types = getenv("HALO_DELTA_TIME_TRACE_POSES") ? strtoul(getenv("HALO_DELTA_TIME_TRACE_POSES"), NULL, 16) : 0;
+	}
+	if (!types || !delta_time_trace_enabled())
+		return;
+	object_iterator_new(&iterator, types, 0);
+	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		char state[24];
+		real_matrix4x3 const *drawn;
+		short node_count = (short)(object->object.node_matrices.size / (short)sizeof(real_matrix4x3));
+
+		if (TEST_FLAG(object_header_get(iterator.index)->flags, _object_header_being_deleted_bit) || node_count <= 0)
+			continue;
+		real_matrix4x3 const *latest = (real_matrix4x3 const *)object_header_block_get(iterator.index,
+			&object->object.node_matrices);
+		real lag = 0.0f;
+		short node_index;
+
+		drawn = render_interpolation_object_trace(iterator.index, state, sizeof(state));
+		if (!drawn)
+			drawn = latest;
+		/* (how far the drawn pose is from the pose as it stands, the tick's:
+		0 at a phase of 0 when the pose is current) */
+		for (node_index = 0; node_index < node_count; node_index++)
+		{
+			real x = drawn[node_index].position.x - latest[node_index].position.x;
+			real y = drawn[node_index].position.y - latest[node_index].position.y;
+			real z = drawn[node_index].position.z - latest[node_index].position.z;
+			real distance = (real)sqrt(x * x + y * y + z * z);
+
+			if (distance > lag)
+				lag = distance;
+		}
+		fprintf(delta_time_globals.trace, "  pose frame=%ld tick=%ld phase=%.6f index=%08lx type=%d parent=%08lx how=%s lag=%.6f root=%.6f,%.6f,%.6f",
+			delta_time_trace_frame_index, game_time_get(), render_interpolation_fraction(), (unsigned long)iterator.index,
+			(int)object->object.type, (unsigned long)object->object.parent_object_index, state, lag,
+			drawn[0].position.x, drawn[0].position.y, drawn[0].position.z);
+		delta_time_trace_nodes(&drawn[0], drawn, node_count);
+	}
+	fflush(delta_time_globals.trace);
+}
+
+void delta_time_trace_first_person(
+	real_matrix4x3 const *node_matrices,
+	short node_count,
+	real_point3d const *camera_position,
+	real_vector3d const *camera_forward,
+	real_vector3d const *camera_up)
+{
+	static int read = -1;
+	real_matrix4x3 camera;
+
+	if (read < 0)
+		read = getenv("HALO_DELTA_TIME_TRACE_FP") && atoi(getenv("HALO_DELTA_TIME_TRACE_FP")) != 0;
+	if (!read || !delta_time_trace_enabled())
+		return;
+	matrix4x3_from_point_and_vectors(&camera, camera_position, camera_forward, camera_up);
+	fprintf(delta_time_globals.trace, "  fp frame=%ld tick=%ld phase=%.6f", delta_time_trace_frame_index, game_time_get(),
+		render_interpolation_fraction());
+	delta_time_trace_nodes(&camera, node_matrices, node_count);
+	fflush(delta_time_globals.trace);
 }
 
 void delta_time_trace_object_event(

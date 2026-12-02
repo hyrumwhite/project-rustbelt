@@ -85,6 +85,25 @@ part at any difference in where a biped stands: ai.sh is read for walk speeds
 and the move over each tick against the velocity, not for where each one
 ends.
 
+Phase 3's (the `animation` system) drawn poses: `HALO_DELTA_TIME_TRACE_POSES=<object type mask,
+hex>` adds a `pose` line a frame for each object of those types (the way it was drawn, `ahead`,
+`blend`, `offset` or `none:...`; `lag=` its distance from the tick's pose, 0 at a phase of 0
+when the pose is current; every node in the drawn root node's frame), and
+`HALO_DELTA_TIME_TRACE_FP=1` an `fp` line a frame (the first-person weapon's nodes in the
+camera's frame).
+
+    scripts/delta/fpw.sh <rate> <label>    # bloodgulch: an assault rifle; walk, fire, reload, strafe, a burst, walk
+    python scripts/delta/poses.py <trace> [--fp | --index <hex>] [--from T --to T] [--bound B]
+    python scripts/delta/poses_shift.py <current trace> <other trace> [--fp] --from T --to T
+
+`poses.py`: per object the largest node move a frame, at tick-crossing frames against the
+others (a pose held to the tick or a tick behind moves at the crossing frames alone), the frames
+over the bound (pops), the lag at a phase of 0. `poses_shift.py`: how many frames one series
+runs behind another (the old blend is a tick behind).
+
+`run.sh` deletes the game's map caches (`cache*.map`, about 600 MB) from the run's scratch
+settings folder after each run: hundreds of runs filled the disk.
+
 ## compare.py
 
     python scripts/delta/compare.py exact <old trace> <delta trace>   # identical tick by tick

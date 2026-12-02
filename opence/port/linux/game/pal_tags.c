@@ -156,6 +156,20 @@ static struct
 	} advancing[MAXIMUM_LOCAL_PLAYERS];
 } pal_tags;
 
+/* delta time's animation system (first_person_weapons.c's
+first_person_weapon_ahead_pose): the first-person animations' pace held
+while the next tick is worked out ahead, and put back after */
+void pal_tags_first_person_hold(
+	int hold)
+{
+	static char saved[sizeof(pal_tags.advancing)];
+
+	if (hold)
+		memcpy(saved, pal_tags.advancing, sizeof(saved));
+	else
+		memcpy(pal_tags.advancing, saved, sizeof(saved));
+}
+
 /* ---------- private code */
 
 /* the NTSC maps' value (as bits) for a word holding exactly the PAL maps' */

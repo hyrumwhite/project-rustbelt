@@ -141,6 +141,17 @@ struct interpolated_object
 	/* its position at the latest snapshot (delta time's continuous player,
 	render_interpolation_continuous_offset) */
 	real_point3d snapshot_position;
+	/* delta time's animation system: the next tick's pose worked out ahead
+	after the latest snapshot (objects.c's object_animation_ahead), in
+	nodes' fourth place, its rotations in rotations' third, and the tick it
+	was made after (NONE: none); and the position at the snapshot before
+	(a root that moved on the tick alone is blended as before) */
+	long ahead_tick;
+	boolean ahead_rotations_valid;
+	/* the way it was last drawn, for the trace: 'a' between the latest and
+	the ahead, 'o' the latest moved by a continuous offset, 'b' blended */
+	char way;
+	real_point3d previous_snapshot_position;
 };
 
 struct interpolated_camera
@@ -414,6 +425,31 @@ static real distance_squared(real_point3d const *a, real_point3d const *b)
 
 /* ---------- ticks */
 
+/* objects.c's */
+boolean object_animation_ahead(long root_index,
+	void (*store)(long object_index, real_matrix4x3 const *node_matrices, short node_count));
+boolean object_animation_ahead_wanted(long object_index);
+
+/* an object's next pose, worked out ahead (object_animation_ahead): kept
+with its latest snapshot, of as many nodes */
+static void render_interpolation_store_ahead(
+	long object_index,
+	real_matrix4x3 const *node_matrices,
+	short node_count)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	struct interpolated_object *record;
+
+	if (!interpolated_objects || absolute_index < 0 || absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+		return;
+	record = &interpolated_objects[absolute_index];
+	if (record->object_index != object_index || record->tick != interpolation_tick || record->node_count != node_count)
+		return;
+	memcpy(record->nodes + 3 * record->node_capacity, node_matrices, node_count * sizeof(real_matrix4x3));
+	record->ahead_tick = interpolation_tick;
+	record->ahead_rotations_valid = FALSE;
+}
+
 void render_interpolation_tick(void)
 {
 	struct object_iterator iterator;
@@ -463,7 +499,8 @@ void render_interpolation_tick(void)
 		}
 		if (record->node_capacity < node_count)
 		{
-			real_matrix4x3 *nodes = realloc(record->nodes, 3 * node_count * sizeof(real_matrix4x3));
+			/* (the two snapshots, the drawn, the ahead) */
+			real_matrix4x3 *nodes = realloc(record->nodes, 4 * node_count * sizeof(real_matrix4x3));
 			struct interpolation_rotation *rotations;
 
 			if (!nodes)
@@ -472,7 +509,7 @@ void render_interpolation_tick(void)
 				continue;
 			}
 			record->nodes = nodes;
-			rotations = realloc(record->rotations, 2 * node_count * sizeof(struct interpolation_rotation));
+			rotations = realloc(record->rotations, 3 * node_count * sizeof(struct interpolation_rotation));
 			if (!rotations)
 			{
 				record->object_index = NONE;
@@ -489,6 +526,7 @@ void render_interpolation_tick(void)
 		{
 			record->latest ^= 1;
 			correction_advance(&record->correction, &record->correction_pending);
+			record->previous_snapshot_position = record->snapshot_position;
 		}
 		else
 		{
@@ -506,6 +544,19 @@ void render_interpolation_tick(void)
 		record->tick = interpolation_tick;
 		record->has_previous = continuing;
 		record->blended_frame = NONE;
+		record->ahead_tick = NONE;
+	}
+
+	/* delta time's animation system: each root's next pose, and its
+	children's, worked out ahead (objects.c) */
+	if (game_time_system_continuous(_game_time_system_animation))
+	{
+		object_iterator_new(&iterator, _object_mask_all, 0);
+		while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+		{
+			if (object_animation_ahead_wanted(iterator.index))
+				object_animation_ahead(iterator.index, render_interpolation_store_ahead);
+		}
 	}
 }
 
@@ -590,6 +641,130 @@ static boolean render_interpolation_continuous_offset(
 	return TRUE;
 }
 
+/* Delta time's animation system: the object drawn between its latest pose
+and the next tick's, worked out ahead (render_interpolation_store_ahead), by
+the phase: the pose current, not a tick behind. Both are posed where the
+object stood at the tick; what moved it since moves the drawn pose with it,
+rigidly, by its root's move: a continuous device's or vehicle's (its root
+node now against at the tick: they are posed again every step), another
+continuous object's offset (above), or none. A root that moved on the tick
+alone (none of those) is blended as before. A pose whose node jumped further
+than a tick allows (another pose, not this one moving) is the latest's.
+NULL for the blend as before. */
+static real_matrix4x3 *render_interpolation_ahead_pose(
+	long object_index,
+	struct interpolated_object *record)
+{
+	real_matrix4x3 const *latest = record->nodes + record->latest * record->node_capacity;
+	real_matrix4x3 const *ahead = record->nodes + 3 * record->node_capacity;
+	real_matrix4x3 *drawn = record->nodes + 2 * record->node_capacity;
+	struct interpolation_rotation *latest_rotations = record->rotations + record->latest * record->node_capacity;
+	struct interpolation_rotation *ahead_rotations = record->rotations + 2 * record->node_capacity;
+	long root_index = object_get_ultimate_parent(object_index);
+	long root_absolute_index;
+	struct interpolated_object const *root_record;
+	real_matrix4x3 move;
+	boolean moved = FALSE;
+	real_vector3d offset = { 0.0f, 0.0f, 0.0f };
+	short node_index;
+	boolean snap;
+
+	if (record->blended_frame == interpolation_frame)
+		return drawn;
+	if (root_index == NONE)
+		return NULL;
+	root_absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(root_index);
+	if (root_absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+		return NULL;
+	root_record = &interpolated_objects[root_absolute_index];
+	if (root_record->object_index != root_index || root_record->tick != interpolation_tick)
+		return NULL;
+
+	if ((object_continuous_system(root_index) == _game_time_system_devices ||
+		object_continuous_system(root_index) == _game_time_system_vehicles) &&
+		object_moves_continuously(root_index))
+	{
+		/* (as it stands: object_get_node_matrices gives the drawn pose while
+		a frame is drawn) */
+		real_matrix4x3 const *now = (real_matrix4x3 const *)object_header_block_get(
+			root_index, &object_get(root_index)->object.node_matrices);
+		real_matrix4x3 const *then = root_record->nodes + root_record->latest * root_record->node_capacity;
+		real_matrix4x3 inverse;
+
+		matrix4x3_inverse(&then[0], &inverse);
+		matrix4x3_multiply(&now[0], &inverse, &move);
+		moved = TRUE;
+	}
+	else if (!render_interpolation_continuous_offset(object_index, &offset))
+	{
+		/* (moved on the tick alone: blended as before) */
+		if (root_record->has_previous &&
+			(root_record->previous_snapshot_position.x != root_record->snapshot_position.x ||
+			root_record->previous_snapshot_position.y != root_record->snapshot_position.y ||
+			root_record->previous_snapshot_position.z != root_record->snapshot_position.z))
+		{
+			return NULL;
+		}
+	}
+
+	/* (so written that a position not a number snaps) */
+	snap = !(distance_squared(&latest[0].position, &ahead[0].position) <= OBJECT_SNAP_DISTANCE * OBJECT_SNAP_DISTANCE);
+	record->snap_node = snap ? 0 : NONE;
+	for (node_index = 1; !snap && node_index < record->node_count; node_index++)
+	{
+		real_point3d latest_local, ahead_local;
+
+		matrix4x3_inverse_transform_point(&latest[0], &latest[node_index].position, &latest_local);
+		matrix4x3_inverse_transform_point(&ahead[0], &ahead[node_index].position, &ahead_local);
+		snap = !(distance_squared(&latest_local, &ahead_local) <= NODE_SNAP_DISTANCE * NODE_SNAP_DISTANCE);
+		if (snap)
+			record->snap_node = node_index;
+	}
+	if (snap)
+	{
+		memcpy(drawn, latest, record->node_count * sizeof(real_matrix4x3));
+	}
+	else
+	{
+		if (!record->rotations_valid[record->latest])
+		{
+			for (node_index = 0; node_index < record->node_count; node_index++)
+				rotation_from_matrix(&latest[node_index], &latest_rotations[node_index]);
+			record->rotations_valid[record->latest] = TRUE;
+		}
+		if (!record->ahead_rotations_valid)
+		{
+			for (node_index = 0; node_index < record->node_count; node_index++)
+				rotation_from_matrix(&ahead[node_index], &ahead_rotations[node_index]);
+			record->ahead_rotations_valid = TRUE;
+		}
+		for (node_index = 0; node_index < record->node_count; node_index++)
+		{
+			matrix_blend_rotations(&latest[node_index], &ahead[node_index], &latest_rotations[node_index],
+				&ahead_rotations[node_index], interpolation_fraction, &drawn[node_index]);
+		}
+	}
+	for (node_index = 0; node_index < record->node_count; node_index++)
+	{
+		if (moved)
+		{
+			real_matrix4x3 placed;
+
+			matrix4x3_multiply(&move, &drawn[node_index], &placed);
+			drawn[node_index] = placed;
+		}
+		else
+		{
+			drawn[node_index].position.x += offset.i;
+			drawn[node_index].position.y += offset.j;
+			drawn[node_index].position.z += offset.k;
+		}
+	}
+	record->way = 'a';
+	record->blended_frame = interpolation_frame;
+	return drawn;
+}
+
 real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 {
 	struct interpolated_object *record;
@@ -602,6 +777,15 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 	if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
 		return NULL;
 	record = &interpolated_objects[absolute_index];
+	/* (delta time's animation system: the pose current, above) */
+	if (record->object_index == object_index && record->tick == interpolation_tick &&
+		record->ahead_tick == interpolation_tick && game_time_system_continuous(_game_time_system_animation))
+	{
+		real_matrix4x3 *drawn = render_interpolation_ahead_pose(object_index, record);
+
+		if (drawn)
+			return drawn;
+	}
 	/* (delta time's continuous devices and vehicles, and what is attached to
 	one: their poses are made every step they move (devices.c's
 	device_movement_step, vehicles.c's vehicle_movement_step), so drawn as
@@ -634,6 +818,7 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 				drawn[node_index].position.z += continuous_offset.k;
 			}
 			record->snap_node = NONE;
+			record->way = 'o';
 			record->blended_frame = interpolation_frame;
 		}
 		return drawn;
@@ -707,6 +892,7 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 				blended[node_index].position.z += drawn.k;
 			}
 		}
+		record->way = 'b';
 		record->blended_frame = interpolation_frame;
 	}
 	return record->nodes + 2 * record->node_capacity;
@@ -730,12 +916,18 @@ real_matrix4x3 *render_interpolation_object_trace(long object_index, char *state
 	if (drawn)
 	{
 		record = &interpolated_objects[absolute_index];
-		if (record->snap_node == NONE)
-			snprintf(state, state_size, "blend");
+		/* (and "ahead" or "ahead:snap:..." for delta time's animation
+		system, "offset" for a continuous object's latest pose moved) */
+		char const *prefix = record->way == 'a' ? "ahead:" : "";
+
+		if (record->way == 'o')
+			snprintf(state, state_size, "offset");
+		else if (record->snap_node == NONE)
+			snprintf(state, state_size, record->way == 'a' ? "ahead" : "blend");
 		else if (record->snap_node == 0)
-			snprintf(state, state_size, "snap:root");
+			snprintf(state, state_size, "%ssnap:root", prefix);
 		else
-			snprintf(state, state_size, "snap:node%d", (int)record->snap_node);
+			snprintf(state, state_size, "%ssnap:node%d", prefix, (int)record->snap_node);
 		return drawn;
 	}
 	if (!interpolation_rendering)
@@ -1165,9 +1357,12 @@ void render_interpolation_first_person(
 	struct interpolation_rotation latest_rotations[MAXIMUM_INTERPOLATED_NODES];
 	short node_index;
 
+	/* (delta time's animation system: posed between the tick's pose and
+	the next tick's by first_person_weapons.c, current) */
 	if (!interpolation_rendering ||
 		local_player_index < 0 || local_player_index >= MAXIMUM_LOCAL_PLAYERS ||
-		node_count <= 0 || node_count > MAXIMUM_INTERPOLATED_NODES)
+		node_count <= 0 || node_count > MAXIMUM_INTERPOLATED_NODES ||
+		game_time_system_continuous(_game_time_system_animation))
 	{
 		return;
 	}

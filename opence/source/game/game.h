@@ -210,6 +210,10 @@ int game_time_delta_active(void);
 real game_time_step_scale(void);
 short game_time_step_whole(void);
 real game_time_step_phase(void);
+/* port: delta time's animation system: game_time_get() moved by `ticks`
+(1 while the next tick's pose is worked out ahead, objects.c's
+object_animation_ahead; -1 after), nothing else of the clock touched */
+void game_time_port_shift(long ticks);
 
 /* ---------- prototypes/MAIN.C */
 

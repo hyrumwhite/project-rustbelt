@@ -171,6 +171,24 @@ boolean scenery_update(
 	return TRUE;
 }
 
+/* port: delta time's animation system: a playing scenery's animation a
+frame on, as scenery_update moves it, on the datum objects.c's
+object_animation_ahead puts back after */
+short animation_frame_ahead(long animation_graph_index, struct animation_state const *state, boolean restarts);
+void scenery_animation_ahead(
+	long object_index)
+{
+	struct scenery_datum *scenery = scenery_get(object_index);
+
+	if (TEST_FLAG(scenery->flags, 0) && scenery->object.object.animation.state.index!=NONE)
+	{
+		scenery->object.object.animation.state.frame_index = animation_frame_ahead(
+			scenery->object.object.animation.animation_graph_index,
+			&scenery->object.object.animation.state,
+			FALSE);
+	}
+}
+
 short scenery_get_animation_time(
 	long object_index)
 {

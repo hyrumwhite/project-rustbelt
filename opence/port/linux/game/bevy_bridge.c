@@ -63,6 +63,8 @@ const char *config_string(const char *name);
 void platform_log(const char *format, ...);
 /* render_interpolation.c: this frame's blended node matrices, or NULL */
 real_matrix4x3 *render_interpolation_object_node_matrices(long object_index);
+/* delta_time.c */
+int delta_time_any_object_ahead(void);
 /* ... the same, and how they were found (the interpolation trace's) */
 real_matrix4x3 *render_interpolation_object_trace(long object_index, char *state, short state_size);
 /* ... the way the local player's camera was drawn this frame, and the
@@ -2368,7 +2370,8 @@ void bevy_bridge_pose_begin(long object_index, void const *node_orientations, sh
 	short node_index;
 
 	bevy_bridge_pose.active = FALSE;
-	if (!bevy_bridge_projectile_recording() || ((unsigned long)(object_index + game_time_get()) & 7) != 0 ||
+	/* (not a pose worked out ahead: delta time's, objects.c's object_animation_ahead) */
+	if (delta_time_any_object_ahead() || !bevy_bridge_projectile_recording() || ((unsigned long)(object_index + game_time_get()) & 7) != 0 ||
 		node_count <= 0 || node_count > MAXIMUM_NODES_PER_MODEL)
 	{
 		return;

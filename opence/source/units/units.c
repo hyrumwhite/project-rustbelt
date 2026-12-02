@@ -11196,6 +11196,132 @@ struct animation *unit_animation_get_fitting(
 	return animation;
 }
 
+/* port: delta time's animation system (port/linux/game/delta_time.h). The
+frame an animation stands on at the next tick, as animation_update_internal
+moves it, without its side effects: a frame on; past the end, its loop frame,
+or, for an animation that restarts (a looping state's, which then draws a
+permutation, not known before the tick draws it), its first frame, or else
+(an animation ending, after which the game starts a transition from the
+pose it stands in) the frame it is on */
+short animation_frame_ahead(
+	long animation_graph_index,
+	struct animation_state const *state,
+	boolean restarts)
+{
+	struct animation_graph *animation_graph;
+	struct animation *animation;
+
+	if (animation_graph_index==NONE || state->index==NONE)
+		return state->frame_index;
+	animation_graph = animation_graph_definition_get(animation_graph_index);
+	if (!VALID_INDEX(state->index, animation_graph->animations.count))
+		return state->frame_index;
+	animation = TAG_BLOCK_GET_ELEMENT(&animation_graph->animations, state->index, struct animation);
+	if (state->frame_index+1<animation->frame_count)
+		return (short)(state->frame_index+1);
+	if (animation->private_loop_frame_index>0)
+		return (short)MIN(animation->private_loop_frame_index, animation->frame_count-1);
+	return restarts ? 0 : state->frame_index;
+}
+
+void biped_turning_ahead(long biped_index); /* bipeds.c */
+
+/* port: delta time's animation system: the unit as its next tick will pose
+it, as far as that can be known without the tick (objects.c's
+object_animation_ahead, which puts the datum back after): each of its
+animations a frame on (animation_frame_ahead), its aim and look a tick on
+towards where they are wanted (unit_update's), a biped's turning a tick on
+(bipeds.c's). Its state changes, a new animation's start, the permutation
+drawn and the key frames' events are the tick's alone */
+void unit_animation_ahead(
+	long unit_index)
+{
+	struct unit_datum *unit = unit_get(unit_index);
+	struct unit_definition *unit_definition = unit_definition_get(unit->definition_index);
+	long graph_index = unit_definition->object.animation_graph.index;
+
+	if (unit->unit.animation.soft_ping_animation.index!=NONE)
+	{
+		unit->unit.animation.soft_ping_animation.frame_index =
+			animation_frame_ahead(graph_index, &unit->unit.animation.soft_ping_animation, FALSE);
+	}
+	if (unit->object.animation.state.index!=NONE)
+	{
+		unit->object.animation.state.frame_index = animation_frame_ahead(
+			unit->object.animation.animation_graph_index,
+			&unit->object.animation.state,
+			unit_animation_state_loops(&unit->unit.animation));
+	}
+	if (unit->unit.animation.action_animation.index!=NONE)
+	{
+		unit->unit.animation.action_animation.frame_index =
+			animation_frame_ahead(graph_index, &unit->unit.animation.action_animation, FALSE);
+	}
+	if (unit->unit.animation.overlay_action_animation.index!=NONE)
+	{
+		unit->unit.animation.overlay_action_animation.frame_index = animation_frame_ahead(
+			graph_index,
+			&unit->unit.animation.overlay_action_animation,
+			unit_animation_overlay_action_loops(&unit->unit.animation));
+	}
+
+	/* (dead, or on a recording's or a script's strings, as the tick leaves
+	it: the aim and look are eased only for a living unit's own) */
+	if (!TEST_FLAG(unit_definition->unit.flags, _unit_simple_creature_bit) &&
+		!TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+	{
+		real aim_scale = unit->unit.aiming_speed==_unit_aiming_speed_casual ?
+			unit_definition->unit.casual_aiming_modifier : 1.f;
+		real aiming_velocity_limit = aim_scale*unit_definition->unit.aiming_velocity_maximum/TICKS_PER_SECOND;
+		real aiming_angular_acceleration_limit =
+			aim_scale*unit_definition->unit.aiming_acceleration_maximum/(TICKS_PER_SECOND*TICKS_PER_SECOND);
+		real looking_velocity_limit = (aim_scale*unit_definition->unit.looking_velocity_maximum)/((real)TICKS_PER_SECOND);
+		real looking_angular_acceleration_limit = (aim_scale*unit_definition->unit.looking_acceleration_maximum)/900.f;
+		real_matrix4x3 object_matrix;
+
+		object_matrix.scale = 1.f;
+		object_get_orientation(unit_index, &object_matrix.forward, &object_matrix.up);
+		cross_product3d(&object_matrix.up, &object_matrix.forward, &object_matrix.left);
+		object_matrix.position = *global_origin3d;
+
+		if (aiming_velocity_limit==0.f && aiming_angular_acceleration_limit==0.f)
+		{
+			unit->unit.aiming_vector = unit->unit.desired_aiming_vector;
+			unit_clip_to_aiming_bounds(unit_index, &unit->unit.aiming_vector, TRUE);
+		}
+		else if (unit->unit.animation.aiming_with_euler_screen)
+		{
+			unit_euler_aiming_update(&object_matrix, &unit->unit.aiming_vector, &unit->unit.desired_aiming_vector,
+				&unit->unit.aiming_velocity, &unit->unit.animation.aiming_screen_bounds,
+				aiming_velocity_limit, aiming_angular_acceleration_limit);
+		}
+		else
+		{
+			angular_accelerate_to_position(&unit->unit.aiming_vector, &unit->unit.desired_aiming_vector,
+				&unit->unit.aiming_velocity, aiming_velocity_limit, aiming_angular_acceleration_limit);
+		}
+		if (looking_velocity_limit==0.f && looking_angular_acceleration_limit==0.f)
+		{
+			unit->unit.looking_vector = unit->unit.desired_looking_vector;
+			unit_clip_to_aiming_bounds(unit_index, &unit->unit.looking_vector, FALSE);
+		}
+		else if (unit->unit.animation.looking_with_euler_screen)
+		{
+			unit_euler_aiming_update(&object_matrix, &unit->unit.looking_vector, &unit->unit.desired_looking_vector,
+				&unit->unit.looking_velocity, &unit->unit.animation.looking_screen_bounds,
+				looking_velocity_limit, looking_angular_acceleration_limit);
+		}
+		else
+		{
+			angular_accelerate_to_position(&unit->unit.looking_vector, &unit->unit.desired_looking_vector,
+				&unit->unit.looking_velocity, looking_velocity_limit, looking_angular_acceleration_limit);
+		}
+	}
+
+	if (unit->object.type==_object_type_biped && unit->object.parent_object_index==NONE)
+		biped_turning_ahead(unit_index);
+}
+
 /* the animation's pose at a point (0 to 1) through its cycle */
 static void unit_animation_pose_at_phase(
 	struct model *model,

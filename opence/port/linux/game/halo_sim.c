@@ -5346,7 +5346,9 @@ int halo_sim_pose_orientations(long object_index, short node_count, void *orient
 	long result;
 
 	halo_sim_pose_checks.orientations_pending = FALSE;
-	if (mode == _halo_sim_mode_c || node_count <= 0 || node_count > MAXIMUM_NODES_PER_MODEL)
+	/* (delta time's poses worked out ahead are the game's alone, unchecked:
+	objects.c's object_animation_ahead) */
+	if (mode == _halo_sim_mode_c || delta_time_any_object_ahead() || node_count <= 0 || node_count > MAXIMUM_NODES_PER_MODEL)
 		return FALSE;
 	object = object_get(object_index);
 	call.object_index = (unsigned long)object_index;
@@ -5427,7 +5429,9 @@ int halo_sim_pose_matrices(long object_index, short node_count, int world_relati
 	struct halo_sim_pose_matrices_call call;
 
 	halo_sim_pose_checks.matrices_pending = FALSE;
-	if (mode == _halo_sim_mode_c || node_count <= 0 || node_count > MAXIMUM_NODES_PER_MODEL)
+	/* (delta time's poses worked out ahead are the game's alone, unchecked:
+	objects.c's object_animation_ahead) */
+	if (mode == _halo_sim_mode_c || delta_time_any_object_ahead() || node_count <= 0 || node_count > MAXIMUM_NODES_PER_MODEL)
 		return FALSE;
 	object = object_get(object_index);
 	call.definition_index = (unsigned long)object->definition_index;
@@ -5569,7 +5573,9 @@ int halo_sim_pose_preprocess(long object_index, short node_count, void *orientat
 	struct halo_sim_pose_preprocess_call *call = &halo_sim_pose_checks.preprocess;
 
 	halo_sim_pose_checks.preprocess_pending = FALSE;
-	if (mode == _halo_sim_mode_c || node_count <= 0 || node_count > MAXIMUM_NODES_PER_MODEL)
+	/* (delta time's poses worked out ahead are the game's alone, unchecked:
+	objects.c's object_animation_ahead) */
+	if (mode == _halo_sim_mode_c || delta_time_any_object_ahead() || node_count <= 0 || node_count > MAXIMUM_NODES_PER_MODEL)
 		return FALSE;
 	halo_sim_pose_preprocess_gather(object_index, node_count, call);
 	if (mode == _halo_sim_mode_check)

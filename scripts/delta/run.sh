@@ -98,6 +98,9 @@ else
     (cd opence/build/windows && timeout ${TIMEOUT:-600} ./halo.exe > "$out/log.txt" 2>&1)
     status=$?
 fi
+# (the game's map caches in the run's scratch settings folder, about 600 MB a run: hundreds of
+# runs filled the disk)
+find "$out/appdata" -type f -name 'cache*.map' -delete 2>/dev/null
 lines=$(grep -c '^frame=' "$out/trace.txt" 2>/dev/null || echo 0)
 last=$(grep '^frame=' "$out/trace.txt" 2>/dev/null | tail -1 | sed 's/.* tick=\([0-9]*\).*/\1/')
 echo "exit $status; $lines trace lines to tick ${last:-none} in $out"

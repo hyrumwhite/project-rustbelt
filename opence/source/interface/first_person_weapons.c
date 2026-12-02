@@ -330,6 +330,16 @@ static void first_person_weapon_set_visibility(
 	boolean visible);
 static void first_person_weapon_build_node_matrices(
 	short local_player_index);
+static void first_person_weapon_build_orientations(
+	short local_player_index);
+static void first_person_weapon_ahead_pose(
+	short local_player_index);
+static void first_person_weapon_ahead_pose_end(
+	short local_player_index);
+/* port: delta time's animation system: the next tick's update being worked
+out ahead on a copy (first_person_weapon_ahead_pose): its sounds and texture
+predictions left out */
+static boolean first_person_weapon_working_ahead= FALSE;
 static boolean first_person_weapon_animation_fits(
 	struct animation_graph const *animation_graph,
 	struct animation const *animation);
@@ -1069,7 +1079,7 @@ static void first_person_weapon_set_state(
 
 					if (animation_index!=NONE)
 					{
-						if (reset_sounds &&
+						if (reset_sounds && !first_person_weapon_working_ahead &&
 							first_person_weapon->current_sound_index!=NONE &&
 							first_person_weapon->current_sound_state!=_first_person_weapon_state_overheating)
 						{
@@ -1128,54 +1138,20 @@ static boolean first_person_weapon_animation_fits(
 	return FALSE;
 }
 
-static void first_person_weapon_build_node_matrices(
+/* the first-person weapon's and hands' node orientations from its state
+and its weapon's (first_person_weapon_build_node_matrices) */
+static void first_person_weapon_build_orientations(
 	short local_player_index)
 {
 	struct first_person_weapon *first_person_weapon= first_person_weapon_get(local_player_index);
+	struct weapon_datum *weapon= weapon_get(first_person_weapon->weapon_index);
+	struct weapon_definition *weapon_definition= weapon_definition_get(weapon->definition_index);
+	struct model *model= model_definition_get(
+		weapon_definition->weapon.interface_definition.first_person_model.index);
+	struct animation_graph *animation_graph= animation_graph_definition_get(
+		weapon_definition->weapon.interface_definition.first_person_animations.index);
 
-	if (!first_person_weapon->rendered)
 	{
-		euler_angles2d_from_vector3d(&first_person_weapon->render_facing, &render.camera.forward);
-		first_person_weapon->render_position= render.camera.position;
-	}
-	/* The native ports draw several frames per tick. The turning sway
-	(first_person_weapon_update) takes the facing change since the last
-	frame as a tick's worth: move the last facing on once a tick. */
-	{
-		static long last_render_ticks[MAXIMUM_LOCAL_PLAYERS] = { NONE, NONE, NONE, NONE };
-
-		if (!halo_interpolation_enabled() || last_render_ticks[local_player_index] != game_time_get())
-		{
-			first_person_weapon->last_render_facing= first_person_weapon->render_facing;
-			first_person_weapon->last_render_position= first_person_weapon->render_position;
-			last_render_ticks[local_player_index]= game_time_get();
-		}
-	}
-	euler_angles2d_from_vector3d(&first_person_weapon->render_facing, &render.camera.forward);
-	first_person_weapon->render_position= render.camera.position;
-	first_person_weapon->render_forward= render.camera.forward;
-	first_person_weapon->rendered= TRUE;
-
-	if (first_person_weapon->weapon_index!=NONE &&
-		!weapon_try_and_get(first_person_weapon->weapon_index))
-	{
-		error(
-			_error_log,
-			"local player %d, weapon (0x%x), deleted unexpectedly",
-			local_player_index,
-			first_person_weapon->weapon_index);
-		first_person_weapon_forget_weapon(local_player_index);
-	}
-
-	if (first_person_weapon->weapon_index!=NONE)
-	{
-		struct weapon_datum *weapon= weapon_get(first_person_weapon->weapon_index);
-		struct weapon_definition *weapon_definition= weapon_definition_get(weapon->definition_index);
-		struct model *model= model_definition_get(
-			weapon_definition->weapon.interface_definition.first_person_model.index);
-		struct animation_graph *animation_graph= animation_graph_definition_get(
-			weapon_definition->weapon.interface_definition.first_person_animations.index);
-
 		if (animation_graph->first_person_weapon_animations.count)
 		{
 			struct animation_graph_first_person_weapon_animations *first_person_weapon_animations=
@@ -1449,6 +1425,155 @@ static void first_person_weapon_build_node_matrices(
 				}
 			}
 		}
+	}
+
+	return;
+}
+
+/* port: delta time's animation system (port/linux/game/delta_time.h). The
+weapon's state as its next tick's update leaves it, worked out once a tick
+on a copy (first_person_weapon_update with its sounds, its texture
+predictions and the PAL pace's count left out, the local random seed put
+back), and the pose drawn between the tick's and that one's by the phase:
+the frames on, a new state's start at an animation's end, the sway's and
+push-back's easing a tick on. What the next tick's messages start (a shot, a
+reload) is the tick's alone. */
+static struct first_person_weapon first_person_weapon_ahead_states[MAXIMUM_LOCAL_PLAYERS];
+static long first_person_weapon_ahead_ticks[MAXIMUM_LOCAL_PLAYERS]= { NONE, NONE, NONE, NONE };
+/* (the tick's orientations, put back once the blend's matrices are made:
+the state keeps the tick's pose, as the old game's) */
+static real_orientation first_person_weapon_tick_orientations[MAXIMUM_NODES_PER_ANIMATION];
+static short first_person_weapon_blended_player= NONE;
+
+/* port/linux/game's */
+int game_time_system_continuous(short system);
+void delta_time_trace_first_person(struct real_matrix4x3 const *node_matrices, short node_count,
+	real_point3d const *camera_position, real_vector3d const *camera_forward, real_vector3d const *camera_up);
+real render_interpolation_fraction(void);
+void pal_tags_first_person_hold(int hold);
+#define FIRST_PERSON_WEAPON_ANIMATION_SYSTEM 6 /* delta_time.h's _game_time_system_animation */
+
+static void first_person_weapon_ahead_pose(
+	short local_player_index)
+{
+	struct first_person_weapon *first_person_weapon= first_person_weapon_get(local_player_index);
+	static struct first_person_weapon saved;
+	static real_orientation ahead_orientations[MAXIMUM_NODES_PER_ANIMATION];
+	real fraction;
+	short node_index;
+
+	if (!game_time_system_continuous(FIRST_PERSON_WEAPON_ANIMATION_SYSTEM) ||
+		!halo_interpolation_enabled())
+	{
+		return;
+	}
+	if (first_person_weapon_ahead_ticks[local_player_index]!=game_time_get())
+	{
+		unsigned long local_seed= *get_global_local_random_seed_address();
+
+		saved= *first_person_weapon;
+		pal_tags_first_person_hold(TRUE);
+		first_person_weapon_working_ahead= TRUE;
+		first_person_weapon_update(local_player_index);
+		first_person_weapon_working_ahead= FALSE;
+		pal_tags_first_person_hold(FALSE);
+		first_person_weapon_ahead_states[local_player_index]= *first_person_weapon;
+		*first_person_weapon= saved;
+		*get_global_local_random_seed_address()= local_seed;
+		first_person_weapon_ahead_ticks[local_player_index]= game_time_get();
+	}
+	/* (another weapon, or none, by the next tick: the tick's pose) */
+	if (first_person_weapon_ahead_states[local_player_index].weapon_index!=first_person_weapon->weapon_index ||
+		first_person_weapon_ahead_states[local_player_index].unit_index!=first_person_weapon->unit_index)
+	{
+		return;
+	}
+	fraction= render_interpolation_fraction();
+	if (!(fraction>0.0f))
+		return;
+	saved= *first_person_weapon;
+	*first_person_weapon= first_person_weapon_ahead_states[local_player_index];
+	first_person_weapon_build_orientations(local_player_index);
+	memcpy(ahead_orientations, first_person_weapon->node_orientations, sizeof(ahead_orientations));
+	*first_person_weapon= saved;
+	memcpy(first_person_weapon_tick_orientations, first_person_weapon->node_orientations,
+		sizeof(first_person_weapon_tick_orientations));
+	first_person_weapon_blended_player= local_player_index;
+	for (node_index= 0; node_index<MAXIMUM_NODES_PER_ANIMATION; node_index++)
+	{
+		orientations_interpolate(
+			&first_person_weapon->node_orientations[node_index],
+			&ahead_orientations[node_index],
+			fraction,
+			&first_person_weapon->node_orientations[node_index]);
+	}
+
+	return;
+}
+
+static void first_person_weapon_ahead_pose_end(
+	short local_player_index)
+{
+	if (first_person_weapon_blended_player!=local_player_index)
+		return;
+	memcpy(first_person_weapon_get(local_player_index)->node_orientations, first_person_weapon_tick_orientations,
+		sizeof(first_person_weapon_tick_orientations));
+	first_person_weapon_blended_player= NONE;
+}
+
+static void first_person_weapon_build_node_matrices(
+	short local_player_index)
+{
+	struct first_person_weapon *first_person_weapon= first_person_weapon_get(local_player_index);
+
+	if (!first_person_weapon->rendered)
+	{
+		euler_angles2d_from_vector3d(&first_person_weapon->render_facing, &render.camera.forward);
+		first_person_weapon->render_position= render.camera.position;
+	}
+	/* The native ports draw several frames per tick. The turning sway
+	(first_person_weapon_update) takes the facing change since the last
+	frame as a tick's worth: move the last facing on once a tick. */
+	{
+		static long last_render_ticks[MAXIMUM_LOCAL_PLAYERS] = { NONE, NONE, NONE, NONE };
+
+		if (!halo_interpolation_enabled() || last_render_ticks[local_player_index] != game_time_get())
+		{
+			first_person_weapon->last_render_facing= first_person_weapon->render_facing;
+			first_person_weapon->last_render_position= first_person_weapon->render_position;
+			last_render_ticks[local_player_index]= game_time_get();
+		}
+	}
+	euler_angles2d_from_vector3d(&first_person_weapon->render_facing, &render.camera.forward);
+	first_person_weapon->render_position= render.camera.position;
+	first_person_weapon->render_forward= render.camera.forward;
+	first_person_weapon->rendered= TRUE;
+
+	if (first_person_weapon->weapon_index!=NONE &&
+		!weapon_try_and_get(first_person_weapon->weapon_index))
+	{
+		error(
+			_error_log,
+			"local player %d, weapon (0x%x), deleted unexpectedly",
+			local_player_index,
+			first_person_weapon->weapon_index);
+		first_person_weapon_forget_weapon(local_player_index);
+	}
+
+	if (first_person_weapon->weapon_index!=NONE)
+	{
+		struct weapon_datum *weapon= weapon_get(first_person_weapon->weapon_index);
+		struct weapon_definition *weapon_definition= weapon_definition_get(weapon->definition_index);
+		struct model *model= model_definition_get(
+			weapon_definition->weapon.interface_definition.first_person_model.index);
+		struct animation_graph *animation_graph= animation_graph_definition_get(
+			weapon_definition->weapon.interface_definition.first_person_animations.index);
+
+		first_person_weapon_build_orientations(local_player_index);
+		/* port: delta time's animation system (port/linux/game/delta_time.h):
+		the pose between the tick's and the next tick's, worked out ahead
+		(first_person_weapon_ahead_pose), by the phase, current */
+		first_person_weapon_ahead_pose(local_player_index);
 
 		animation_graph_node_matrices_from_orientations(
 			weapon_definition->weapon.interface_definition.first_person_animations.index,
@@ -1457,6 +1582,7 @@ static void first_person_weapon_build_node_matrices(
 			&render.camera.position,
 			&render.camera.forward,
 			&render.camera.up);
+		first_person_weapon_ahead_pose_end(local_player_index);
 		/* the pose between the last two ticks (render_interpolation.c) */
 		/* port: no more nodes than the weapon's matrices hold (a map's count) */
 		render_interpolation_first_person(
@@ -1464,6 +1590,10 @@ static void first_person_weapon_build_node_matrices(
 			first_person_weapon->node_matrices,
 			(short)MIN(animation_graph->nodes.count, MAXIMUM_NODES_PER_ANIMATION),
 			&render.camera);
+		/* port: (the delta time trace's drawn first-person pose, delta_time.c) */
+		delta_time_trace_first_person(first_person_weapon->node_matrices,
+			(short)MIN(animation_graph->nodes.count, MAXIMUM_NODES_PER_ANIMATION),
+			&render.camera.position, &render.camera.forward, &render.camera.up);
 	}
 
 	return;
@@ -1874,7 +2004,7 @@ static void first_person_weapon_update(
 			first_person_weapon_next_state(local_player_index);
 		}
 
-		if (sound_definition_index!=NONE &&
+		if (sound_definition_index!=NONE && !first_person_weapon_working_ahead &&
 			director_get_perspective(local_player_index)==_director_perspective_first_person)
 		{
 			first_person_weapon->current_sound_index= object_impulse_sound_new(
@@ -2104,7 +2234,7 @@ static void first_person_weapon_update(
 	}
 
 	first_person_weapon->ticks_until_predict--;
-	if (first_person_weapon->ticks_until_predict<=0)
+	if (first_person_weapon->ticks_until_predict<=0 && !first_person_weapon_working_ahead)
 	{
 		first_person_weapon_predict(local_player_index);
 	}

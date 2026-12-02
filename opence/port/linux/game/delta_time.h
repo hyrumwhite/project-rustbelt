@@ -55,6 +55,15 @@ enum game_time_system
 	after, delta_time_object_ahead) and the vehicle placed between the two
 	poses by the phase (vehicles.c's vehicle_movement_step) */
 	_game_time_system_vehicles,
+	/* animation, as drawn: every object's frames, state changes, events and
+	sounds stay on the tick, as the old game's; after each tick the next
+	tick's pose is worked out ahead on the object (its frames a frame on, its
+	transition, aim, look and turning a tick on: objects.c's
+	object_animation_ahead, units.c's unit_animation_ahead), the datum put
+	back after, and between ticks the pose is drawn between the tick's and
+	that one by the phase (render_interpolation.c), the first-person weapon's
+	so too (first_person_weapons.c): the pose current, not a tick behind */
+	_game_time_system_animation,
 
 	NUMBER_OF_GAME_TIME_SYSTEMS
 };
@@ -147,5 +156,12 @@ void delta_time_trace_step(long frame, long tick, float scale, int whole, float 
 /* HALO_DELTA_TIME_TRACE_TYPES=<object type mask, hex>: an object's end
 (a projectile detonated or gone), its last place, as a trace line */
 void delta_time_trace_object_event(long object_index, char const *event);
+/* HALO_DELTA_TIME_TRACE_POSES=<object type mask, hex>: each frame the drawn
+poses of those objects (game_time.c, once a frame after its steps), and
+HALO_DELTA_TIME_TRACE_FP=1: the first-person weapon's drawn nodes
+(first_person_weapons.c, as drawn) */
+void delta_time_trace_frame(void);
+void delta_time_trace_first_person(struct real_matrix4x3 const *node_matrices, short node_count,
+	real_point3d const *camera_position, real_vector3d const *camera_forward, real_vector3d const *camera_up);
 
 #endif

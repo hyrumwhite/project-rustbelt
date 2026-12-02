@@ -219,6 +219,7 @@ also compared with the old path's, which must match exactly.
 | `bipeds`: other bipeds on foot (AI, bodies) | continuous | 2 | the same |
 | `devices`: machines' positions, lift riders | continuous | 2 | the same |
 | `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase) | continuous in pose, 30 Hz in physics | 2 | the same |
+| `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick | continuous in pose | 3 | the same |
 
 ## Results
 
@@ -416,3 +417,54 @@ first-person seat views, the ahead copies not compared in check mode.
 does not give the same game at another. Where the 30 Hz result is the game's
 feel (vehicles), the tick is kept as the physics and only the pose and the
 input are per frame.
+
+### Phase 3, animation (2 December 2026)
+
+Built by the ahead approach, not the fractional frames the Phase 3 text above
+plans: frames, state changes, permutation draws, key-frame events, sounds and
+root motion stay on the tick, so event timing is the 30 Hz game's exactly.
+After each tick `object_animation_ahead` saves the object's and its children's
+datums, sets the next tick's animation state (each channel a frame on, aim and
+turning a tick on), builds the poses and restores everything; the frames
+between ticks draw from the tick's pose to that one by the phase, moved by the
+root's movement since. The first-person weapon the same
+(`first_person_weapon_ahead_pose`). Drawn poses are now current, not a tick
+behind.
+
+- Fixed 30 identical to old (first-person scenario 650 ticks, b30 1100,
+  Warthog 900); at 60 and 144 every tick identical with and without
+  `animation` (b30 but for its known run-to-run variation); checks agree at
+  60 and 144, 0 left out; Rust-only at 144 identical. No Rust changed.
+- At 144, the share of node motion landing on tick-crossing frames (21% is
+  even) and the frames with a pop, new against the old drawing of a
+  continuous object:
+
+| | Share, new | Share, old | Pops, new | Pops, old |
+|---|---|---|---|---|
+| First-person weapon | 21% | 20% | 17 | 19 |
+| Player's body | 22% | 100% | 7 | 300 |
+| b30 AI, 30 bipeds | 27% | 85% | 80 | 708 |
+| a10 cutscene characters | 23% | 97% | 10 | 27 |
+| Chief seated in the Warthog | 69% | 63% | 3 | 75 |
+
+- The first-person weapon was smooth before but a tick late; it is current
+  now (the old blend matches the new one shifted by 5 frames at 144).
+- Viewer on the clock: first-person walk, fire and reload, a10's Keyes
+  walking with clean cuts. No AI walking on foot was in view on b30.
+- Cost about +0.15 ms a tick on b30's beach.
+
+Open:
+
+- A player's aim and look in the ahead pose use the tick's vector, so a
+  seated Chief's head and arms follow the view on ticks.
+- First-person firing starts on its tick; vehicles' wheels and suspension
+  (object functions) change on the tick; a state change the ahead pose could
+  not know shows as a one-frame correction.
+- Still a tick behind: objects moved on the tick alone, scripted cameras,
+  animated-shader time.
+- Not run: 120 Hz, the checks on the final defaults build, split screen,
+  a revert during play.
+
+**The disk filled during this phase.** Each scripted run left a 290 MB map
+cache in its scratch APPDATA; 785 of them (229 GB) took C: to 0 bytes free.
+Deleted, and `scripts/delta/run.sh` now deletes its run's cache.

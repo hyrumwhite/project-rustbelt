@@ -4009,6 +4009,194 @@ void object_movement_nodes(
 	object_postprocess_node_matrices(object_index);
 }
 
+/* port: delta time's animation system (port/linux/game/delta_time.h). After
+a tick each object's next pose is worked out ahead, for the frames drawn
+until the next tick (render_interpolation.c): its datum and its children's
+are set as the next tick will have them, as far as that can be known
+without the tick (object_animation_ahead_state), their poses made as an
+update makes them, handed to `store`, and every byte of the datums put back,
+so that no tick changes. Nothing else of the world is touched: the Rust
+port's poses, the checks and the bridge's recording are left out while it
+runs (delta_time_any_object_ahead), and the random seeds are put back. */
+#define OBJECT_AHEAD_MAXIMUM_OBJECTS 32
+#define OBJECT_AHEAD_BUFFER_SIZE (1024*1024)
+
+void unit_animation_ahead(long unit_index); /* units.c */
+void scenery_animation_ahead(long object_index); /* scenery.c */
+short animation_frame_ahead(long animation_graph_index, struct animation_state const *state, boolean restarts);
+
+static void object_animation_ahead_state(
+	long object_index)
+{
+	struct object_datum *object = object_get(object_index);
+	struct object_definition *object_definition = object_definition_get(object->definition_index);
+
+	/* (a transition a tick on: objects_update's) */
+	if (object->object.animation.interpolation_frame_count>0)
+	{
+		short frame_index = (short)(object->object.animation.interpolation_frame_index+1);
+
+		object->object.animation.interpolation_frame_index = frame_index;
+		if (frame_index>=object->object.animation.interpolation_frame_count)
+			object->object.animation.interpolation_frame_count = 0;
+	}
+	switch (object->object.type)
+	{
+	case _object_type_biped:
+	case _object_type_vehicle:
+		unit_animation_ahead(object_index);
+		break;
+
+	case _object_type_weapon:
+		/* (weapons.c's weapon_update_internal) */
+		if (object_definition->object.animation_graph.index!=NONE && object->object.animation.state.index!=NONE)
+		{
+			object->object.animation.state.frame_index = animation_frame_ahead(
+				object_definition->object.animation_graph.index, &object->object.animation.state, FALSE);
+		}
+		break;
+
+	case _object_type_scenery:
+		scenery_animation_ahead(object_index);
+		break;
+	}
+}
+
+static void object_animation_ahead_collect(
+	long object_index,
+	long *objects,
+	short *count)
+{
+	long child_index;
+
+	/* (one past the most: too many, none worked out ahead) */
+	if (*count>=OBJECT_AHEAD_MAXIMUM_OBJECTS)
+	{
+		*count = OBJECT_AHEAD_MAXIMUM_OBJECTS+1;
+		return;
+	}
+	objects[(*count)++] = object_index;
+	for (child_index = object_get(object_index)->object.first_child_object_index; child_index!=NONE;
+		child_index = object_get(child_index)->object.next_object_index)
+	{
+		object_animation_ahead_collect(child_index, objects, count);
+	}
+}
+
+/* (as object_update makes them: the object's, its children's, then its
+postprocess, which may reach for its children's) */
+static void object_animation_ahead_nodes(
+	long object_index)
+{
+	struct object_datum *object = object_get(object_index);
+	long child_index;
+
+	if (!TEST_FLAG(object->object.flags, _object_do_not_recompute_node_matrices_bit))
+		object_compute_node_matrices(object_index);
+	for (child_index = object->object.first_child_object_index; child_index!=NONE;
+		child_index = object_get(child_index)->object.next_object_index)
+	{
+		object_animation_ahead_nodes(child_index);
+	}
+	object_postprocess_node_matrices(object_index);
+}
+
+boolean object_animation_ahead(
+	long root_index,
+	void (*store)(long object_index, real_matrix4x3 const *node_matrices, short node_count))
+{
+	static byte *buffer = NULL;
+	long objects[OBJECT_AHEAD_MAXIMUM_OBJECTS];
+	short count = 0;
+	short index;
+	long size = 0;
+	long saved_ahead;
+	unsigned long seed;
+	unsigned long local_seed;
+
+	if (!buffer)
+	{
+		buffer = (byte *)malloc(OBJECT_AHEAD_BUFFER_SIZE);
+		if (!buffer)
+			return FALSE;
+	}
+	object_animation_ahead_collect(root_index, objects, &count);
+	if (count>OBJECT_AHEAD_MAXIMUM_OBJECTS)
+		return FALSE;
+	for (index = 0; index<count; index++)
+		size += object_header_get(objects[index])->data_size;
+	if (size>OBJECT_AHEAD_BUFFER_SIZE)
+		return FALSE;
+	size = 0;
+	for (index = 0; index<count; index++)
+	{
+		struct object_header_datum *header = object_header_get(objects[index]);
+
+		memcpy(buffer + size, header->datum, header->data_size);
+		size += header->data_size;
+	}
+	seed = *get_global_random_seed_address();
+	local_seed = *get_global_local_random_seed_address();
+	saved_ahead = delta_time_object_ahead_set(root_index);
+
+	for (index = 0; index<count; index++)
+		object_animation_ahead_state(objects[index]);
+	game_time_port_shift(1);
+	object_animation_ahead_nodes(root_index);
+	game_time_port_shift(-1);
+	for (index = 0; index<count; index++)
+	{
+		struct object_datum *object = object_get(objects[index]);
+
+		store(objects[index], (real_matrix4x3 const *)object_header_block_get(objects[index], &object->object.node_matrices),
+			(short)(object->object.node_matrices.size / (short)sizeof(real_matrix4x3)));
+	}
+
+	size = 0;
+	for (index = 0; index<count; index++)
+	{
+		struct object_header_datum *header = object_header_get(objects[index]);
+
+		memcpy(header->datum, buffer + size, header->data_size);
+		size += header->data_size;
+		object_bounds_cache_update(objects[index], &header->datum->object.bounding_sphere_center,
+			header->datum->object.bounding_sphere_radius);
+	}
+	delta_time_object_ahead_set(saved_ahead);
+	*get_global_random_seed_address() = seed;
+	*get_global_local_random_seed_address() = local_seed;
+	return TRUE;
+}
+
+/* whether the next tick updates the object, a root, and it may pose
+otherwise than it stands (objects_update's: active, and every object's tick
+or, at double speed, a player's on every other; an animation graph, or
+children, which may have one) */
+boolean object_animation_ahead_wanted(
+	long object_index)
+{
+	struct object_header_datum *header = object_header_try_and_get(object_index);
+	struct object_datum *object;
+	boolean dont_update_object = ((game_time_get()+1)&1)!=0 && game_players_are_double_speed();
+
+	if (!header || !TEST_FLAG(header->flags, _object_header_active_bit) ||
+		TEST_FLAG(header->flags, _object_header_being_created_bit) ||
+		TEST_FLAG(header->flags, _object_header_being_deleted_bit))
+	{
+		return FALSE;
+	}
+	object = header->datum;
+	if (object->object.parent_object_index!=NONE)
+		return FALSE;
+	if (dont_update_object &&
+		!(TEST_FLAG(_object_mask_unit, header->type) && unit_get(object_index)->unit.player_index!=NONE))
+	{
+		return FALSE;
+	}
+	return object_definition_get(object->definition_index)->object.animation_graph.index!=NONE ||
+		object->object.first_child_object_index!=NONE;
+}
+
 long object_new_from_scenario(
 	struct scenario_object_datum *scenario_object,
 	struct tag_block *palette)

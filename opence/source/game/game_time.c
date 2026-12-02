@@ -437,6 +437,13 @@ short game_time_step_whole(
 	return game_time_steps.active ? game_time_steps.whole : 1;
 }
 
+void game_time_port_shift(
+	long ticks)
+{
+	if (game_time_globals)
+		game_time_globals->local_time += ticks;
+}
+
 real game_time_step_phase(
 	void)
 {
@@ -628,6 +635,8 @@ void game_time_update(
 				frame_game_time = game_time_update_steps(time_delta_sec, ticks_per_second);
 			/* (as below; the frame's game time is its steps') */
 			render_interpolation_frame_begin();
+			/* (the drawn poses traced: delta_time.c) */
+			delta_time_trace_frame();
 			game_frame(frame_game_time);
 			render_interpolation_frame_end();
 			return;

@@ -3392,6 +3392,50 @@ static void biped_snap_facing(
 	return;
 }
 
+/* port: delta time's animation system (units.c's unit_animation_ahead):
+the biped turned as its next tick's update turns it, on the datum the caller
+puts back after (objects.c's object_animation_ahead) */
+static void biped_update_turning(
+	long biped_index,
+	struct unit_animation_update_data *animation);
+void biped_turning_ahead(
+	long biped_index)
+{
+	struct biped_datum *biped = biped_get(biped_index);
+	struct biped_definition *definition = biped_definition_get(biped->definition_index);
+	struct unit_animation_update_data animation;
+
+	if (TEST_FLAG(biped->object.damage_flags, _object_dead_bit))
+		return;
+	biped_snap_facing(biped_index);
+	if (!(definition->biped.flags & (FLAG(_biped_flying_bit) | FLAG(_biped_climbs_anything_bit))))
+	{
+		biped->unit.desired_facing_vector.k = 0.f;
+		if (normalize3d(&biped->unit.desired_facing_vector)==0.f)
+			biped->unit.desired_facing_vector = *global_forward3d;
+	}
+	switch (biped->unit.animation.state)
+	{
+	case _unit_state_move_front:
+	case _unit_state_move_back:
+	case _unit_state_move_left:
+	case _unit_state_move_right:
+		biped->biped.state = biped_state_moving;
+		break;
+	case _unit_state_idle:
+	case _unit_state_turn_left:
+	case _unit_state_turn_right:
+		biped->biped.state = biped_state_idle;
+		break;
+	default:
+		biped->biped.state = biped_state_unknown;
+		break;
+	}
+	animation.state_desired = _unit_state_idle;
+	animation.crouching = FALSE;
+	biped_update_turning(biped_index, &animation);
+}
+
 static void biped_update_turning(
 	long biped_index,
 	struct unit_animation_update_data *animation)

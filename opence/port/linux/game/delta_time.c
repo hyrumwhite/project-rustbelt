@@ -17,6 +17,9 @@ test's docs/delta-time-plan.md). The stepping itself is game_time.c's.
 #include "units/units.h"
 #include "units/bipeds.h"
 #include "items/projectiles.h"
+#include "devices/devices.h"
+#include "devices/device_machines.h"
+#include "devices/device_definitions.h"
 #include "delta_time.h"
 
 #include <stdio.h>
@@ -39,6 +42,7 @@ static char const *const delta_time_system_names[NUMBER_OF_GAME_TIME_SYSTEMS + 1
 	"projectiles",
 	"items",
 	"bipeds",
+	"devices",
 	NULL
 };
 
@@ -50,6 +54,7 @@ static unsigned char const delta_time_system_moved[NUMBER_OF_GAME_TIME_SYSTEMS +
 	1, /* projectiles */
 	1, /* items */
 	1, /* bipeds */
+	1, /* devices */
 	0
 };
 
@@ -222,6 +227,11 @@ short object_continuous_system(
 	case _object_type_equipment:
 	case _object_type_garbage:
 		return _game_time_system_items;
+
+	case _object_type_machine:
+	case _object_type_control:
+	case _object_type_light_fixture:
+		return _game_time_system_devices;
 	}
 	return NONE;
 }
@@ -364,6 +374,10 @@ void delta_time_objects_step(
 
 		case _game_time_system_bipeds:
 			biped_movement_step(object_index);
+			break;
+
+		case _game_time_system_devices:
+			device_movement_step(object_index);
 			break;
 		}
 	}
@@ -641,15 +655,49 @@ void delta_time_trace_step(
 		{
 			if (TEST_FLAG(object_header_get(iterator.index)->flags, _object_header_being_deleted_bit))
 				continue;
+			/* (a device's position and power, a machine's elevator node as
+			last carried: the devices system's measures) */
+			char extra[160];
+
+			extra[0] = 0;
+			if (object->object.type == _object_type_machine || object->object.type == _object_type_control ||
+				object->object.type == _object_type_light_fixture)
+			{
+				struct device_datum *device = device_get(iterator.index);
+
+				sprintf(extra, " device=%.9g,%.9g power=%.9g", device->device.position, device->device.position_velocity,
+					device->device.power);
+				if (object->object.type == _object_type_machine)
+				{
+					struct machine_datum *machine = machine_get(iterator.index);
+
+					sprintf(extra + strlen(extra), " elev=%.9g,%.9g,%.9g", machine->machine.elevator_position.x,
+						machine->machine.elevator_position.y, machine->machine.elevator_position.z);
+					/* (and the elevator node as it stands, as drawn) */
+					{
+						struct machine_definition *definition = machine_definition_get(machine->definition_index);
+
+						if (definition->machine.elevator_node_index != NONE &&
+							TEST_FLAG(definition->machine.flags, _machine_is_elevator_bit))
+						{
+							real_matrix4x3 *node = object_get_node_matrix(iterator.index,
+								(unsigned short)definition->machine.elevator_node_index);
+
+							sprintf(extra + strlen(extra), " enode=%.9g,%.9g,%.9g", node->position.x, node->position.y,
+								node->position.z);
+						}
+					}
+				}
+			}
 			fprintf(delta_time_globals.trace,
 				"  obj tick=%ld phase=%.9g whole=%d index=%08lx type=%d definition=%08lx parent=%08lx "
-				"pos=%.9g,%.9g,%.9g vel=%.9g,%.9g,%.9g rest=%d\n",
+				"pos=%.9g,%.9g,%.9g vel=%.9g,%.9g,%.9g rest=%d%s\n",
 				tick, phase, whole, (unsigned long)iterator.index, (int)object->object.type,
 				(unsigned long)object->definition_index, (unsigned long)object->object.parent_object_index,
 				object->object.position.x, object->object.position.y, object->object.position.z,
 				object->object.translational_velocity.i, object->object.translational_velocity.j,
 				object->object.translational_velocity.k,
-				TEST_FLAG(object->object.flags, _object_at_rest_bit) ? 1 : 0);
+				TEST_FLAG(object->object.flags, _object_at_rest_bit) ? 1 : 0, extra);
 		}
 	}
 	if (whole && tick >= delta_time_globals.trace_objects_from && tick <= delta_time_globals.trace_objects_to)

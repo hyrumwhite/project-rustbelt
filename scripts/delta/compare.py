@@ -21,6 +21,13 @@
       "(sub-tick)" row is shown and not judged: a finer step lands between
       ticks, where the 30 Hz one can only land on one; its "(at ticks)" row,
       the path as it stands at each tick, is judged.
+
+  compare.py device <trace@30> <trace@rate> ... [--tolerance PERCENT]
+      lift.sh's and door.sh's: each machine whose position moves, its
+      travels (from rest to rest: the time, start to arrival), and with an
+      elevator node the player's height above the node while it moves
+      (mean, spread, the largest change from one step to the next) and the
+      player's rest height after.
 """
 
 import argparse
@@ -357,6 +364,79 @@ def item_quantities(path, start, end):
     return q
 
 
+def device_quantities(path, since=0.0):
+    """lift.sh's and door.sh's quantities (compare.py device): every machine
+    whose position moves, by its first appearance's order."""
+    machines = {}
+    player = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            if raw.startswith("frame="):
+                d = dict(item.partition("=")[::2] for item in raw.split())
+                t = int(d["tick"]) + float(d["phase"])
+                player.append((t, float(d["pos"].split(",")[2])))
+                continue
+            raw = raw.strip()
+            if not raw.startswith("obj ") or " device=" not in raw:
+                continue
+            d = dict(item.partition("=")[::2] for item in raw.split()[1:])
+            t = int(d["tick"]) + float(d["phase"])
+            position, velocity = (float(x) for x in d["device"].split(","))
+            enode = [float(x) for x in d["enode"].split(",")] if "enode" in d else None
+            machines.setdefault(d["index"], []).append((t, position, velocity, enode))
+    q = {}
+    # (the machines that move after `since`, by their first move)
+    moved = []
+    for index, series in machines.items():
+        first = next((b[0] for a, b in zip(series, series[1:]) if b[1] != a[1] and b[0] >= since), None)
+        if first is not None:
+            moved.append((first, index))
+    player_at = dict(player)
+    for number, (_, index) in enumerate(sorted(moved)):
+        series = machines[index]
+        name = f"machine {index[-4:]}"
+        moved_from = since
+        travels = []
+        start = None
+        for a, b in zip(series, series[1:]):
+            if a[0] < moved_from:
+                continue
+            if start is None and b[1] != a[1]:
+                start = a[0]
+                origin = a[1]
+            elif start is not None and b[1] == a[1] and a[2] == 0.0 and b[1] in (0.0, 1.0):
+                # (arrived at the first line at the end, at rest)
+                travels.append((start, a[0], origin, b[1]))
+                start = None
+        # (the first two: an opening and a closing, a lift's way and back)
+        travels = travels[:2]
+        for k, (t0, t1, p0, p1) in enumerate(travels):
+            # (from the last line at rest: a finer step sees the start
+            # sooner, within the tick it falls in; shown, not judged. The
+            # time from the half way, found linearly between lines, to the
+            # arrival is judged)
+            q[f"{name}: travel {k} {p0:g}->{p1:g} (sub-tick)"] = t1 - t0
+            way = [s for s in series if t0 <= s[0] <= t1]
+            half = next(((a[0] + (b[0] - a[0]) * (0.5 - a[1]) / (b[1] - a[1])) for a, b in zip(way, way[1:])
+                         if (a[1] - 0.5) * (b[1] - 0.5) <= 0 and a[1] != b[1]), None)
+            q[f"{name}: travel {k} half way to arrival (ticks)"] = None if half is None else t1 - half
+        enodes = [s for s in series if s[3] is not None]
+        if enodes and travels:
+            t0, t1 = travels[0][0], travels[0][1]
+            riding = [(s[0], player_at[s[0]] - s[3][2]) for s in enodes
+                      if t0 + 5 <= s[0] <= t1 - 5 and s[0] in player_at]
+            if riding:
+                values = [r for _, r in riding]
+                mean = sum(values) / len(values)
+                q[f"{name}: rider above node, mean"] = mean
+                q[f"{name}: rider above node, spread (sub-tick)"] = (sum((v - mean) ** 2 for v in values) / len(values)) ** 0.5
+                q[f"{name}: rider above node, largest step change (sub-tick)"] = max(abs(b - a) for a, b in zip(values, values[1:]))
+            after = [z for t, z in player if t1 + 30 <= t <= t1 + 60]
+            if after:
+                q[f"{name}: rider rest z"] = after[-1]
+    return q
+
+
 def table(args):
     names = None
     columns = []
@@ -364,6 +444,11 @@ def table(args):
     for path in args.traces:
         if args.mode == "item":
             q = item_quantities(path, args.start, args.end)
+            names = names or list(q)
+            columns.append(q)
+            continue
+        if args.mode == "device":
+            q = device_quantities(path, args.start)
             names = names or list(q)
             columns.append(q)
             continue
@@ -390,7 +475,8 @@ def table(args):
             deviation = 0.0 if abs(base) < 1e-9 else 100.0 * (value - base) / abs(base)
             # (a sub-tick time is the finer step's own: shown, not judged;
             # a place in the proj table is judged by its distance, 5 cm)
-            place = args.mode in ("proj", "item") and name.endswith((" x", " y", " z"))
+            place = (args.mode in ("proj", "item") and name.endswith((" x", " y", " z"))) or \
+                (args.mode == "device" and name.endswith(("rest z", "mean")))
             tolerance = None if "sub-tick" in name or "bounces" in name else 2.0 if "apex" in name else args.tolerance
             if place:
                 off_cm = (value - base) * 30.48
@@ -437,6 +523,11 @@ def main():
     p.add_argument("--tolerance", type=float, default=2.0)
     p.add_argument("--start", type=float, default=100.0)
     p.add_argument("--end", type=float, default=185.0)
+    p.set_defaults(run=table)
+    p = sub.add_parser("device")
+    p.add_argument("traces", nargs="+")
+    p.add_argument("--tolerance", type=float, default=2.0)
+    p.add_argument("--start", type=float, default=0.0)
     p.set_defaults(run=table)
     p = sub.add_parser("ledge")
     p.add_argument("traces", nargs="+")

@@ -276,7 +276,8 @@ fn effect(host: &dyn DeviceHost, device: &mut DeviceState, effect_index: i32) {
     host.call(device, &call);
 }
 
-/// `device_update`: whether the device's power or position moved.
+/// `device_update`: whether the device's power or position moved. (Delta
+/// time's devices system runs it on the tick alone: the game's devices.c.)
 pub fn device_update(inputs: &DeviceInputs, definition: &DeviceDefinition, host: &dyn DeviceHost, device: &mut DeviceState) -> bool {
     let mut changed = false;
 
@@ -361,14 +362,23 @@ pub fn device_update(inputs: &DeviceInputs, definition: &DeviceDefinition, host:
     changed
 }
 
-/// `machine_update`.
-pub fn machine_update(inputs: &DeviceInputs, definition: &DeviceDefinition, host: &dyn DeviceHost, machine: &mut DeviceState) {
+/// `machine_update`. In a step of `movement` (delta time, as
+/// [`device_update`]): a platform's turn by the step's share, a door's look
+/// for who comes near and its count on the tick alone.
+pub fn machine_update(
+    inputs: &DeviceInputs,
+    definition: &DeviceDefinition,
+    host: &dyn DeviceHost,
+    machine: &mut DeviceState,
+    movement: crate::step::Movement,
+) {
     let Some(machine_definition) = &definition.machine else { return };
     let machine_index = machine.object_index as i32;
 
     if machine_definition.kind == MACHINE_TYPE_PLATFORM {
-        machine.position += (1.0 - machine.power) * definition.maximum_depowered_position_velocity
-            + machine.power * definition.maximum_powered_position_velocity;
+        machine.position += ((1.0 - machine.power) * definition.maximum_depowered_position_velocity
+            + machine.power * definition.maximum_powered_position_velocity)
+            * movement.scale;
         if machine.position >= 1.0 {
             machine.position -= 1.0;
         }
@@ -386,7 +396,8 @@ pub fn machine_update(inputs: &DeviceInputs, definition: &DeviceDefinition, host
         }
     }
 
-    if machine.machine_flags & MACHINE_DOES_NOT_OPERATE_AUTOMATICALLY == 0
+    if movement.whole
+        && machine.machine_flags & MACHINE_DOES_NOT_OPERATE_AUTOMATICALLY == 0
         && machine_definition.kind == MACHINE_TYPE_DOOR
         && (inputs.game_time.wrapping_add(machine_index) & 3) == 0
     {
@@ -439,7 +450,9 @@ pub fn machine_update(inputs: &DeviceInputs, definition: &DeviceDefinition, host
     }
 
     if machine_definition.kind == MACHINE_TYPE_DOOR {
-        if machine.position == 1.0 {
+        // (the count on the tick)
+        if machine.position == 1.0 && !movement.whole {
+        } else if machine.position == 1.0 {
             machine.door_open_ticks += 1;
             if machine.door_open_ticks > machine_definition.door_open_ticks && machine.position_group_index as i32 != NONE {
                 let call = DeviceCall {

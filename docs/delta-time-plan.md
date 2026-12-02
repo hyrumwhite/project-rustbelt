@@ -217,7 +217,8 @@ also compared with the old path's, which must match exactly.
 | `projectiles`: flight, guidance, bounce | continuous | 2 | the same |
 | `items`: weapons, equipment and garbage in free motion | continuous | 2 | the same |
 | `bipeds`: other bipeds on foot (AI, bodies) | continuous | 2 | the same |
-| devices, vehicles, other falling objects | boundary | 2, not started | |
+| `devices`: machines' positions, lift riders | continuous | 2 | the same |
+| vehicles | boundary | 2, not started | |
 
 ## Results
 
@@ -346,3 +347,28 @@ Open:
   (knockback -1.9% at 120/144); for Phase 4's fractional timers.
 - With `player` continuous the random sequence at 144 leaves the 30 Hz one at
   tick 34 on bloodgulch (rifle spread differs); cause not found.
+
+### Phase 2, devices and the leftovers (1 December 2026)
+
+- **Devices** (`devices`, in the defaults). The tick runs whole from the
+  state the last tick left (`device_tick_begin`/`_end`), so starts, stops,
+  delays and power are the 30 Hz path exactly; between ticks
+  `device_movement_step` works out the next tick's ramp ahead on copies and
+  places the device at the tick's place plus that motion by the phase. Lift
+  riders are carried by the node's motion scaled by the step's share. Door
+  (b40): open and close times equal at every rate. Lift (b40, the player
+  riding 16 units): travel within 0.5%, the rider's height above the floor
+  steady to 3 mm. Fixed 30 identical to old (1000 and 1600 ticks), the checks
+  agree at 60 and 144, Rust-only at 144 identical. No scenario for platforms
+  or looping devices; riders were past the check's buffer in check mode.
+- **The player takes the bipeds' lag rule** (`HALO_DELTA_TIME_PLAYER_LAG_ALL=1`
+  the old) and the fresh-object rule; tables as before.
+- **The random sequence at tick 34: found.** A turn animation's per-frame yaw
+  was applied whole on every step between ticks, so a standing turn spun 4.8
+  times too fast at 144 and the turn animations alternated, each drawing a
+  permutation. The yaw is scaled by `s` now (AI bipeds turned too fast before
+  too). Rule: an animation frame's root motion is scaled by `s` between ticks.
+- **Other falling objects:** there is no other path (garbage is `items`,
+  bodies `bipeds`, wrecks vehicles; scenery only animates).
+- Ledge fall time stays +1.7% to +1.9% and the frag knockback -1.9%, as
+  recorded. `ai.sh` was not rerun after the yaw fix. No viewer runs.

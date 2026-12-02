@@ -169,6 +169,18 @@ void device_preprocess_node_orientations(
 	struct real_orientation *node_orientations);
 boolean device_update(
 	long device_index);
+/* port: delta time (port/linux/game/delta_time.h): a device's movement in a
+step between ticks (its position's ramp, a machine's), and its pose made
+again (devices.c) */
+void device_movement_step(
+	long device_index);
+/* port: (delta time) an elevator's carried motion's share: this step's size
+over the machine's last one (1 outside delta time); device_step_done notes
+the step a machine's update took */
+real device_step_ratio(
+	long device_index);
+void device_step_done(
+	long device_index);
 
 extern struct data_array *device_groups_data;
 

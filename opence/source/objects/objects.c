@@ -3982,6 +3982,20 @@ void object_compute_node_matrices_recursive(
 	return;
 }
 
+/* port: delta time (port/linux/game/delta_time.h): an object whose pose
+moves between ticks (a device's, devices.c's device_movement_step) has its
+node matrices, and its children's, made again as its update makes them */
+void object_movement_nodes(
+	long object_index)
+{
+	struct object_datum *object = object_get(object_index);
+
+	if (TEST_FLAG(object->object.flags, _object_do_not_recompute_node_matrices_bit))
+		return;
+	object_compute_node_matrices_recursive(object_index);
+	object_postprocess_node_matrices(object_index);
+}
+
 long object_new_from_scenario(
 	struct scenario_object_datum *scenario_object,
 	struct tag_block *palette)

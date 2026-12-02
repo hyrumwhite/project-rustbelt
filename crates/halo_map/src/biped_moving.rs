@@ -678,6 +678,11 @@ pub fn biped_update_moving(
             physics.movement_desired[2] *= movement_scale;
 
             if !(dyaw.abs() < EPSILON) {
+                // (the frame's turn is a tick's: a step's share of it, as the
+                // game's bipeds.c; the frame stands between ticks)
+                if movement.scale != 1.0 {
+                    dyaw *= movement.scale;
+                }
                 let sine_value = sin(dyaw);
                 let cosine_value = cos(dyaw);
                 let mut rotated_forward = rotate_vector_about_axis(state.forward, state.up, sine_value, cosine_value);

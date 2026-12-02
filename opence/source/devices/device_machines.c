@@ -35,6 +35,7 @@ symbols in this file:
 #include "units/bipeds.h"
 #include "units/unit_definitions.h"
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
 
 /* ---------- constants */
 
@@ -200,13 +201,16 @@ static boolean machine_update_internal(
 	long object_indices[16];
 	long elevator_object_indices[2048];
 	struct machine_datum *machine = machine_get(machine_index);
+	/* port: delta time's step (devices.c's device_update) */
+	struct delta_time_movement movement = delta_time_movement_get();
 
 	definition = machine_definition_get(machine->definition_index);
 	if (definition->machine.type == _machine_type_platform)
 	{
+		/* port: (the step's share: delta time) */
 		machine->device.position +=
-			(1.0f - machine->device.power) * definition->device.runtime_maximum_depowered_position_velocity +
-			machine->device.power * definition->device.runtime_maximum_powered_position_velocity;
+			((1.0f - machine->device.power) * definition->device.runtime_maximum_depowered_position_velocity +
+			machine->device.power * definition->device.runtime_maximum_powered_position_velocity) * movement.scale;
 		if (machine->device.position >= 1.0f)
 		{
 			machine->device.position -= 1.0f;
@@ -225,7 +229,9 @@ static boolean machine_update_internal(
 		}
 	}
 
-	if (!TEST_FLAG(machine->machine.flags, _machine_does_not_operate_automatically_bit) &&
+	/* port: (who comes near looked at on the tick: delta time) */
+	if (movement.whole &&
+		!TEST_FLAG(machine->machine.flags, _machine_does_not_operate_automatically_bit) &&
 		definition->machine.type == _machine_type_door &&
 		((game_time_get() + machine_index) & 3) == 0)
 	{
@@ -297,7 +303,11 @@ static boolean machine_update_internal(
 
 	if (definition->machine.type == _machine_type_door)
 	{
-		if (machine->device.position == 1.0f)
+		/* port: (the count on the tick: delta time) */
+		if (machine->device.position == 1.0f && !movement.whole)
+		{
+		}
+		else if (machine->device.position == 1.0f)
 		{
 			machine->machine.door_open_ticks++;
 			if (machine->machine.door_open_ticks > definition->machine.runtime_door_open_ticks &&
@@ -373,7 +383,7 @@ static boolean machine_update_internal(
 
 /* ---------- port: machine updates' Rust port (halo_sim.c) */
 
-boolean machine_update(
+boolean machine_update_dispatch(
 	long machine_index)
 {
 	boolean changed;
@@ -385,5 +395,25 @@ boolean machine_update(
 	changed = machine_update_internal(machine_index);
 	halo_sim_device_update_check(machine_index, 1, changed);
 
+	return changed;
+}
+
+/* port: delta time: a machine moving every step runs its tick whole, from
+the tick's place (devices.c's device_update), and notes its place after */
+void device_tick_end(long device_index);
+
+boolean machine_update(
+	long machine_index)
+{
+	struct delta_time_movement saved;
+	boolean changed;
+
+	if (!object_moves_continuously(machine_index))
+		return machine_update_dispatch(machine_index);
+	saved = delta_time_movement_set(1.0f, 1);
+	changed = machine_update_dispatch(machine_index);
+	device_step_done(machine_index);
+	delta_time_movement_restore(saved);
+	device_tick_end(machine_index);
 	return changed;
 }

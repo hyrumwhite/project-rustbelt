@@ -228,7 +228,7 @@ fn run(call: &mut DeviceCallC, check: bool) -> i32 {
         let (events, bipeds) = unsafe { (slice(call.events, call.event_count), slice(call.bipeds, call.biped_count)) };
         let checker = CheckHost { events, bipeds, next: Cell::new(0), difference: Cell::new(None) };
         changed = if machine {
-            machine_update(&inputs, &definition, &checker, &mut state);
+            machine_update(&inputs, &definition, &checker, &mut state, crate::game_tick::current_step().movement);
             true
         } else {
             device_update(&inputs, &definition, &checker, &mut state)
@@ -241,7 +241,7 @@ fn run(call: &mut DeviceCallC, check: bool) -> i32 {
         let structure = if machine { crate::structure(call.structure_bsp_index, call.breakable_surfaces) } else { None };
         let live = LiveHost { host, structure };
         changed = if machine {
-            machine_update(&inputs, &definition, &live, &mut state);
+            machine_update(&inputs, &definition, &live, &mut state, crate::game_tick::current_step().movement);
             true
         } else {
             device_update(&inputs, &definition, &live, &mut state)

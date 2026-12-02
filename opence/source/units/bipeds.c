@@ -301,6 +301,27 @@ it; the ticks' lag added to it moved an AI biped a quarter further over the
 tick it started or stopped in (TRUE: the player's rule, unchanged) */
 static boolean biped_movement_lag_all = TRUE;
 
+/* port: (delta time) the lag rule a continuous biped moves by: the bipeds
+system's for every biped, a player's too (Phase 2: a player's start and
+stop moved by the ticks' lag in full as well; within 0.3% either way, the
+bipeds' the one rule); HALO_DELTA_TIME_PLAYER_LAG_ALL=1 gives a player's
+biped the player system's old rule (every change lagged) */
+static boolean biped_movement_lag_rule(
+	boolean player)
+{
+	static int read = FALSE;
+	static boolean player_lag_all = FALSE;
+
+	if (!read)
+	{
+		char const *value = getenv("HALO_DELTA_TIME_PLAYER_LAG_ALL");
+
+		read = TRUE;
+		player_lag_all = value && value[0] == '1';
+	}
+	return player && player_lag_all;
+}
+
 /* port: port/linux/game/network_objects.c's (a client deletes the host's
 objects on the host's word alone) */
 boolean network_objects_may_delete(long object_index);
@@ -3849,8 +3870,16 @@ static void biped_update_moving(
 			if (!(fabs(dyaw) < _real_epsilon))
 			{
 				real_vector3d rotated_forward;
-				real sine_value = (real)sin(dyaw);
-				real cosine_value = (real)cos(dyaw);
+				real sine_value;
+				real cosine_value;
+
+				/* port: the frame's turn is a tick's: a step's share of it
+				(delta time; the frame stands between ticks, so the steps of
+				a tick turn it once in all) */
+				if (biped_movement_scale != 1.0f)
+					dyaw *= biped_movement_scale;
+				sine_value = (real)sin(dyaw);
+				cosine_value = (real)cos(dyaw);
 
 				rotated_forward = biped->object.forward;
 				rotate_vector_about_axis(
@@ -4306,10 +4335,11 @@ boolean biped_update(
 	bipeds system) a whole tick in the tick that made it or let it go */
 	if (biped_moves_continuously(biped_index))
 	{
-		biped_movement_scale = biped->unit.player_index != NONE ?
-			game_time_step_scale() : delta_time_object_tick_movement(biped_index).scale;
+		/* (a player's too: one made in the tick, as at a spawn, or let go
+		by a vehicle, moves its whole tick in it, as the old tick does) */
+		biped_movement_scale = delta_time_object_tick_movement(biped_index).scale;
 		biped_movement_whole = TRUE;
-		biped_movement_lag_all = biped->unit.player_index != NONE;
+		biped_movement_lag_all = biped_movement_lag_rule(biped->unit.player_index != NONE);
 	}
 
 	profile_enter(biped_update_section);
@@ -4641,7 +4671,7 @@ void biped_movement_step(
 		return;
 	biped_movement_scale = game_time_step_scale();
 	biped_movement_whole = FALSE;
-	biped_movement_lag_all = biped->unit.player_index != NONE;
+	biped_movement_lag_all = biped_movement_lag_rule(biped->unit.player_index != NONE);
 	animation.state_desired = _unit_state_idle;
 	animation.crouching = TEST_FLAG(biped->unit.control_flags, _unit_control_crouch_modifier_bit);
 	if (halo_sim_mode(_halo_sim_biped_moving) == _halo_sim_mode_c)

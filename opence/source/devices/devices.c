@@ -101,6 +101,8 @@ symbols in this file:
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
 #include "game/game_allegiance.h"
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
+#include "game/game.h" /* port: (delta time: game_time_step_scale) */
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
 
 /* ---------- constants */
 
@@ -1181,7 +1183,7 @@ static void device_group_delete(
 
 /* ---------- port: device updates' Rust port (halo_sim.c) */
 
-boolean device_update(
+static boolean device_update_dispatch(
 	long device_index)
 {
 	boolean changed;
@@ -1194,6 +1196,207 @@ boolean device_update(
 	halo_sim_device_update_check(device_index, 0, changed);
 
 	return changed;
+}
+
+/* delta time (port/linux/game/delta_time.h): with the devices system
+continuous a device's position moves every step: between ticks it goes the
+way of its next tick's ramp, the ramp's own (accelerate_to_position, from the
+tick's position and velocity toward the group's value) found ahead and taken
+by the step's share of the tick (device_movement_step), and the tick's update
+starts again from the tick's place and runs whole, as the old game's: its
+place at every tick is the old game's, its stops and starts, the delay's and
+a door's counts, a door's look for who comes near, the power's ramp and the
+effects on the tick alone. Between ticks an elevator carries what rides it
+and a platform turns by the step's share (machine_update, device_machines.c),
+and the pose is made again; the device is drawn from it (render_
+interpolation.c). A ramp the tick changes (a door that a biped near it opens)
+starts on the tick, as in the old game. */
+
+/* the tick's place and velocity of each device, by absolute index (valid:
+noted at a tick) */
+static struct
+{
+	boolean valid;
+	real position;
+	real velocity;
+} device_tick_state[MAXIMUM_OBJECTS_PER_MAP];
+
+/* a continuous device's update in the tick: from the tick's place */
+void device_tick_begin(
+	long device_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(device_index);
+	struct device_datum *device = device_get(device_index);
+
+	if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP && device_tick_state[absolute_index].valid)
+	{
+		device->device.position = device_tick_state[absolute_index].position;
+		device->device.position_velocity = device_tick_state[absolute_index].velocity;
+	}
+}
+
+/* and its place noted after it */
+void device_tick_end(
+	long device_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(device_index);
+	struct device_datum *device = device_get(device_index);
+
+	if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP)
+	{
+		device_tick_state[absolute_index].valid = TRUE;
+		device_tick_state[absolute_index].position = device->device.position;
+		device_tick_state[absolute_index].velocity = device->device.position_velocity;
+	}
+}
+
+boolean device_update(
+	long device_index)
+{
+	struct delta_time_movement saved;
+	boolean changed;
+
+	if (!object_moves_continuously(device_index))
+		return device_update_dispatch(device_index);
+	device_tick_begin(device_index);
+	saved = delta_time_movement_set(1.0f, 1);
+	changed = device_update_dispatch(device_index);
+	delta_time_movement_restore(saved);
+	/* (a machine's after its own part: machine_update) */
+	if (object_get(device_index)->object.type != _object_type_machine)
+		device_tick_end(device_index);
+	return changed;
+}
+
+/* port: (machine_update's, device_machines.c) */
+boolean machine_update_dispatch(long machine_index);
+
+/* port: (objects.c's: the pose made again between ticks) */
+void object_movement_nodes(long object_index);
+
+/* port: (delta time) each machine's last step's size (0: none yet, a whole
+tick) and its position before and after that step, by absolute index: an
+elevator's carrying (device_call) */
+static struct
+{
+	real scale;
+	real before;
+	real after;
+} device_step_last[MAXIMUM_OBJECTS_PER_MAP];
+
+/* the share of the elevator node's motion over a machine's last step that
+its motion over this one is (an elevator carries what rides it by the
+former): its position's move this step over its move in the last, the node
+following the position; 1 when this step and the last are whole ticks (the
+old game), or outside delta time */
+real device_step_ratio(
+	long device_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(device_index);
+	real scale = delta_time_movement_get().scale;
+	real last;
+	real moved_last;
+
+	if (absolute_index < 0 || absolute_index >= MAXIMUM_OBJECTS_PER_MAP || !object_moves_continuously(device_index))
+		return 1.0f;
+	last = device_step_last[absolute_index].scale > 0.0f ? device_step_last[absolute_index].scale : 1.0f;
+	if (scale == 1.0f && last == 1.0f)
+		return 1.0f;
+	moved_last = device_step_last[absolute_index].after - device_step_last[absolute_index].before;
+	if (moved_last == 0.0f)
+		return scale / last;
+	return (device_get(device_index)->device.position - device_step_last[absolute_index].after) / moved_last;
+}
+
+void device_step_done(
+	long device_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(device_index);
+
+	if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP)
+	{
+		device_step_last[absolute_index].scale = delta_time_movement_get().scale;
+		device_step_last[absolute_index].before = device_step_last[absolute_index].after;
+		device_step_last[absolute_index].after = device_get(device_index)->device.position;
+	}
+}
+
+/* a step between ticks (delta_time.c's delta_time_objects_step): the
+device's movement alone (above), its pose made again if it moved */
+void device_movement_step(
+	long device_index)
+{
+	struct device_datum *device;
+	struct delta_time_movement saved;
+	real old_position;
+	real old_power;
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(device_index);
+
+	if (!object_moves_continuously(device_index))
+		return;
+	device = device_get(device_index);
+	old_position = device->device.position;
+	old_power = device->device.power;
+	/* (the way of the next tick's ramp, from the tick's place: above) */
+	if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP && device_tick_state[absolute_index].valid &&
+		device->device.position_group_index != NONE)
+	{
+		struct device_definition *definition = device_definition_get(device->definition_index);
+		struct device_group_datum *group = datum_get(device_groups_data, device->device.position_group_index);
+		real position = device_tick_state[absolute_index].position;
+		real velocity = device_tick_state[absolute_index].velocity;
+		real next = position;
+
+		if ((group->actual_value != position || velocity != 0.0f) &&
+			!(!(device->device.delay_ticks >= definition->device.runtime_delay_ticks) &&
+			position == 0.0f && !(group->actual_value < position)))
+		{
+			real maximum_acceleration =
+				(1.0f - device->device.power) * definition->device.runtime_maximum_depowered_position_acceleration +
+				device->device.power * definition->device.runtime_maximum_powered_position_acceleration;
+			real maximum_velocity =
+				(1.0f - device->device.power) * definition->device.runtime_maximum_depowered_position_velocity +
+				device->device.power * definition->device.runtime_maximum_powered_position_velocity;
+
+			if (fabs(velocity) > maximum_velocity)
+				velocity = velocity > 0.0f ? maximum_velocity : -maximum_velocity;
+			accelerate_to_position(&next, &velocity, group->actual_value, maximum_acceleration, maximum_velocity,
+				0.0f, 1.0f, TEST_FLAG(definition->device.flags, _device_position_loops_bit));
+		}
+		/* (a ramp at rest leaves the place as it stands: a platform's turn,
+		machine_update's; a looping one's way the short way round) */
+		if (next != position)
+		{
+			real way = next - position;
+
+			if (TEST_FLAG(definition->device.flags, _device_position_loops_bit))
+			{
+				if (way > 0.5f)
+					way -= 1.0f;
+				else if (way < -0.5f)
+					way += 1.0f;
+			}
+			position += way * game_time_step_phase();
+			if (TEST_FLAG(definition->device.flags, _device_position_loops_bit))
+			{
+				if (position < 0.0f)
+					position += 1.0f;
+				else if (position >= 1.0f)
+					position -= 1.0f;
+			}
+			device->device.position = position;
+		}
+	}
+	saved = delta_time_movement_set(game_time_step_scale(), 0);
+	if (object_get(device_index)->object.type == _object_type_machine)
+	{
+		machine_update_dispatch(device_index);
+		device_step_done(device_index);
+	}
+	delta_time_movement_restore(saved);
+	device = device_get(device_index);
+	if (device->device.position != old_position || device->device.power != old_power)
+		object_movement_nodes(device_index);
 }
 
 /* a device's update's calls of the rest of the game, the game's and the
@@ -1239,6 +1442,23 @@ long device_call(
 			real_point3d position;
 
 			set_real_point3d(&position, f[0], f[1], f[2]);
+			/* port: (delta time) an elevator carries what rides it by its
+			node's motion over its last step, which a step of another size
+			than that one (the step cut at a tick, the one after) takes its
+			share of: the motion over this step */
+			if (object_index != device_index)
+			{
+				real ratio = device_step_ratio(device_index);
+
+				if (ratio != 1.0f)
+				{
+					struct object_datum *rider = object_get(object_index);
+
+					position.x = rider->object.position.x + (position.x - rider->object.position.x) * ratio;
+					position.y = rider->object.position.y + (position.y - rider->object.position.y) * ratio;
+					position.z = rider->object.position.z + (position.z - rider->object.position.z) * ratio;
+				}
+			}
 			object_translate(object_index, &position, NULL);
 		}
 		break;

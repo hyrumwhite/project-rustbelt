@@ -58,8 +58,15 @@ end, at the point hit):
     scripts/delta/item.sh <rate> <label>   # bloodgulch: the player killed at KILL (100): its weapon and grenades drop
     scripts/delta/ai.sh <rate> <label>     # a campaign level's AI left alive (AI_MAP=b30 TELEPORT= TICKS=1100: the beach)
 
-`compare.py proj` (`--distance` for the shot's time to a distance) and
-`compare.py item` read them. A level whose player dies reverts about 92
+    scripts/delta/lift.sh <rate> <label>   # b40: the player on lift d (BSP 11 loaded at 1290, moved at 1300), the lift sent down at 1360
+    scripts/delta/door.sh <rate> <label>   # b40 as it plays: an outer door opens at about 657 and closes about 160 ticks later
+
+(both trace bipeds and machines, `HALO_DELTA_TIME_TRACE_TYPES=81`: a
+device's `device=<position>,<velocity> power=`, a machine's `elev=` (its
+elevator node as last carried) and `enode=` (the node as it stands)).
+`compare.py proj` (`--distance` for the shot's time to a distance),
+`compare.py item` and `compare.py device` (`--start 1300` for the lift: the
+machines that move after it) read them. A level whose player dies reverts about 92
 ticks later: keep `TICKS` under it. The AI's paths are its decisions', which
 part at any difference in where a biped stands: ai.sh is read for walk speeds
 and the move over each tick against the velocity, not for where each one
@@ -72,6 +79,7 @@ ends.
     python scripts/delta/compare.py table <30 Hz> <60> <120> <144>    # player.sh's quantities by rate
     python scripts/delta/compare.py proj <30 Hz> <60> ...             # proj.sh's (places judged by 5 cm)
     python scripts/delta/compare.py item <30 Hz> <60> ...             # item.sh's
+    python scripts/delta/compare.py device <30 Hz> <60> ... [--start T] # lift.sh's and door.sh's (each moving machine's travels; a lift's rider)
 
 ## Checks
 

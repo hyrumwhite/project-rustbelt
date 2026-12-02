@@ -45,6 +45,10 @@ enum game_time_system
 	movement every step (bipeds.c's biped_movement_step), the AI's decisions
 	on the tick */
 	_game_time_system_bipeds,
+	/* devices (machines, controls, light fixtures): their position's ramp
+	every step, a machine's pose made again and an elevator's riders carried
+	(devices.c's device_movement_step), the counts and the power on the tick */
+	_game_time_system_devices,
 
 	NUMBER_OF_GAME_TIME_SYSTEMS
 };

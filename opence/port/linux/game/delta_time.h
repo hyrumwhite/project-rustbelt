@@ -49,6 +49,12 @@ enum game_time_system
 	every step, a machine's pose made again and an elevator's riders carried
 	(devices.c's device_movement_step), the counts and the power on the tick */
 	_game_time_system_devices,
+	/* vehicles not inside another object: the tick runs whole from the
+	tick's state, as the old game's; between ticks the next tick is worked
+	out ahead on the vehicle with the input as it stands (the datum put back
+	after, delta_time_object_ahead) and the vehicle placed between the two
+	poses by the phase (vehicles.c's vehicle_movement_step) */
+	_game_time_system_vehicles,
 
 	NUMBER_OF_GAME_TIME_SYSTEMS
 };
@@ -108,6 +114,19 @@ int delta_time_object_stalled(long object_index, int clear);
 /* game.c's game_step, a step between ticks: every continuous object's
 movement alone (the player's bipeds are moved before it) */
 void delta_time_objects_step(void);
+/* game.c's game_step, around the tick of a step that crosses one: each
+continuous object that a step placed between ticks is put back where the
+last tick left it (before), and where the tick leaves it is noted (after):
+the vehicles' (vehicles.c's vehicle_tick_begin, vehicle_tick_end) */
+void delta_time_objects_tick_begin(void);
+void delta_time_objects_tick_end(void);
+/* the object whose next tick is being worked out ahead (NONE: none): its
+moves leave the map's clusters alone (objects.c), and what its update would
+do to the rest of the world (effects, sounds, damage, collisions with
+others, the bridge's recording) is left out; set returns what it replaces */
+long delta_time_object_ahead_set(long object_index);
+int delta_time_object_ahead(long object_index);
+int delta_time_any_object_ahead(void);
 
 /* k^s, exactly k when s == 1 (a branch, not a power): a per-tick damping
 factor applied over a step of s ticks. One implementation: crates/halo_map's

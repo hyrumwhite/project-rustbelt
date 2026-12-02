@@ -20,6 +20,8 @@ test's docs/delta-time-plan.md). The stepping itself is game_time.c's.
 #include "devices/devices.h"
 #include "devices/device_machines.h"
 #include "devices/device_definitions.h"
+#include "units/vehicle_datum.h"
+#include "units/vehicles.h"
 #include "delta_time.h"
 
 #include <stdio.h>
@@ -43,6 +45,7 @@ static char const *const delta_time_system_names[NUMBER_OF_GAME_TIME_SYSTEMS + 1
 	"items",
 	"bipeds",
 	"devices",
+	"vehicles",
 	NULL
 };
 
@@ -55,6 +58,7 @@ static unsigned char const delta_time_system_moved[NUMBER_OF_GAME_TIME_SYSTEMS +
 	1, /* items */
 	1, /* bipeds */
 	1, /* devices */
+	1, /* vehicles */
 	0
 };
 
@@ -232,6 +236,11 @@ short object_continuous_system(
 	case _object_type_control:
 	case _object_type_light_fixture:
 		return _game_time_system_devices;
+
+	case _object_type_vehicle:
+		if (object->object.parent_object_index != NONE)
+			return NONE;
+		return _game_time_system_vehicles;
 	}
 	return NONE;
 }
@@ -379,9 +388,72 @@ void delta_time_objects_step(
 		case _game_time_system_devices:
 			device_movement_step(object_index);
 			break;
+
+		case _game_time_system_vehicles:
+			vehicle_movement_step(object_index);
+			break;
 		}
 	}
 	*get_global_random_seed_address() = seed;
+}
+
+/* the continuous vehicles (delta_time.h), each by `f` */
+static void delta_time_vehicles_each(
+	void (*f)(long vehicle_index))
+{
+	short index;
+
+	if (!game_time_system_continuous(_game_time_system_vehicles))
+		return;
+	for (index = 0; index < object_header_data->count; index++)
+	{
+		struct object_header_datum *header = (struct object_header_datum *)object_header_data->data + index;
+		long object_index;
+
+		if (!header->identifier || header->type != _object_type_vehicle ||
+			TEST_FLAG(header->flags, _object_header_being_deleted_bit))
+		{
+			continue;
+		}
+		object_index = DATUM_INDEX_NEW(index, header->identifier);
+		if (object_moves_continuously(object_index))
+			f(object_index);
+	}
+}
+
+void delta_time_objects_tick_begin(
+	void)
+{
+	delta_time_vehicles_each(vehicle_tick_begin);
+}
+
+void delta_time_objects_tick_end(
+	void)
+{
+	delta_time_vehicles_each(vehicle_tick_end);
+}
+
+static long delta_time_ahead_index = NONE;
+
+long delta_time_object_ahead_set(
+	long object_index)
+{
+	long saved = delta_time_ahead_index;
+
+	delta_time_ahead_index = object_index;
+	return saved;
+}
+
+int delta_time_object_ahead(
+	long object_index)
+{
+	return delta_time_ahead_index != NONE && delta_time_ahead_index == object_index;
+}
+
+int delta_time_any_object_ahead(
+	void)
+{
+	return delta_time_ahead_index != NONE;
 }
 
 /* ---------- the step helpers */
@@ -657,9 +729,26 @@ void delta_time_trace_step(
 				continue;
 			/* (a device's position and power, a machine's elevator node as
 			last carried: the devices system's measures) */
-			char extra[160];
+			char extra[512];
 
 			extra[0] = 0;
+			/* (a vehicle's speed, slide, turn, its control's throttle and
+			facing, its up and spin: the vehicles system's measures) */
+			if (object->object.type == _object_type_vehicle)
+			{
+				struct vehicle_datum *vehicle = vehicle_datum_get(iterator.index);
+
+				sprintf(extra, " veh=%.9g,%.9g,%.9g thr=%.9g,%.9g face=%.9g,%.9g,%.9g fwd=%.9g,%.9g,%.9g up=%.9g,%.9g,%.9g"
+					" spin=%.9g,%.9g,%.9g air=%d",
+					vehicle->vehicle.speed, vehicle->vehicle.slide, vehicle->vehicle.turn,
+					vehicle->unit.throttle.i, vehicle->unit.throttle.j,
+					vehicle->unit.desired_facing_vector.i, vehicle->unit.desired_facing_vector.j,
+					vehicle->unit.desired_facing_vector.k,
+					object->object.forward.i, object->object.forward.j, object->object.forward.k,
+					object->object.up.i, object->object.up.j, object->object.up.k,
+					object->object.angular_velocity.i, object->object.angular_velocity.j, object->object.angular_velocity.k,
+					(int)vehicle->vehicle.airborne_ticks);
+			}
 			if (object->object.type == _object_type_machine || object->object.type == _object_type_control ||
 				object->object.type == _object_type_light_fixture)
 			{

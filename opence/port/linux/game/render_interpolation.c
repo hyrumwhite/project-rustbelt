@@ -602,13 +602,15 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 	if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
 		return NULL;
 	record = &interpolated_objects[absolute_index];
-	/* (delta time's continuous devices, and what is attached to one: their
-	poses are made every step they move (devices.c's device_movement_step),
-	so drawn as they stand) */
+	/* (delta time's continuous devices and vehicles, and what is attached to
+	one: their poses are made every step they move (devices.c's
+	device_movement_step, vehicles.c's vehicle_movement_step), so drawn as
+	they stand) */
 	{
 		long root_index = object_get_ultimate_parent(object_index);
 
-		if (root_index != NONE && object_continuous_system(root_index) == _game_time_system_devices &&
+		if (root_index != NONE && (object_continuous_system(root_index) == _game_time_system_devices ||
+			object_continuous_system(root_index) == _game_time_system_vehicles) &&
 			object_moves_continuously(root_index))
 		{
 			return NULL;
@@ -1030,6 +1032,22 @@ static struct observer_result const *render_interpolation_blended_camera(
 			camera->valid = FALSE;
 			camera_trace(local_player_index, "now", observer);
 			return observer;
+		}
+		/* (and in a continuous vehicle's seat, first person or the chase
+		camera: the vehicle is placed every step (vehicles.c's
+		vehicle_movement_step), and the observer follows it as it stands) */
+		if (unit_index != NONE && director_get_perspective(local_player_index) != _director_perspective_scripted)
+		{
+			long root_index = object_get_ultimate_parent(unit_index);
+
+			if (root_index != unit_index && root_index != NONE &&
+				object_continuous_system(root_index) == _game_time_system_vehicles &&
+				object_moves_continuously(root_index))
+			{
+				camera->valid = FALSE;
+				camera_trace(local_player_index, "now", observer);
+				return observer;
+			}
 		}
 	}
 	/* A scripted camera that moves with an object (a cinematic's camera

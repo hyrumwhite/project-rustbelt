@@ -276,6 +276,8 @@ struct vehicle_suspension
 #include "physics/powered_mass_point_datum.h"
 #include "bevy_bridge.h" /* port: port/linux/game/bevy_bridge.c */
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
+#include "game/game.h" /* port: (delta time: game_time_step_phase) */
 
 struct scenario_object_permutation;
 struct scenario_unit;
@@ -1226,6 +1228,9 @@ static real_vector3d *compute_acceleration(
 static void create_ghost_effect(
 	long vehicle_index)
 {
+	/* port: (none for a vehicle worked out ahead: delta time) */
+	if (delta_time_object_ahead(vehicle_index))
+		return;
 	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
 	struct vehicle_definition *definition = vehicle_specific_definition_get(
 		vehicle->definition_index);
@@ -1298,6 +1303,9 @@ static void create_ghost_effect(
 static void create_pelican_effect(
 	long vehicle_index)
 {
+	/* port: (none for a vehicle worked out ahead: delta time) */
+	if (delta_time_object_ahead(vehicle_index))
+		return;
 	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
 	struct vehicle_definition *definition = vehicle_specific_definition_get(
 		vehicle->definition_index);
@@ -1626,6 +1634,11 @@ static boolean update_suspension(
 	struct vehicle_definition *definition = vehicle_specific_definition_get(
 		vehicle->definition_index);
 
+	/* port: (not for a vehicle worked out ahead: its wheels drawn as the
+	tick has them; delta time) */
+	if (delta_time_object_ahead(vehicle_index))
+		return FALSE;
+
 	if (definition->unit.object.animation_graph.index!=NONE)
 	{
 		struct animation_graph *graph = animation_graph_definition_get(
@@ -1748,6 +1761,9 @@ static void create_crashing_effects(
 	real_vector3d const *previous_velocity,
 	struct mass_point_datum *mass_points)
 {
+	/* port: (none for a vehicle worked out ahead: delta time) */
+	if (delta_time_object_ahead(vehicle_index))
+		return;
 	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
 	struct vehicle_definition *definition = vehicle_specific_definition_get(
 		vehicle->definition_index);
@@ -1824,6 +1840,9 @@ static void create_slipping_effects(
 	struct powered_mass_point_datum *state,
 	struct mass_point_datum *mass_points)
 {
+	/* port: (none for a vehicle worked out ahead: delta time) */
+	if (delta_time_object_ahead(vehicle_index))
+		return;
 	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
 	struct vehicle_definition *definition = vehicle_specific_definition_get(
 		vehicle->definition_index);
@@ -2448,7 +2467,199 @@ body has the same padded size and 98 relocations. The remaining residual is
 instruction scheduling, branch layout, and relocation placement. Keep the
 file-static call topology intact while closing it. */
 
+/* port: delta time (port/linux/game/delta_time.h): with the vehicles
+system continuous a vehicle's tick runs whole from the tick's state, as the
+old game's: its pose, velocities and every count at each tick are the old
+game's. Between ticks the next tick is worked out ahead on the vehicle, with
+its driver's input as it stands (a player's; an AI's is the tick's), its map
+connection and the rest of the world left alone (delta_time_object_ahead:
+objects.c, physics.c, the effects and sounds here), its datum put back
+after; and the vehicle is placed between the tick's pose and that one by the
+phase (vehicle_movement_step), with its pose and what it carries made again,
+and drawn so (render_interpolation.c). Before the next tick it is put back
+at the tick's pose (vehicle_tick_begin). Its stability is the 30 Hz
+physics' exactly: the per-tick physics with a step of its own (option T)
+measured 2% to 3% off the 30 Hz path on bloodgulch's ground. */
+static struct
+{
+	long object_index;
+	/* (the game time after the tick it was noted in: a revert or a new map
+	sets the time elsewhere, and what was noted is forgotten) */
+	long time;
+	boolean displaced;
+	real_point3d position;
+	real_vector3d forward;
+	real_vector3d up;
+	struct location location;
+} vehicle_tick_poses[MAXIMUM_OBJECTS_PER_MAP];
+
+/* (objects.c's: the pose made again between ticks) */
+void object_movement_nodes(long object_index);
+
+static boolean vehicle_update_internal(
+	long vehicle_index);
+
+void vehicle_tick_end(
+	long vehicle_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index);
+	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
+
+	if (absolute_index<0 || absolute_index>=MAXIMUM_OBJECTS_PER_MAP)
+		return;
+	vehicle_tick_poses[absolute_index].object_index = vehicle_index;
+	vehicle_tick_poses[absolute_index].time = game_time_get() + 1;
+	vehicle_tick_poses[absolute_index].displaced = FALSE;
+	vehicle_tick_poses[absolute_index].position = vehicle->object.position;
+	vehicle_tick_poses[absolute_index].forward = vehicle->object.forward;
+	vehicle_tick_poses[absolute_index].up = vehicle->object.up;
+	vehicle_tick_poses[absolute_index].location = vehicle->object.location;
+}
+
+void vehicle_tick_begin(
+	long vehicle_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index);
+	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
+
+	if (absolute_index<0 || absolute_index>=MAXIMUM_OBJECTS_PER_MAP ||
+		vehicle_tick_poses[absolute_index].object_index!=vehicle_index ||
+		vehicle_tick_poses[absolute_index].time!=game_time_get() ||
+		!vehicle_tick_poses[absolute_index].displaced)
+	{
+		return;
+	}
+	/* (its map connection is the tick's: a step leaves it alone) */
+	vehicle->object.position = vehicle_tick_poses[absolute_index].position;
+	vehicle->object.forward = vehicle_tick_poses[absolute_index].forward;
+	vehicle->object.up = vehicle_tick_poses[absolute_index].up;
+	object_movement_nodes(vehicle_index);
+	vehicle_tick_poses[absolute_index].displaced = FALSE;
+}
+
+/* (a vehicle driven by a local player: its driver's throttle and facing
+as the input stands, as the next tick's action will give them, in the
+vehicle being worked out ahead) */
+struct player_control *player_control_get(short local_player_index);
+static void vehicle_ahead_input(
+	struct vehicle_datum *vehicle)
+{
+	struct unit_datum *driver;
+	struct player_datum *player;
+	struct player_control *control;
+	real_vector3d facing;
+
+	if (vehicle->unit.driver_object_index==NONE)
+		return;
+	driver = unit_get(vehicle->unit.driver_object_index);
+	if (driver->unit.player_index==NONE)
+		return;
+	player = player_get(driver->unit.player_index);
+	if (player->local_player_index==NONE || players_globals->input_disabled)
+		return;
+	control = player_control_get(player->local_player_index);
+	vehicle->unit.throttle.i = control->throttle.i;
+	vehicle->unit.throttle.j = control->throttle.j;
+	vehicle->unit.throttle.k = 0.0f;
+	player_aiming_vector_from_facing(driver->unit.player_index, &facing, &control->desired_angles);
+	if (normalize3d(&facing)!=0.0f)
+		vehicle->unit.desired_facing_vector = facing;
+}
+
+void vehicle_movement_step(
+	long vehicle_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index);
+	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
+	struct vehicle_datum stands;
+	real_point3d position;
+	real_vector3d forward;
+	real_vector3d up;
+	real phase;
+	long saved_ahead;
+
+	if (!object_moves_continuously(vehicle_index) || vehicle->object.parent_object_index!=NONE ||
+		absolute_index<0 || absolute_index>=MAXIMUM_OBJECTS_PER_MAP ||
+		vehicle_tick_poses[absolute_index].object_index!=vehicle_index ||
+		vehicle_tick_poses[absolute_index].time!=game_time_get())
+	{
+		return;
+	}
+	/* (at rest with nothing to stop: where the tick left it) */
+	if (TEST_FLAG(vehicle->object.flags, _object_at_rest_bit) && vehicle->vehicle.stop_time<=0 &&
+		!vehicle_tick_poses[absolute_index].displaced && vehicle->unit.driver_object_index==NONE)
+	{
+		return;
+	}
+
+	/* the next tick, worked out ahead from the tick's pose (the datum
+	otherwise as the tick left it: every step puts it back) */
+	stands = *vehicle;
+	vehicle->object.position = vehicle_tick_poses[absolute_index].position;
+	vehicle->object.forward = vehicle_tick_poses[absolute_index].forward;
+	vehicle->object.up = vehicle_tick_poses[absolute_index].up;
+	vehicle->object.location = vehicle_tick_poses[absolute_index].location;
+	vehicle_ahead_input(vehicle);
+	saved_ahead = delta_time_object_ahead_set(vehicle_index);
+	vehicle_update_internal(vehicle_index);
+	delta_time_object_ahead_set(saved_ahead);
+	position = vehicle->object.position;
+	forward = vehicle->object.forward;
+	up = vehicle->object.up;
+	*vehicle = stands;
+
+	/* placed by the phase between the tick's pose and the next */
+	phase = game_time_step_phase();
+	{
+		real_point3d const *p0 = &vehicle_tick_poses[absolute_index].position;
+		real_vector3d const *f0 = &vehicle_tick_poses[absolute_index].forward;
+		real_vector3d const *u0 = &vehicle_tick_poses[absolute_index].up;
+		real along;
+
+		position.x = p0->x + (position.x - p0->x) * phase;
+		position.y = p0->y + (position.y - p0->y) * phase;
+		position.z = p0->z + (position.z - p0->z) * phase;
+		forward.i = f0->i + (forward.i - f0->i) * phase;
+		forward.j = f0->j + (forward.j - f0->j) * phase;
+		forward.k = f0->k + (forward.k - f0->k) * phase;
+		up.i = u0->i + (up.i - u0->i) * phase;
+		up.j = u0->j + (up.j - u0->j) * phase;
+		up.k = u0->k + (up.k - u0->k) * phase;
+		if (normalize3d(&forward)==0.0f)
+			forward = *f0;
+		along = dot_product3d(&up, &forward);
+		up.i -= forward.i * along;
+		up.j -= forward.j * along;
+		up.k -= forward.k * along;
+		if (normalize3d(&up)==0.0f)
+			up = *u0;
+	}
+	if (!vehicle_tick_poses[absolute_index].displaced &&
+		position.x==vehicle->object.position.x && position.y==vehicle->object.position.y &&
+		position.z==vehicle->object.position.z && forward.i==vehicle->object.forward.i &&
+		forward.j==vehicle->object.forward.j && forward.k==vehicle->object.forward.k &&
+		up.i==vehicle->object.up.i && up.j==vehicle->object.up.j && up.k==vehicle->object.up.k)
+	{
+		return;
+	}
+	/* (its map connection, its clusters and location, stay the tick's: a
+	reconnection here reordered the clusters' lists and placed it by a
+	bounding sphere a step old, and the next tick no longer ran as the old
+	game's; its pose and bounds are made again) */
+	vehicle->object.position = position;
+	vehicle->object.forward = forward;
+	vehicle->object.up = up;
+	object_movement_nodes(vehicle_index);
+	vehicle_tick_poses[absolute_index].displaced = TRUE;
+}
+
 boolean vehicle_update(
+	long vehicle_index)
+{
+	return vehicle_update_internal(vehicle_index);
+}
+
+static boolean vehicle_update_internal(
 	long vehicle_index)
 {
 	/* port: (named: 32 each, as before) */
@@ -2461,10 +2672,17 @@ boolean vehicle_update(
 
 	vehicle = vehicle_datum_get(vehicle_index);
 	definition = vehicle_specific_definition_get(vehicle->definition_index);
+	/* port: the powered mass points' fields a vehicle type doesn't set (a
+	jeep sets the ground friction velocity and the rotation alone) read as
+	zero, not as what the stack held: the physics reads them by the tag's
+	flags, and runs repeated differently */
+	memset(powered_mass_points, 0, sizeof(powered_mass_points));
 
 	profile_enter(vehicle_update_section);
-	/* port: recorded for a Bevy renderer to replay (bevy_bridge.c) */
-	bevy_bridge_vehicle_update_begin(vehicle_index);
+	/* port: recorded for a Bevy renderer to replay (bevy_bridge.c; not a
+	vehicle worked out ahead: delta time) */
+	if (!delta_time_object_ahead(vehicle_index))
+		bevy_bridge_vehicle_update_begin(vehicle_index);
 
 	if (vehicle->object.parent_object_index!=NONE)
 	{
@@ -2719,6 +2937,12 @@ boolean vehicle_update(
 	--global_current_collision_user_depth;
 
 vehicle_update_falling_damage:
+	/* port: (a vehicle worked out ahead stops at its physics: delta time) */
+	if (delta_time_object_ahead(vehicle_index))
+	{
+		profile_exit(vehicle_update_section);
+		return TRUE;
+	}
 	if (TEST_FLAG(definition->flags, 6))
 	{
 		struct game_globals_falling_damage *falling_damage = TAG_BLOCK_GET_ELEMENT(
@@ -2779,6 +3003,9 @@ boolean vehicle_rust_suspension_sound(
 	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
 	struct vehicle_definition *definition = vehicle_specific_definition_get(vehicle->definition_index);
 
+	/* port: (none for a vehicle worked out ahead: delta time) */
+	if (delta_time_object_ahead(vehicle_index))
+		return FALSE;
 	if (definition->suspension_sound.index!=NONE && maximum_shift>0.3f)
 	{
 		object_impulse_sound_new(vehicle_index, definition->suspension_sound.index, NONE,

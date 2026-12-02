@@ -583,6 +583,7 @@ frame's steps start: port/linux/game/delta_time.h):
 	fire@<from>:<to>               the primary trigger held
 	throw@<tick>                   a grenade thrown (the left trigger held 3 ticks)
 	grenade@<tick>                 the other grenades taken (the black button held 3 ticks)
+	action@<from>:<to>             the action button held (X: entering a vehicle, picking up)
 (<to> excluded). */
 #define TEST_MOVE_ITEMS 32
 enum
@@ -593,7 +594,8 @@ enum
 	_test_move_yaw,
 	_test_move_fire,
 	_test_move_throw,
-	_test_move_grenade
+	_test_move_grenade,
+	_test_move_action
 };
 static struct
 {
@@ -644,6 +646,8 @@ static void test_move_parse(const char *text)
 			kind = _test_move_grenade;
 			to = from + 3;
 		}
+		else if (sscanf(item, "action@%lf:%lf", &from, &to) == 2)
+			kind = _test_move_action;
 		else if (sscanf(item, "yaw@%lf:%lf=%lf,%lf,%lf", &from, &to, &a, &b, &pitch) >= 4)
 			kind = _test_move_yaw;
 		else if (sscanf(item, "%lf:%lf=%lf,%lf", &from, &to, &a, &b) == 4)
@@ -663,6 +667,23 @@ static void test_move_parse(const char *text)
 	}
 }
 
+/* whether a yaw item holds the facing now (player_control.c leaves the
+vehicle camera's pitch autolevel out then: it eases the pitch by each frame's
+time, so a run repeated differently by the frames' timing) */
+int test_input_facing_scripted(void)
+{
+	int index;
+
+	if (!game_time_initialized() || !game_in_progress())
+		return 0;
+	for (index = 0; index < test_move_item_count; index++)
+	{
+		if (test_move_items[index].kind == _test_move_yaw && (double)game_time_get() >= test_move_items[index].from)
+			return 1;
+	}
+	return 0;
+}
+
 static void test_move_gamepad(XINPUT_GAMEPAD *pad)
 {
 	double t;
@@ -672,7 +693,9 @@ static void test_move_gamepad(XINPUT_GAMEPAD *pad)
 	if (!game_time_initialized() || !game_in_progress())
 		return;
 	t = (double)game_time_get();
-	if (game_time_delta_active())
+	/* (HALO_TEST_INPUT_TICKS=1: on the tick alone, the facing too, so that
+	the ticks see the same input at any step) */
+	if (game_time_delta_active() && !(getenv("HALO_TEST_INPUT_TICKS") && getenv("HALO_TEST_INPUT_TICKS")[0] == '1'))
 		t += (double)game_time_step_phase();
 	for (index = 0; index < test_move_item_count; index++)
 	{
@@ -724,6 +747,9 @@ static void test_move_gamepad(XINPUT_GAMEPAD *pad)
 			break;
 		case _test_move_grenade:
 			pad->bAnalogButtons[XINPUT_GAMEPAD_BLACK] = 255;
+			break;
+		case _test_move_action:
+			pad->bAnalogButtons[XINPUT_GAMEPAD_X] = 255;
 			break;
 		}
 	}

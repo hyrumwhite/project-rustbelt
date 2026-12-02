@@ -519,7 +519,11 @@ void game_step(
 {
 	if (game_time_step_whole())
 	{
+		/* (the objects a step placed between ticks put back where the last
+		tick left them, and where this one leaves them noted: delta_time.c) */
+		delta_time_objects_tick_begin();
 		game_tick();
+		delta_time_objects_tick_end();
 	}
 	/* the players' bipeds on foot moving every step (the player system,
 	bipeds.c's biped_movement_step): between ticks their movement alone;

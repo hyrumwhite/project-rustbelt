@@ -6280,6 +6280,11 @@ int halo_sim_vehicle_physics_update(long vehicle_index, void *powered_mass_point
 	}
 	if (mode == _halo_sim_mode_c)
 		return FALSE;
+	/* (a vehicle worked out ahead between ticks, delta time's: the game's
+	physics with its map connection left alone, which the check's replay
+	doesn't model; not checked) */
+	if (mode == _halo_sim_mode_check && delta_time_object_ahead(vehicle_index))
+		return FALSE;
 	if (mode == _halo_sim_mode_check)
 	{
 		short index;
@@ -6480,6 +6485,9 @@ int halo_sim_vehicle_update(long vehicle_index)
 
 	halo_sim_vehicle_update_checks.recording = FALSE;
 	if (mode == _halo_sim_mode_c)
+		return FALSE;
+	/* (not checked worked out ahead: halo_sim_vehicle_physics_update) */
+	if (mode == _halo_sim_mode_check && delta_time_object_ahead(vehicle_index))
 		return FALSE;
 	if (mode == _halo_sim_mode_check)
 	{

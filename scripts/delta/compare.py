@@ -28,6 +28,13 @@
       elevator node the player's height above the node while it moves
       (mean, spread, the largest change from one step to the next) and the
       player's rest height after.
+  compare.py vehicle <trace@30> <trace@rate> ... [--tolerance PERCENT]
+      vehicle.sh's: the vehicle the player drives (the one that goes
+      furthest): the speed variable's ramp, the speed reached, the time to
+      0.15 units a tick, the stop (distance, time, rest place), the sit's
+      height and spread, the first jump in the slalom (take-off, air time,
+      landing), the slalom's places and the last rest place. Places are
+      judged by 5 cm, the slalom's by 2% of the distance driven from 550.
 """
 
 import argparse
@@ -437,6 +444,69 @@ def device_quantities(path, since=0.0):
     return q
 
 
+def vehicle_quantities(path):
+    """vehicle.sh's quantities (compare.py vehicle)."""
+    series = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            raw = raw.strip()
+            if not raw.startswith("obj ") or " veh=" not in raw:
+                continue
+            d = dict(item.partition("=")[::2] for item in raw.split()[1:])
+            t = int(d["tick"]) + float(d["phase"])
+            series.setdefault(d["index"], []).append(
+                (t, [float(x) for x in d["pos"].split(",")], [float(x) for x in d["vel"].split(",")],
+                 int(d["rest"]), int(d["air"]), [float(x) for x in d["veh"].split(",")]))
+    index = max(series, key=lambda i: math.dist(series[i][0][1], series[i][-1][1]))
+    s = sorted(series[index], key=lambda x: x[0])
+    q = {}
+    hspeed = lambda x: math.hypot(x[2][0], x[2][1])
+    def value_at(t, get):
+        for a, b in zip(s, s[1:]):
+            if a[0] <= t <= b[0]:
+                f = 0.0 if b[0] == a[0] else (t - a[0]) / (b[0] - a[0])
+                return get(a) + (get(b) - get(a)) * f
+        return None
+    top = max(x[5][0] for x in s)
+    ramp = next((x[0] for x in s if x[0] >= 100 and x[5][0] >= top), None)
+    q["speed variable: top"] = top
+    q["speed variable: ramp (ticks)"] = None if ramp is None else ramp - 100
+    q["speed: 0 to 0.15 (ticks)"] = (lambda c: None if c is None else c - 100)(
+        crossing(s, 100, 250, hspeed, 0.15))
+    window = [hspeed(x) for x in s if 200 <= x[0] <= 250]
+    q["speed: mean 200-250"] = sum(window) / len(window)
+    path = lambda t0, t1: sum(math.hypot(b[1][0] - a[1][0], b[1][1] - a[1][1]) for a, b in zip(s, s[1:]) if t0 <= a[0] and b[0] <= t1)
+    rest = next((x for x in s if x[0] > 250 and x[3]), None)
+    q["stop: distance"] = path(250, rest[0] if rest else 400)
+    q["stop: to rest (sub-tick)"] = None if rest is None else rest[0] - 250
+    if rest:
+        q["stop: rest x"], q["stop: rest y"], q["stop: rest z"] = rest[1]
+    sit = [x[1][2] for x in s if 420 <= x[0] <= 550]
+    mean = sum(sit) / len(sit)
+    q["sit: z mean"] = mean
+    q["sit: z spread (cm)"] = 30.48 * (sum((z - mean) ** 2 for z in sit) / len(sit)) ** 0.5
+    settle = [x[1][2] for x in s if 290 <= x[0] <= 340]
+    q["settle 290-340: z range (cm)"] = 30.48 * (max(settle) - min(settle))
+    # (the first jump in the slalom: airborne ticks counted on the tick; the
+    # take-off and landing found by the step lines' flag)
+    flying = [x for x in s if x[0] >= 640 and x[4] > 0]
+    if flying:
+        take_off = flying[0][0]
+        land = next((x for x in s if x[0] > take_off and x[4] == 0), None)
+        q["jump: take-off (sub-tick)"] = take_off
+        if land:
+            q["jump: air time (sub-tick)"] = land[0] - take_off
+            q["jump: landing x"], q["jump: landing y"], q["jump: landing z"] = land[1]
+    q["jump: highest z 640-760"] = max(x[1][2] for x in s if 640 <= x[0] <= 760)
+    for t in (610, 670, 730, 790):
+        q[f"slalom: at {t} x"] = value_at(t, lambda x: x[1][0])
+        q[f"slalom: at {t} y"] = value_at(t, lambda x: x[1][1])
+    q["slalom: path 550-790"] = path(550, 790)
+    last = s[-1]
+    q["end: x"], q["end: y"], q["end: z"] = last[1]
+    return q
+
+
 def table(args):
     names = None
     columns = []
@@ -449,6 +519,11 @@ def table(args):
             continue
         if args.mode == "device":
             q = device_quantities(path, args.start)
+            names = names or list(q)
+            columns.append(q)
+            continue
+        if args.mode == "vehicle":
+            q = vehicle_quantities(path)
             names = names or list(q)
             columns.append(q)
             continue
@@ -475,12 +550,14 @@ def table(args):
             deviation = 0.0 if abs(base) < 1e-9 else 100.0 * (value - base) / abs(base)
             # (a sub-tick time is the finer step's own: shown, not judged;
             # a place in the proj table is judged by its distance, 5 cm)
-            place = (args.mode in ("proj", "item") and name.endswith((" x", " y", " z"))) or \
+            place = (args.mode in ("proj", "item", "vehicle") and name.endswith((" x", " y", " z"))) or \
                 (args.mode == "device" and name.endswith(("rest z", "mean")))
             tolerance = None if "sub-tick" in name or "bounces" in name else 2.0 if "apex" in name else args.tolerance
             if place:
                 off_cm = (value - base) * 30.48
-                mark = "!" if abs(off_cm) > 5.0 else " "
+                # (a slalom's place by 2% of the way driven)
+                limit = 0.02 * columns[0]["slalom: path 550-790"] * 30.48 if name.startswith("slalom:") else 5.0
+                mark = "!" if abs(off_cm) > limit else " "
                 failed |= mark == "!"
                 row += f"{value:9.3f}{off_cm:+5.1f}cm{mark}"[:16].rjust(16) if column is not columns[0] else f"{value:16.5f}"
                 continue
@@ -528,6 +605,10 @@ def main():
     p.add_argument("traces", nargs="+")
     p.add_argument("--tolerance", type=float, default=2.0)
     p.add_argument("--start", type=float, default=0.0)
+    p.set_defaults(run=table)
+    p = sub.add_parser("vehicle")
+    p.add_argument("traces", nargs="+")
+    p.add_argument("--tolerance", type=float, default=2.0)
     p.set_defaults(run=table)
     p = sub.add_parser("ledge")
     p.add_argument("traces", nargs="+")

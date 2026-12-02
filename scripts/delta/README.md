@@ -34,8 +34,15 @@ on game time, so that runs repeat at any rate: items separated by `;`,
 `<from>:<to>=<forward>,<left>` the stick, `jump@<tick>`,
 `crouch@<from>:<to>`, `fire@<from>:<to>`, `yaw@<from>:<to>=<a>,<b>` the
 facing turned from a to b degrees (a == b for runs compared exactly: a turn
-read at a frame's own time is not on the tick). A full stick stands a crouched
-biped up; crouch-walk at 0.9.
+read at a frame's own time is not on the tick), `action@<from>:<to>` the
+action button held (getting into a vehicle). A full stick stands a crouched
+biped up; crouch-walk at 0.9. While a yaw item holds the facing, the vehicle
+camera's pitch autolevel and limits are left out (player_control.c: they eased
+the pitch by each frame's time and clamped it by the vehicle's tilt as each
+frame found it, and old-path runs in a vehicle did not repeat).
+`HALO_TEST_INPUT_TICKS=1` reads the items on the tick alone (no phase), so
+that the ticks see the same input at any rate (the vehicles system's
+tick-for-tick comparison).
 
 ## player.sh
 
@@ -58,8 +65,14 @@ end, at the point hit):
     scripts/delta/item.sh <rate> <label>   # bloodgulch: the player killed at KILL (100): its weapon and grenades drop
     scripts/delta/ai.sh <rate> <label>     # a campaign level's AI left alive (AI_MAP=b30 TELEPORT= TICKS=1100: the beach)
 
+    scripts/delta/vehicle.sh <rate> <label> # bloodgulch: VEHICLE=warthog|tank driven (see its header)
+
     scripts/delta/lift.sh <rate> <label>   # b40: the player on lift d (BSP 11 loaded at 1290, moved at 1300), the lift sent down at 1360
     scripts/delta/door.sh <rate> <label>   # b40 as it plays: an outer door opens at about 657 and closes about 160 ticks later
+
+(vehicle.sh traces bipeds and vehicles, `=3`: a vehicle's `veh=` speed,
+slide, turn, `thr=` and `face=` its control's throttle and facing, `fwd=`,
+`up=`, `spin=` and `air=` its airborne ticks.)
 
 (both trace bipeds and machines, `HALO_DELTA_TIME_TRACE_TYPES=81`: a
 device's `device=<position>,<velocity> power=`, a machine's `elev=` (its
@@ -80,6 +93,7 @@ ends.
     python scripts/delta/compare.py proj <30 Hz> <60> ...             # proj.sh's (places judged by 5 cm)
     python scripts/delta/compare.py item <30 Hz> <60> ...             # item.sh's
     python scripts/delta/compare.py device <30 Hz> <60> ... [--start T] # lift.sh's and door.sh's (each moving machine's travels; a lift's rider)
+    python scripts/delta/compare.py vehicle <30 Hz> <60> ...           # vehicle.sh's (speed, stop, sit, jump, slalom; places by 5 cm, the slalom's by 2% of the way)
 
 ## Checks
 
@@ -91,3 +105,7 @@ ends.
     python scripts/delta/compare.py exact $DELTA_OUT/p1_old/trace.txt $DELTA_OUT/p1_30/trace.txt
     python scripts/delta/compare.py table $DELTA_OUT/p1_30/trace.txt $DELTA_OUT/p1_60/trace.txt ...
     SIM=check scripts/delta/player.sh 60 p1_check    # then grep "halo_sim:" in its log.txt
+    # Phase 2's vehicles: every tick the old game's at any rate (input on the tick, vehicles alone)
+    scripts/delta/vehicle.sh old v_old
+    SYSTEMS=vehicles EXTRA_ENV=HALO_TEST_INPUT_TICKS=1 scripts/delta/vehicle.sh 144 v_q144
+    python scripts/delta/compare.py exact $DELTA_OUT/v_old/trace.txt $DELTA_OUT/v_q144/trace.txt --ticks 900

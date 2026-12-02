@@ -201,6 +201,7 @@ struct powered_mass_point_definition
 #include "units/vehicle_datum.h"
 #include "bevy_bridge.h" /* port: port/linux/game/bevy_bridge.c */
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
 
 /* TU-local copy: no shared header declares the game globals falling-damage
  * block yet; identical complete copies live in objects/damage.c and
@@ -706,7 +707,8 @@ static void compute_ground_plane(
 				(collision.object_index != NONE &&
 					!TEST_FLAG(_object_mask_scenery, object_get_type(collision.object_index))));
 
-		if (collision.object_index != NONE)
+		/* port: (not for a vehicle worked out ahead: delta time) */
+		if (collision.object_index != NONE && !delta_time_object_ahead(object_index))
 			object_deplete_shield(collision.object_index);
 	}
 
@@ -1310,6 +1312,9 @@ static void physics_compute_unit_collisions(
 	short object_count;
 	short object_number;
 
+	/* port: (not for a vehicle worked out ahead: delta time) */
+	if (delta_time_object_ahead(vehicle_index))
+		return;
 	if (!physics_instance_new(&vehicle_physics, vehicle_index))
 		return;
 
@@ -2249,15 +2254,20 @@ void physics_update(
 	real_vector3d total_torque;
 	short powered_mass_point_index;
 
-	/* port: recorded for a Bevy renderer to replay (bevy_bridge.c) */
-	bevy_bridge_vehicle_physics_begin(object_index, powered_mass_points, physics_powered_mass_point_count(physics),
-		magic_force, magic_torque, physics->radius > 0.0f);
+	/* port: recorded for a Bevy renderer to replay (bevy_bridge.c; not a
+	vehicle worked out ahead: delta time) */
+	boolean ahead = delta_time_object_ahead(object_index);
+
+	if (!ahead)
+		bevy_bridge_vehicle_physics_begin(object_index, powered_mass_points, physics_powered_mass_point_count(physics),
+			magic_force, magic_torque, physics->radius > 0.0f);
 	/* port: the Rust port's update in place of the game's, or (in check
 	mode) the state it is checked from (halo_sim.c) */
 	if (halo_sim_vehicle_physics_update(object_index, powered_mass_points, physics_powered_mass_point_count(physics),
 		mass_points, physics_mass_point_count(physics), magic_force, magic_torque))
 	{
-		bevy_bridge_vehicle_physics_end(object_index, mass_points, physics_mass_point_count(physics));
+		if (!ahead)
+			bevy_bridge_vehicle_physics_end(object_index, mass_points, physics_mass_point_count(physics));
 		return;
 	}
 	if (physics->radius > 0.0f)
@@ -2269,7 +2279,8 @@ void physics_update(
 			magic_force,
 			magic_torque);
 		halo_sim_vehicle_physics_check(object_index, mass_points, physics_mass_point_count(physics)); /* port: (halo_sim.c) */
-		bevy_bridge_vehicle_physics_end(object_index, mass_points, physics_mass_point_count(physics));
+		if (!ahead)
+			bevy_bridge_vehicle_physics_end(object_index, mass_points, physics_mass_point_count(physics));
 		return;
 	}
 
@@ -2344,7 +2355,8 @@ void physics_update(
 		&total_torque);
 	physics_compute_unit_collisions(object_index);
 	halo_sim_vehicle_physics_check(object_index, mass_points, physics_mass_point_count(physics)); /* port: (halo_sim.c) */
-	bevy_bridge_vehicle_physics_end(object_index, mass_points, physics_mass_point_count(physics)); /* port: (bevy_bridge.c) */
+	if (!ahead)
+		bevy_bridge_vehicle_physics_end(object_index, mass_points, physics_mass_point_count(physics)); /* port: (bevy_bridge.c) */
 
 	return;
 }

@@ -69,6 +69,17 @@ long vehicle_find_pathfinding_surface_index(
 void vehicle_preprocess_node_orientations(
 	long object_index,
 	struct real_orientation *node_orientations);
+/* port: delta time (port/linux/game/delta_time.h): a step between ticks:
+a continuous vehicle's next tick worked out ahead and the vehicle placed
+between the tick's pose and that one by the phase (vehicles.c) */
+void vehicle_movement_step(
+	long vehicle_index);
+/* port: (delta time) a continuous vehicle put back at the last tick's pose
+before a tick, and the tick's pose noted after it (delta_time.c) */
+void vehicle_tick_begin(
+	long vehicle_index);
+void vehicle_tick_end(
+	long vehicle_index);
 boolean vehicle_update(
 	long object_index);
 void vehicle_accelerate(

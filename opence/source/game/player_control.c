@@ -533,6 +533,9 @@ real player_control_get_field_of_view(
 	return field_of_view;
 }
 
+/* port: port/linux/src/xinput_sdl.c */
+int test_input_facing_scripted(void);
+
 void player_control_get_unit_camera_info(
 	short local_player_index,
 	struct player_control_unit_camera_info *camera_info)
@@ -2030,7 +2033,9 @@ static void player_control_modify_desired_angles(
 				DEGREES_TO_RADIANS(85.5f));
 		}
 
-		if (pitch_autolevel != 0.f || player->use_autolevel)
+		/* port: (not while the scripted test input holds the facing:
+		xinput_sdl.c) */
+		if ((pitch_autolevel != 0.f || player->use_autolevel) && !test_input_facing_scripted())
 		{
 			real error = fabs(player->desired_angles.pitch - pitch_autolevel) * 0.63661975f;
 
@@ -2061,14 +2066,28 @@ static void player_control_modify_desired_angles(
 		}
 	}
 
-	interpolate_scalar(&player->pitch_minimum, pitch_minimum, _pi / 256.f * player_control_angle_step_ticks);
-	interpolate_scalar(&player->pitch_maximum, pitch_maximum, _pi / 256.f * player_control_angle_step_ticks);
+	/* port: (the scripted test input's limits at once: xinput_sdl.c) */
+	if (test_input_facing_scripted())
+	{
+		player->pitch_minimum = pitch_minimum;
+		player->pitch_maximum = pitch_maximum;
+	}
+	else
+	{
+		interpolate_scalar(&player->pitch_minimum, pitch_minimum, _pi / 256.f * player_control_angle_step_ticks);
+		interpolate_scalar(&player->pitch_maximum, pitch_maximum, _pi / 256.f * player_control_angle_step_ticks);
+	}
 
 	player->desired_angles.pitch += delta_pitch;
-	player->desired_angles.pitch = PIN(
-		player->desired_angles.pitch,
-		player->pitch_minimum,
-		player->pitch_maximum);
+	/* port: (the scripted test input's pitch as it gives it: the limits
+	follow the vehicle's tilt as each frame finds it; xinput_sdl.c) */
+	if (!test_input_facing_scripted())
+	{
+		player->desired_angles.pitch = PIN(
+			player->desired_angles.pitch,
+			player->pitch_minimum,
+			player->pitch_maximum);
+	}
 
 	return;
 }

@@ -218,7 +218,7 @@ also compared with the old path's, which must match exactly.
 | `items`: weapons, equipment and garbage in free motion | continuous | 2 | the same |
 | `bipeds`: other bipeds on foot (AI, bodies) | continuous | 2 | the same |
 | `devices`: machines' positions, lift riders | continuous | 2 | the same |
-| vehicles | boundary | 2, not started | |
+| `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase) | continuous in pose, 30 Hz in physics | 2 | the same |
 
 ## Results
 
@@ -372,3 +372,47 @@ Open:
   bodies `bipeds`, wrecks vehicles; scenery only animates).
 - Ledge fall time stays +1.7% to +1.9% and the frag knockback -1.9%, as
   recorded. `ai.sh` was not rerun after the yaw fix. No viewer runs.
+
+### Phase 2, vehicles (2 December 2026)
+
+**True per-step physics was tried on the Warthog and dropped.** Fixed 30 was
+identical, and 60, 120 and 144 agreed with each other within a few cm, but
+they sat away from 30: top speed +1.9% to +2.4%, stop distance up to +2.1%,
+a jump's air time 13 ticks to 9 to 12, the slalom's place up to 64 cm off.
+The step converges; it is the 30 Hz integration that stands 2 to 3% from the
+limit on bumpy ground. Driving would feel different from the original at any
+rate but 30, so the code was reverted.
+
+**What is in: the devices approach, one mechanism for every type.** The tick
+runs whole from the tick's state (`delta_time_objects_tick_begin`/`_end`,
+`vehicle_tick_begin`/`_end`). Between ticks `vehicle_movement_step` works the
+whole `vehicle_update_internal` out ahead on the vehicle from the tick's pose
+with the local player's current throttle and facing, puts the datum back, and
+places the vehicle at the phase between the two poses; effects, damage,
+sounds, map reconnects and check recording are left out of the ahead copy. A
+unit seated in a continuous vehicle gets the unblended camera.
+
+- Warthog (bloodgulch, `vehicle.sh`), tank, AI Banshees (b30): fixed 30
+  identical to old; at 60 and 144 every tick identical to the same build with
+  `vehicles` left out, so continuous vehicles change no tick. Checks agree at
+  60 and 144, 0 left out; Rust-only at 144 identical. No Rust changed.
+- The drawn path at 144 has no 30 Hz seam in speed (change at a tick 0.00003
+  units a tick against 0.0004 inside one); the heading has small seams (at
+  most 0.6 degrees of turn rate at a tick).
+- One viewer run on the clock, a driven Warthog: steady against the chase
+  camera through a jump; paired one-frame spikes of camera and vehicle
+  together every 15 to 20 ticks, not looked into.
+- Cost, b30 with Banshees, game alone at 144: +0.07 ms a frame for vehicles,
+  +0.13 ms for everything moved.
+- The old path did not repeat in a vehicle: powered mass points read from
+  stack garbage (zeroed now), and the vehicle camera's autolevel eased by
+  frame time (left out while a scripted yaw holds the facing).
+
+Open: no Ghost scenario (bloodgulch's could not be entered by script), a
+rocket's impulse on a vehicle, a biped standing on one, the gunner's seat and
+first-person seat views, the ahead copies not compared in check mode.
+
+**What this says about the plan:** physics that was tuned at one step size
+does not give the same game at another. Where the 30 Hz result is the game's
+feel (vehicles), the tick is kept as the physics and only the pose and the
+input are per frame.

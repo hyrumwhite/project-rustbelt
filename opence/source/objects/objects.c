@@ -3464,8 +3464,11 @@ void object_set_position(
 	real_vector3d const *up)
 {
 	struct object_datum *object = object_get(object_index);
+	/* port: (an object worked out ahead moves alone: delta time) */
+	boolean ahead = delta_time_object_ahead(object_index);
 
-	object_disconnect_from_map(object_index);
+	if (!ahead)
+		object_disconnect_from_map(object_index);
 
 	if (position)
 	{
@@ -3492,6 +3495,8 @@ void object_set_position(
 		}
 	}
 
+	if (ahead)
+		return;
 	object_compute_node_matrices(object_index);
 	object_reconnect_to_map(object_index, NULL);
 
@@ -3509,6 +3514,14 @@ void object_translate(
 		"c:\\halo\\SOURCE\\objects\\objects.c",
 		562, 
 		new_position);
+	/* port: (an object worked out ahead moves alone: delta time) */
+	if (delta_time_object_ahead(object_index))
+	{
+		object->object.position = *new_position;
+		if (new_location)
+			object->object.location = *new_location;
+		return;
+	}
 
 	object_disconnect_from_map(object_index);
 	object->object.position = *new_position;

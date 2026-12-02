@@ -48,7 +48,12 @@ pub fn current_step() -> Step {
         phase: out.phase,
         delta: out.delta != 0,
         continuous: out.continuous,
-        movement: halo_map::step::Movement { scale: out.movement_scale, whole: out.movement_whole != 0 },
+        // (bit 0 whole, bit 1 the lag's rule: the game's halo_sim_step)
+        movement: halo_map::step::Movement {
+            scale: out.movement_scale,
+            whole: out.movement_whole & 1 != 0,
+            lag_all: out.movement_whole & 2 != 0,
+        },
     }
 }
 

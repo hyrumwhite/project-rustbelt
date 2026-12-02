@@ -213,7 +213,11 @@ also compared with the old path's, which must match exactly.
 | System | State | Phase | Old switch |
 |---|---|---|---|
 | (everything else) | boundary | 0 | `HALO_DELTA_TIME=0` |
-| `player`: a player biped's movement on foot, its camera and drawing | continuous | 1 | `HALO_DELTA_TIME_SYSTEMS=none` |
+| `player`: a player biped's movement on foot, its camera and drawing | continuous | 1 | `HALO_DELTA_TIME_SYSTEMS` without the name |
+| `projectiles`: flight, guidance, bounce | continuous | 2 | the same |
+| `items`: weapons, equipment and garbage in free motion | continuous | 2 | the same |
+| `bipeds`: other bipeds on foot (AI, bodies) | continuous | 2 | the same |
+| devices, vehicles, other falling objects | boundary | 2, not started | |
 
 ## Results
 
@@ -299,3 +303,46 @@ Open:
 - `bridge_probe` left replaying a whole tick (the recording would need the
   step: a protocol change).
 - On the clock, stopping distance up to +2.9%.
+
+### Phase 2, first three systems (1 December 2026)
+
+`projectiles`, `items`, `bipeds`. Between ticks `delta_time_objects_step` (from
+`game_step`) runs each continuous object's movement step in index order, by one
+movement value handed to Rust in the step (`delta_time_movement`); the tick's
+own update moves by the crossing step's `s`. The drawn pose of any continuous
+object is the last tick's moved by its movement since (an object at rest is
+blended as before).
+
+Rules found by measuring:
+
+- An object created or released in a tick moves a whole tick in it, as the old
+  tick does (a thrown grenade ran a tick behind without it).
+- An item that hits something between ticks waits at the hit until the tick,
+  with the rest of the tick's gravity applied before the response.
+- For `bipeds` the lag term of the move applies only to a velocity change held
+  to the acceleration cap (an AI start or stop moved 25% too far at 144). The
+  player keeps Phase 1's rule; it should probably take this one.
+- Random draws between ticks come from the seed the last tick left, and the
+  seed is put back after the step.
+
+Measured, each against fixed 30 at 60/120/144, scenarios proven to repeat on
+the old path:
+
+| System | Fixed 30 against old | Rates | Checks at 60 and 144 | Rust-only at 144 |
+|---|---|---|---|---|
+| projectiles (bloodgulch: rifle, plasma, rocket, needler, frag) | identical, 420 ticks | times within 0.3%, impact and rest points within 0.1 cm | agree, 0 left out | identical |
+| items (7 dropped on death) | identical, 188 ticks | rest places within 1.6 cm, settle ticks equal | agree, 0 left out | identical |
+| bipeds (b30 beach AI to tick 1100; a body's fall) | identical, 1100 ticks | walk speed within 0.03%, fall time -1.7%, rest within 0.6 cm | 70 lines agree, 0 left out | identical |
+
+Cost on b30's beach, game alone at 144 frames a second: 0.72 to 1.12 ms of work
+a frame on the old path, 0.87 to 1.27 ms with the four systems (about +0.15 ms).
+
+Open:
+
+- Not verified: needler homing, the plasma grenade, where an AI's path ends
+  (its decisions part as soon as a biped stands slightly differently), any
+  capture of an AI biped walking, clock-mode tables.
+- A frag that comes to rest between ticks starts its fuse a tick early
+  (knockback -1.9% at 120/144); for Phase 4's fractional timers.
+- With `player` continuous the random sequence at 144 leaves the 30 Hz one at
+  tick 34 on bloodgulch (rifle spread differs); cause not found.

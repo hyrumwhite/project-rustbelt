@@ -173,6 +173,8 @@ pub fn biped_update_physics(
     let mut grounded = false;
     // (delta time's step: crate::step::Movement)
     let s = movement.scale;
+    // (the change that reached the velocity wanted at once: Movement::lag_all)
+    let mut uncapped_change = [0.0f32; 3];
     let acceleration_maximum = physics.acceleration_maximum * s;
     let airborne_acceleration_maximum = physics.airborne_acceleration_maximum * s;
     let gravity = GLOBAL_GRAVITY * s;
@@ -190,6 +192,7 @@ pub fn biped_update_physics(
         let change = if normalize3(&mut direction) > acceleration_maximum {
             scale3(direction, acceleration_maximum)
         } else {
+            uncapped_change = acceleration;
             acceleration
         };
         let v = physics.velocity;
@@ -219,6 +222,7 @@ pub fn biped_update_physics(
             let c = airborne_acceleration_maximum;
             [c * direction[0], c * direction[1]]
         } else {
+            uncapped_change = [acceleration[0], acceleration[1], 0.0];
             acceleration
         };
         physics.new_velocity[0] = change[0] + physics.velocity[0];
@@ -295,6 +299,7 @@ pub fn biped_update_physics(
             }
             scale3(direction, acceleration_maximum)
         } else {
+            uncapped_change = acceleration;
             acceleration
         };
         change[0] -= n[0] * ((1.0 / 128.0) * s);
@@ -337,7 +342,13 @@ pub fn biped_update_physics(
     if s != 1.0 {
         let lag = (1.0 - s) * 0.5;
         for k in 0..3 {
-            step_move[k] += (physics.new_velocity[k] - physics.velocity[k]) * lag;
+            let mut change = physics.new_velocity[k] - physics.velocity[k];
+            // (the bipeds system: the change held to the acceleration's
+            // share alone; Movement::lag_all)
+            if !movement.lag_all {
+                change -= uncapped_change[k];
+            }
+            step_move[k] += change * lag;
         }
         // (on the ground, the move reaches into it as far as a tick's pull
         // does over the step, 1/128 of the step, and no less than a

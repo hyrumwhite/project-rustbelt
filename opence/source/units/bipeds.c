@@ -292,6 +292,14 @@ otherwise: the old game exactly. halo_sim.c hands both to the Rust port
 (biped_movement_get), which reads them where the C does. */
 static real biped_movement_scale = 1.0f;
 static boolean biped_movement_whole = TRUE;
+/* port: (delta time) whether a step's move follows the ticks' path for every
+change of its velocity (the player system's rule), or only for a change held
+to the step's share of the acceleration (the bipeds system's): a change that
+reaches the velocity wanted at once, as an AI's start, stop or small turn,
+is reached in a tick at once too, and moves the tick by the velocity after
+it; the ticks' lag added to it moved an AI biped a quarter further over the
+tick it started or stopped in (TRUE: the player's rule, unchanged) */
+static boolean biped_movement_lag_all = TRUE;
 
 /* port: port/linux/game/network_objects.c's (a client deletes the host's
 objects on the host's word alone) */
@@ -2419,6 +2427,8 @@ static void biped_update_physics(
 	real gravity;
 	real_vector3d move;
 	boolean grounded = FALSE;
+	/* port: (the change that reached the velocity wanted at once: above) */
+	real_vector3d uncapped_change = { 0.f, 0.f, 0.f };
 
 	match_assert_valid_real_point3d("c:\\halo\\SOURCE\\units\\bipeds.c", 0xBCC, &physics->position);
 	match_assert_valid_real_vector3d("c:\\halo\\SOURCE\\units\\bipeds.c", 0xBCD, &physics->velocity);
@@ -2454,9 +2464,14 @@ static void biped_update_physics(
 		acceleration.k = desired_velocity.k - physics->velocity.k;
 		direction = acceleration;
 		if (normalize3d(&direction) > acceleration_maximum)
+		{
 			scale_vector3d(&direction, acceleration_maximum, &velocity_change);
+		}
 		else
+		{
 			velocity_change = acceleration;
+			uncapped_change = acceleration;
+		}
 		add_vectors3d(&velocity_change, &physics->velocity, &physics->new_velocity);
 		SET_FLAG(physics->out_flags, _biped_physics_out_airborne_bit, TRUE);
 		SET_FLAG(physics->out_flags, _biped_physics_out_slipping_bit, FALSE);
@@ -2487,9 +2502,15 @@ static void biped_update_physics(
 		acceleration.j = desired_velocity.j - physics->velocity.j;
 		direction = acceleration;
 		if (normalize2d(&direction) > airborne_acceleration_maximum)
+		{
 			scale_vector2d(&direction, airborne_acceleration_maximum, &velocity_change);
+		}
 		else
+		{
 			velocity_change = acceleration;
+			uncapped_change.i = acceleration.i;
+			uncapped_change.j = acceleration.j;
+		}
 		physics->new_velocity.i = velocity_change.i + physics->velocity.i;
 		physics->new_velocity.j = velocity_change.j + physics->velocity.j;
 		physics->new_velocity.k = physics->velocity.k - gravity;
@@ -2622,6 +2643,7 @@ static void biped_update_physics(
 			else
 			{
 				velocity_change = acceleration;
+				uncapped_change = acceleration;
 			}
 
 			velocity_change.i -= ground_normal->i * ((1.f / 128.f) * biped_movement_scale);
@@ -2667,10 +2689,22 @@ static void biped_update_physics(
 	if (biped_movement_scale != 1.0f)
 	{
 		real lag = (1.0f - biped_movement_scale) * 0.5f;
+		real_vector3d change;
 
-		move.i += (physics->new_velocity.i - physics->velocity.i) * lag;
-		move.j += (physics->new_velocity.j - physics->velocity.j) * lag;
-		move.k += (physics->new_velocity.k - physics->velocity.k) * lag;
+		change.i = physics->new_velocity.i - physics->velocity.i;
+		change.j = physics->new_velocity.j - physics->velocity.j;
+		change.k = physics->new_velocity.k - physics->velocity.k;
+		/* (the bipeds system: the change held to the acceleration's share
+		alone, above) */
+		if (!biped_movement_lag_all)
+		{
+			change.i -= uncapped_change.i;
+			change.j -= uncapped_change.j;
+			change.k -= uncapped_change.k;
+		}
+		move.i += change.i * lag;
+		move.j += change.j * lag;
+		move.k += change.k * lag;
 		/* (on the ground, the move reaches into it as far as a tick's pull
 		does over the step, 1/128 of the step, and no less than a twentieth
 		of that: the pull scaled to a short step, its velocity's share
@@ -4267,12 +4301,15 @@ boolean biped_update(
 	if (debug_biped_skip_update)
 		return TRUE;
 
-	/* port: a player's biped moving every step: its movement in this step,
-	the one that crosses the tick (delta time, above) */
+	/* port: a biped moving every step: its movement in this step, the one
+	that crosses the tick (delta time, above); another than a player's (the
+	bipeds system) a whole tick in the tick that made it or let it go */
 	if (biped_moves_continuously(biped_index))
 	{
-		biped_movement_scale = game_time_step_scale();
+		biped_movement_scale = biped->unit.player_index != NONE ?
+			game_time_step_scale() : delta_time_object_tick_movement(biped_index).scale;
 		biped_movement_whole = TRUE;
+		biped_movement_lag_all = biped->unit.player_index != NONE;
 	}
 
 	profile_enter(biped_update_section);
@@ -4572,20 +4609,19 @@ boolean biped_update(
 	profile_exit(biped_update_section);
 	biped_movement_scale = 1.0f;
 	biped_movement_whole = TRUE;
+	biped_movement_lag_all = TRUE;
 
 	return TRUE;
 }
 
-/* port: whether a biped moves every step (delta time, above): the player
-system continuous, a player's, on foot */
+/* port: whether a biped moves every step (delta time, above): on foot, and
+the player system continuous for a player's, the bipeds system for any
+other (an AI's, whose decisions stay on the tick: the control they leave is
+moved by every step; a dead one's) */
 boolean biped_moves_continuously(
 	long biped_index)
 {
-	struct biped_datum *biped = biped_get(biped_index);
-
-	return game_time_system_continuous(_game_time_system_player) &&
-		biped->unit.player_index != NONE &&
-		biped->object.parent_object_index == NONE;
+	return object_moves_continuously(biped_index);
 }
 
 /* port: the movement of a step between ticks (delta time, above; game.c's
@@ -4605,6 +4641,7 @@ void biped_movement_step(
 		return;
 	biped_movement_scale = game_time_step_scale();
 	biped_movement_whole = FALSE;
+	biped_movement_lag_all = biped->unit.player_index != NONE;
 	animation.state_desired = _unit_state_idle;
 	animation.crouching = TEST_FLAG(biped->unit.control_flags, _unit_control_crouch_modifier_bit);
 	if (halo_sim_mode(_halo_sim_biped_moving) == _halo_sim_mode_c)
@@ -4638,6 +4675,7 @@ void biped_movement_step(
 	}
 	biped_movement_scale = 1.0f;
 	biped_movement_whole = TRUE;
+	biped_movement_lag_all = TRUE;
 }
 
 /* port: the step a biped's movement is in (halo_sim.c's step callback, for
@@ -4647,7 +4685,9 @@ void biped_movement_get(
 	long *whole)
 {
 	*scale = biped_movement_scale;
-	*whole = biped_movement_whole ? 1 : 0;
+	/* (bit 1: the player's rule for the lag, above; crates/halo_map's
+	step::Movement::lag_all) */
+	*whole = (biped_movement_whole ? 1 : 0) | (biped_movement_lag_all ? 2 : 0);
 }
 
 /* ---------- port: the Rust port's callbacks (halo_sim.c) */

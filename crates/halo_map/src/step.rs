@@ -54,10 +54,16 @@ pub mod system {
 pub struct Movement {
     pub scale: f32,
     pub whole: bool,
+    /// Whether a step's move follows the ticks' path for every change of
+    /// the velocity (the player system's rule), or only for a change held to
+    /// the step's share of the acceleration (the bipeds system's: a change
+    /// that reaches the velocity wanted at once is reached in a tick at once
+    /// too). The game's bipeds.c `biped_movement_lag_all`.
+    pub lag_all: bool,
 }
 
 impl Movement {
-    pub const TICK: Movement = Movement { scale: 1.0, whole: true };
+    pub const TICK: Movement = Movement { scale: 1.0, whole: true, lag_all: true };
 }
 
 impl Default for Movement {

@@ -524,22 +524,28 @@ void game_step(
 	/* the players' bipeds on foot moving every step (the player system,
 	bipeds.c's biped_movement_step): between ticks their movement alone;
 	in the step that crosses a tick, the tick's update moves them */
-	else if (game_time_system_continuous(_game_time_system_player))
+	else
 	{
-		struct data_iterator iterator;
-		struct player_datum *player;
-
-		/* (the input as it stands: players.c) */
-		players_port_step_input();
-		data_iterator_new(&iterator, player_data);
-		while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+		if (game_time_system_continuous(_game_time_system_player))
 		{
-			if (player->unit_index != NONE &&
-				object_get(player->unit_index)->object.type == _object_type_biped)
+			struct data_iterator iterator;
+			struct player_datum *player;
+
+			/* (the input as it stands: players.c) */
+			players_port_step_input();
+			data_iterator_new(&iterator, player_data);
+			while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
 			{
-				biped_movement_step(player->unit_index);
+				if (player->unit_index != NONE &&
+					object_get(player->unit_index)->object.type == _object_type_biped)
+				{
+					biped_movement_step(player->unit_index);
+				}
 			}
 		}
+		/* every other continuous object's movement (delta_time.c) */
+		if (game_time_systems_continuous() & ~(1UL << _game_time_system_player))
+			delta_time_objects_step();
 	}
 
 	return;

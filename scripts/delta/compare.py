@@ -235,11 +235,143 @@ def knock_quantities(series):
     return q
 
 
+def parse_objects(path):
+    """The traced objects' lines (HALO_DELTA_TIME_TRACE_TYPES) by object, each
+    a list of (game time, position, velocity, parent, rest) in order, and
+    the events (hit, end) as (kind, index, game time, position)."""
+    objects = {}
+    events = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            raw = raw.strip()
+            if raw.startswith("obj "):
+                d = dict(item.partition("=")[::2] for item in raw.split()[1:])
+                t = int(d["tick"]) + float(d["phase"])
+                objects.setdefault(d["index"], []).append(
+                    (t, [float(x) for x in d["pos"].split(",")], [float(x) for x in d["vel"].split(",")],
+                     d["parent"], int(d["rest"])))
+            elif raw.startswith("event="):
+                d = dict(item.partition("=")[::2] for item in raw.split())
+                # (during the step: a crossing step ends on the next tick)
+                t = int(d["tick"]) + (1.0 if d["step_whole"] == "1" else float(d["phase"]))
+                events.append((d["event"], d["index"], t, [float(x) for x in d["pos"].split(",")]))
+    for series in objects.values():
+        series.sort(key=lambda s: s[0])
+    return objects, events
+
+
+def arrival(series, point, before):
+    """The game time the path reaches `point` (a hit), from the last line
+    before game time `before` at its velocity: what a tick's line can't
+    show, the hit between it and the next."""
+    last = [s for s in series if s[0] < before - 1e-6 and s[3] == "ffffffff"]
+    if not last:
+        return None
+    t, p, v = last[-1][0], last[-1][1], last[-1][2]
+    speed = math.sqrt(sum(x * x for x in v))
+    return None if speed == 0 else t + math.dist(p, point) / speed
+
+
+def proj_quantities(path, distance):
+    """proj.sh's quantities: the first shot (from tick 100) and the grenade
+    (thrown at 200)."""
+    lines = samples(parse(path))
+    objects, events = parse_objects(path)
+    q = {}
+    player = at(lines, 100, 1)
+    first = lambda lo, hi: next((i for i, s in sorted(objects.items(), key=lambda kv: kv[1][0][0]) if lo <= s[0][0] < hi), None)
+    shot = first(100, 150)
+    if shot is not None:
+        series = [s for s in objects[shot] if s[3] == "ffffffff"]
+        reach = crossing(series, 0, 1e9, lambda s: math.hypot(s[1][0] - player[0], s[1][1] - player[1]), distance)
+        q[f"shot: time to {distance:g} units"] = None if reach is None else (reach - 100) / 30.0
+        hit = next((e for e in events if e[0] == "hit" and e[1] == shot), None)
+        end = next((e for e in events if e[0] == "end" and e[1] == shot), None)
+        if hit:
+            q["shot: impact x"] = hit[3][0]
+            q["shot: impact y"] = hit[3][1]
+            q["shot: impact z"] = hit[3][2]
+            t = arrival(objects[shot], hit[3], hit[2])
+            q["shot: time to impact"] = None if t is None else (t - 100) / 30.0
+        q["shot: end (sub-tick)"] = None if end is None else (end[2] - 100) / 30.0
+    grenade = first(200, 1e9)
+    if grenade is not None:
+        series = objects[grenade]
+        free = [s for s in series if s[3] == "ffffffff"]
+        release = free[0]
+        hits = [e for e in events if e[0] == "hit" and e[1] == grenade]
+        end = next((e for e in events if e[0] == "end" and e[1] == grenade), None)
+        first_hit = hits[0] if hits else None
+        flight = [s for s in free if first_hit is None or s[0] <= first_hit[2]]
+        q["grenade: release (tick)"] = release[0]
+        q["grenade: apex"] = max(s[1][2] for s in flight) - release[1][2]
+        if first_hit:
+            q["grenade: landing x"] = first_hit[3][0]
+            q["grenade: landing y"] = first_hit[3][1]
+            q["grenade: landing z"] = first_hit[3][2]
+            t = arrival(series, first_hit[3], first_hit[2])
+            q["grenade: air time"] = None if t is None else (t - release[0]) / 30.0
+        q["grenade: bounces"] = float(len(hits))
+        rest = next((s for s in free if s[4]), None)
+        if rest:
+            q["grenade: rest x"] = rest[1][0]
+            q["grenade: rest y"] = rest[1][1]
+            q["grenade: rest z"] = rest[1][2]
+            q["grenade: settle (sub-tick)"] = (rest[0] - release[0]) / 30.0
+        last = free[-1]
+        q["grenade: last x"] = last[1][0]
+        q["grenade: last y"] = last[1][1]
+        q["grenade: fuse (from release)"] = None if end is None else (end[2] - release[0]) / 30.0
+    return q
+
+
+def item_quantities(path, start, end):
+    """item.sh's quantities: each item let go after game time `start` (the
+    kill), its first landing, where and when it came to rest, and where it
+    is at `end`."""
+    objects, _ = parse_objects(path)
+    q = {}
+    dropped = sorted((s[0][0], i) for i, s in objects.items()
+                     if any(x[3] == "ffffffff" and x[0] >= start and not x[4] for x in s))
+    for number, (_, index) in enumerate(dropped):
+        series = [s for s in objects[index] if s[0] >= start and s[3] == "ffffffff"]
+        name = f"item {number}"
+        released = series[0]
+        rest = next((s for s in series if s[4]), None)
+        at_tick = next((s for s in series if s[4] and s[0] == int(s[0])), None)
+        q[f"{name}: let go (tick)"] = released[0]
+        # (the first time it moves up again after falling: the first bounce)
+        bounce = next((b for a, b in zip(series, series[1:]) if a[2][2] < 0 <= b[2][2] and b[0] > released[0] + 1), None)
+        if bounce:
+            q[f"{name}: first bounce (sub-tick)"] = (bounce[0] - released[0]) / 30.0
+        q[f"{name}: settle (sub-tick)"] = None if rest is None else (rest[0] - released[0]) / 30.0
+        q[f"{name}: settle (at ticks)"] = None if at_tick is None else (at_tick[0] - released[0]) / 30.0
+        if rest:
+            q[f"{name}: rest x"] = rest[1][0]
+            q[f"{name}: rest y"] = rest[1][1]
+            q[f"{name}: rest z"] = rest[1][2]
+        last = [s for s in series if s[0] <= end][-1]
+        q[f"{name}: at {end:g} x"] = last[1][0]
+        q[f"{name}: at {end:g} y"] = last[1][1]
+        q[f"{name}: at {end:g} z"] = last[1][2]
+    return q
+
+
 def table(args):
     names = None
     columns = []
     measure = {"ledge": ledge_quantities, "knock": knock_quantities}.get(args.mode, quantities)
     for path in args.traces:
+        if args.mode == "item":
+            q = item_quantities(path, args.start, args.end)
+            names = names or list(q)
+            columns.append(q)
+            continue
+        if args.mode == "proj":
+            q = proj_quantities(path, args.distance)
+            names = names or list(q)
+            columns.append(q)
+            continue
         q = measure(samples(parse(path)))
         names = names or list(q)
         columns.append(q)
@@ -250,14 +382,22 @@ def table(args):
         base = columns[0][name]
         row = f"{name:34}"
         for column in columns:
-            value = column[name]
+            value = column.get(name)
             if value is None or base is None:
                 row += f"{'-':>16}"
                 failed = True
                 continue
             deviation = 0.0 if abs(base) < 1e-9 else 100.0 * (value - base) / abs(base)
-            # (a sub-tick time is the finer step's own: shown, not judged)
-            tolerance = None if "sub-tick" in name else 2.0 if "apex" in name else args.tolerance
+            # (a sub-tick time is the finer step's own: shown, not judged;
+            # a place in the proj table is judged by its distance, 5 cm)
+            place = args.mode in ("proj", "item") and name.endswith((" x", " y", " z"))
+            tolerance = None if "sub-tick" in name or "bounces" in name else 2.0 if "apex" in name else args.tolerance
+            if place:
+                off_cm = (value - base) * 30.48
+                mark = "!" if abs(off_cm) > 5.0 else " "
+                failed |= mark == "!"
+                row += f"{value:9.3f}{off_cm:+5.1f}cm{mark}"[:16].rjust(16) if column is not columns[0] else f"{value:16.5f}"
+                continue
             mark = "!" if tolerance is not None and abs(deviation) > tolerance else " "
             failed |= mark == "!"
             row += f"{value:9.4f}{deviation:+6.2f}%{mark}"[:16].rjust(16) if column is not columns[0] else f"{value:16.5f}"
@@ -286,6 +426,17 @@ def main():
     p = sub.add_parser("knock")
     p.add_argument("traces", nargs="+")
     p.add_argument("--tolerance", type=float, default=2.0)
+    p.set_defaults(run=table)
+    p = sub.add_parser("proj")
+    p.add_argument("traces", nargs="+")
+    p.add_argument("--tolerance", type=float, default=2.0)
+    p.add_argument("--distance", type=float, default=15.0)
+    p.set_defaults(run=table)
+    p = sub.add_parser("item")
+    p.add_argument("traces", nargs="+")
+    p.add_argument("--tolerance", type=float, default=2.0)
+    p.add_argument("--start", type=float, default=100.0)
+    p.add_argument("--end", type=float, default=185.0)
     p.set_defaults(run=table)
     p = sub.add_parser("ledge")
     p.add_argument("traces", nargs="+")

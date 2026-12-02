@@ -72,6 +72,9 @@ boolean item_new(
 	long item_index);
 boolean item_update(
 	long item_index);
+/* port: delta time's movement of a step between ticks (items.c) */
+void item_movement_step(
+	long item_index);
 boolean dangerous_items_near_player(
 	void);
 void item_in_unit_inventory(

@@ -77,6 +77,7 @@ symbols in this file:
 #include "scenario/scenario.h"
 #include "sound/game_sound.h"
 #include "units/units.h"
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
 
 /* ---------- constants */
 
@@ -539,6 +540,8 @@ static boolean item_update_internal(
 {
 	struct item_datum *item;
 	struct item_definition *definition;
+	/* port: delta time's step (item_update, below) */
+	struct delta_time_movement movement = delta_time_movement_get();
 
 	item = item_get(item_index);
 	definition = item_definition_get(item->definition_index);
@@ -587,12 +590,24 @@ static boolean item_update_internal(
 					definition->item.flags,
 					_item_definition_antigravity_bit))
 			{
-				new_velocity.k -= global_gravity;
+				new_velocity.k -= global_gravity * movement.scale;
 			}
 
-			new_position.x = item->object.position.x + new_velocity.i;
-			new_position.y = item->object.position.y + new_velocity.j;
-			new_position.z = item->object.position.z + new_velocity.k;
+			/* port: the step's move (delta time, item_update below): s*v_new
+			and, at a step shorter than a tick, (v_new - v)(1 - s)/2, so that
+			the path meets a tick's at every tick */
+			{
+				real_vector3d move;
+
+				move.i = new_velocity.i * movement.scale;
+				move.j = new_velocity.j * movement.scale;
+				move.k = new_velocity.k * movement.scale;
+				if (movement.scale != 1.0f)
+					move.k += (new_velocity.k - item->object.translational_velocity.k) * ((1.0f - movement.scale) * 0.5f);
+				new_position.x = item->object.position.x + move.i;
+				new_position.y = item->object.position.y + move.j;
+				new_position.z = item->object.position.z + move.k;
+			}
 
 			if (collision_test_line(
 					ITEM_UPDATE_COLLISION_TEST_FLAGS,
@@ -603,6 +618,16 @@ static boolean item_update_internal(
 			{
 				long impulse_sound_index;
 				real impact_scale;
+
+				/* port: a hit between ticks (delta time, item_update): the
+				item waits at it to the tick, and takes the rest of that
+				tick's gravity before it answers the hit, as a tick's update
+				takes all of the tick's before it */
+				if (!movement.whole && movement.scale > 0.0f &&
+					!TEST_FLAG(definition->item.flags, _item_definition_antigravity_bit))
+				{
+					new_velocity.k -= global_gravity * (1.0f - game_time_step_phase());
+				}
 
 				point_from_line3d(
 					&new_position,
@@ -764,7 +789,11 @@ static boolean item_update_internal(
 				&marker,
 				1);
 
-			if (TEST_FLAG(item->item.flags, _item_on_structure_bit) &&
+			/* port: (what it rests on looked at on the tick: delta time) */
+			if (!movement.whole)
+			{
+			}
+			else if (TEST_FLAG(item->item.flags, _item_on_structure_bit) &&
 				item->item.rested_surface_index != NONE &&
 				item->item.bsp_index == global_structure_bsp_index_get())
 			{
@@ -824,9 +853,14 @@ static boolean item_update_internal(
 				}
 			}
 
-			item->object.angular_velocity.i *= 0.9f;
-			item->object.angular_velocity.j *= 0.9f;
-			item->object.angular_velocity.k *= 0.9f;
+			/* port: (a tick's damping over the step: delta time) */
+			{
+				real decay = step_decay(0.9f, movement.scale);
+
+				item->object.angular_velocity.i *= decay;
+				item->object.angular_velocity.j *= decay;
+				item->object.angular_velocity.k *= decay;
+			}
 			item_adjust_for_angular_velocity_change(item_index);
 		}
 
@@ -836,6 +870,17 @@ static boolean item_update_internal(
 		{
 			struct object_marker marker;
 			real_vector3d left;
+			/* port: the spin of a tick, or the step's share of it (delta time) */
+			real rotation_sine = item->item.rotation_sine;
+			real rotation_cosine = item->item.rotation_cosine;
+
+			if (movement.scale != 1.0f)
+			{
+				real angle = magnitude3d(&item->object.angular_velocity) * movement.scale;
+
+				rotation_sine = sine(angle);
+				rotation_cosine = cosine(angle);
+			}
 
 			if (!TEST_FLAG(item->object.flags, _object_at_rest_bit) ||
 				!object_get_marker_by_name(
@@ -847,13 +892,13 @@ static boolean item_update_internal(
 				rotate_vector_about_axis(
 					&item->object.forward,
 					&item->item.rotation_axis,
-					item->item.rotation_sine,
-					item->item.rotation_cosine);
+					rotation_sine,
+					rotation_cosine);
 				rotate_vector_about_axis(
 					&item->object.up,
 					&item->item.rotation_axis,
-					item->item.rotation_sine,
-					item->item.rotation_cosine);
+					rotation_sine,
+					rotation_cosine);
 			}
 			else
 			{
@@ -863,13 +908,13 @@ static boolean item_update_internal(
 				rotate_vector_about_axis(
 					&ground_point_matrix.forward,
 					&item->item.rotation_axis,
-					item->item.rotation_sine,
-					item->item.rotation_cosine);
+					rotation_sine,
+					rotation_cosine);
 				rotate_vector_about_axis(
 					&ground_point_matrix.up,
 					&item->item.rotation_axis,
-					item->item.rotation_sine,
-					item->item.rotation_cosine);
+					rotation_sine,
+					rotation_cosine);
 				cross_product3d(
 					&ground_point_matrix.up,
 					&ground_point_matrix.forward,
@@ -900,7 +945,8 @@ static boolean item_update_internal(
 		}
 	}
 
-	if (item->item.detonation_ticks > 0)
+	/* port: (the tick's count and time: delta time) */
+	if (item->item.detonation_ticks > 0 && movement.whole)
 	{
 		--item->item.detonation_ticks;
 		if (item->item.detonation_ticks == 0)
@@ -909,7 +955,7 @@ static boolean item_update_internal(
 		}
 	}
 
-	if (TEST_FLAG(item->item.flags, _item_attached_to_unit_bit))
+	if (TEST_FLAG(item->item.flags, _item_attached_to_unit_bit) && movement.whole)
 	{
 		item->item.last_owned_time = game_time_get();
 	}
@@ -926,17 +972,68 @@ static boolean item_update_internal(
 
 /* ---------- port: item updates' Rust port (halo_sim.c) */
 
-boolean item_update(
+static void item_update_dispatch(
 	long item_index)
 {
 	/* the Rust port's in place of the game's, or (in check mode) the state
 	it is checked from */
 	if (halo_sim_item_update(item_index))
-		return TRUE;
+		return;
 	item_update_internal(item_index);
 	halo_sim_item_update_check(item_index);
+}
+
+/* delta time (port/linux/game/delta_time.h): with the items system
+continuous a free item (a dropped weapon, equipment, garbage) falls and
+bounces every step, by the step's ticks (item_movement_step between ticks,
+item_update in the step that crosses one, a whole tick in the update of the
+tick that made it or let it go): gravity, the move, the spin and the damping
+of the spin at rest are the step's; what it rests on, its detonation count
+and its owner's time are looked at only in the step that crosses a tick. An
+item that hits something between ticks waits at it until the tick, as an old
+tick leaves an item at what it hit for the rest of the tick (a bounce there
+costs the rest of its tick, half a tick on average, which a finer step would
+otherwise not pay: dropped items settled up to 6% sooner at 144). The Rust
+port (crates/halo_map's items::item_update) reads the same movement with the
+step. */
+boolean item_update(
+	long item_index)
+{
+	if (object_moves_continuously(item_index))
+	{
+		struct delta_time_movement tick = delta_time_object_tick_movement(item_index);
+		struct delta_time_movement saved;
+
+		/* (an item that hit something since the last tick waits at it to
+		this tick, as the old tick leaves it at what it hit for the rest of
+		the tick: no movement in this one, a step of none) */
+		if (delta_time_object_stalled(item_index, TRUE))
+			tick.scale = 0.0f;
+		saved = delta_time_movement_set(tick.scale, tick.whole);
+
+		item_update_dispatch(item_index);
+		delta_time_movement_restore(saved);
+	}
+	else
+	{
+		item_update_dispatch(item_index);
+	}
 
 	return TRUE;
+}
+
+/* a step between ticks (delta_time.c's delta_time_objects_step): the
+item's movement alone (above) */
+void item_movement_step(
+	long item_index)
+{
+	struct delta_time_movement saved;
+
+	if (!object_moves_continuously(item_index))
+		return;
+	saved = delta_time_movement_set(delta_time_object_stalled(item_index, FALSE) ? 0.0f : game_time_step_scale(), 0);
+	item_update_dispatch(item_index);
+	delta_time_movement_restore(saved);
 }
 
 /* an item update's calls of the rest of the game, the game's and the Rust
@@ -961,6 +1058,9 @@ long item_call(
 	switch (kind)
 	{
 	case _item_call_impact:
+		/* port: (between ticks it waits at what it hit for the tick:
+		delta time, item_update) */
+		delta_time_object_stall(item_index);
 		{
 			struct collision_result collision;
 			real_point3d new_position;

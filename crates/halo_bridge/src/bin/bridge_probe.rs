@@ -962,7 +962,7 @@ impl CollisionCheck {
                 wander_table: periodic_tables.map(|t| &t[10]),
             };
             let mut random = halo_map::projectile::Random { seed: record.random_seed, directions };
-            let summary = match halo_map::projectile::projectile_update(&world, definition, &mut state, &mut random, &mut context) {
+            let summary = match halo_map::projectile::projectile_update(&world, definition, &mut state, &mut random, &mut context, halo_map::step::Movement::TICK) {
                 Ok(summary) => summary,
                 Err(missing) => {
                     self.projectile_skipped[2] += 1;

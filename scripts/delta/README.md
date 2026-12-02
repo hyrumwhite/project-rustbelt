@@ -49,11 +49,29 @@ slope with a running jump, a crouched walk.
 `knock.sh` (hangemhigh: a frag thrown into a wall at the feet, the blast's
 knockback, `compare.py knock`; `throw@<tick>` in `move:`) are run the same way.
 
+Phase 2's scenarios (each traces its objects every step with
+`HALO_DELTA_TIME_TRACE_TYPES=<object type mask, hex>`: an `obj` line per
+object, and `event=hit` / `event=end` lines for a projectile's hits and its
+end, at the point hit):
+
+    scripts/delta/proj.sh <rate> <label>   # bloodgulch: one shot (WEAPON, PITCH) at 100, a grenade at 200
+    scripts/delta/item.sh <rate> <label>   # bloodgulch: the player killed at KILL (100): its weapon and grenades drop
+    scripts/delta/ai.sh <rate> <label>     # a campaign level's AI left alive (AI_MAP=b30 TELEPORT= TICKS=1100: the beach)
+
+`compare.py proj` (`--distance` for the shot's time to a distance) and
+`compare.py item` read them. A level whose player dies reverts about 92
+ticks later: keep `TICKS` under it. The AI's paths are its decisions', which
+part at any difference in where a biped stands: ai.sh is read for walk speeds
+and the move over each tick against the velocity, not for where each one
+ends.
+
 ## compare.py
 
     python scripts/delta/compare.py exact <old trace> <delta trace>   # identical tick by tick
     python scripts/delta/compare.py rate <clock trace>                # ticks a second by the wall clock
     python scripts/delta/compare.py table <30 Hz> <60> <120> <144>    # player.sh's quantities by rate
+    python scripts/delta/compare.py proj <30 Hz> <60> ...             # proj.sh's (places judged by 5 cm)
+    python scripts/delta/compare.py item <30 Hz> <60> ...             # item.sh's
 
 ## Checks
 

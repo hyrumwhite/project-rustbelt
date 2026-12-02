@@ -78,6 +78,9 @@ void projectiles_dispose(
 	void);
 void projectile_kill_tracer(
 	long projectile_index);
+/* port: delta time's flight of a step between ticks (projectiles.c) */
+void projectile_movement_step(
+	long projectile_index);
 void projectiles_delete_all(
 	void);
 void projectile_delete(

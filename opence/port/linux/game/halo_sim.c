@@ -1772,9 +1772,10 @@ struct halo_sim_step
 	long delta;
 	/* the systems that run every step (delta_time.h's, a bit each) */
 	unsigned long continuous;
-	/* the step the biped being moved moves by, and whether it counts its
-	ticks (bipeds.c's biped_movement_get: 1 and 1 but for a player's biped
-	moving every step) */
+	/* the step the biped (or other object) being moved moves by, and
+	whether it counts its ticks (bit 0) and follows the ticks' path for
+	every change of its velocity (bit 1; bipeds.c's biped_movement_get,
+	delta_time.c's movement: 1 and 3 outside a continuous object's update) */
 	float movement_scale;
 	long movement_whole;
 };
@@ -4775,6 +4776,14 @@ static void halo_sim_game_step_callback(struct halo_sim_step *out)
 	out->delta = game_time_delta_active() ? 1 : 0;
 	out->continuous = game_time_systems_continuous();
 	biped_movement_get(&out->movement_scale, &out->movement_whole);
+	/* (another object moving every step: delta_time.c's movement) */
+	if (out->movement_scale == 1.0f && (out->movement_whole & 1))
+	{
+		struct delta_time_movement movement = delta_time_movement_get();
+
+		out->movement_scale = movement.scale;
+		out->movement_whole = (movement.whole ? 1 : 0) | 2;
+	}
 }
 
 /* (for the bridge's recording: a gathering of features) */

@@ -221,14 +221,14 @@ fn run(call: &mut ItemCallC, check: bool) -> i32 {
             unsafe { std::slice::from_raw_parts(call.events, call.event_count as usize) }
         };
         let checker = CheckHost { common, events, next: Cell::new(0), difference: Cell::new(None) };
-        item_update(&inputs, &definition, &checker, &mut state);
+        item_update(&inputs, &definition, &checker, &mut state, crate::game_tick::current_step().movement, crate::game_tick::current_step().phase);
         if checker.difference.get().is_none() && checker.next.get() < events.len() {
             checker.differ(checker.next.get(), 5);
         }
         (call.difference_event, call.difference_reason) = checker.difference.get().map_or((-1, 0), |(e, r)| (e as i32, r));
     } else {
         let live = LiveHost { common, callbacks: host.items, still_there: Cell::new(true) };
-        item_update(&inputs, &definition, &live, &mut state);
+        item_update(&inputs, &definition, &live, &mut state, crate::game_tick::current_step().movement, crate::game_tick::current_step().phase);
         call.still_there = live.still_there.get() as u32;
     }
     call.state = state;

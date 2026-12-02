@@ -578,10 +578,11 @@ frame's steps start: port/linux/game/delta_time.h):
 	<from>:<to>=<forward>,<left>  the left stick (-1 to 1; left is to the left)
 	jump@<tick>                    jump held for 3 ticks from it
 	crouch@<from>:<to>             crouch held
-	yaw@<from>:<to>=<a>,<b>        the facing turned from yaw a to b degrees
-	                               (level), held at b after
+	yaw@<from>:<to>=<a>,<b>[,<p>]  the facing turned from yaw a to b degrees
+	                               (at pitch p degrees, level without), held at b after
 	fire@<from>:<to>               the primary trigger held
 	throw@<tick>                   a grenade thrown (the left trigger held 3 ticks)
+	grenade@<tick>                 the other grenades taken (the black button held 3 ticks)
 (<to> excluded). */
 #define TEST_MOVE_ITEMS 32
 enum
@@ -591,13 +592,15 @@ enum
 	_test_move_crouch,
 	_test_move_yaw,
 	_test_move_fire,
-	_test_move_throw
+	_test_move_throw,
+	_test_move_grenade
 };
 static struct
 {
 	int kind;
 	double from, to;
 	double a, b;
+	double pitch;
 } test_move_items[TEST_MOVE_ITEMS];
 static int test_move_item_count;
 
@@ -619,7 +622,7 @@ static void test_move_parse(const char *text)
 	buffer[sizeof(buffer) - 1] = 0;
 	for (item = strtok(buffer, ";"); item && test_move_item_count < TEST_MOVE_ITEMS; item = strtok(NULL, ";"))
 	{
-		double from = 0, to = 0, a = 0, b = 0;
+		double from = 0, to = 0, a = 0, b = 0, pitch = 0;
 		int kind = -1;
 
 		if (sscanf(item, "jump@%lf", &from) == 1)
@@ -636,7 +639,12 @@ static void test_move_parse(const char *text)
 			kind = _test_move_throw;
 			to = from + 3;
 		}
-		else if (sscanf(item, "yaw@%lf:%lf=%lf,%lf", &from, &to, &a, &b) == 4)
+		else if (sscanf(item, "grenade@%lf", &from) == 1)
+		{
+			kind = _test_move_grenade;
+			to = from + 3;
+		}
+		else if (sscanf(item, "yaw@%lf:%lf=%lf,%lf,%lf", &from, &to, &a, &b, &pitch) >= 4)
 			kind = _test_move_yaw;
 		else if (sscanf(item, "%lf:%lf=%lf,%lf", &from, &to, &a, &b) == 4)
 			kind = _test_move_stick;
@@ -650,6 +658,7 @@ static void test_move_parse(const char *text)
 		test_move_items[test_move_item_count].to = to;
 		test_move_items[test_move_item_count].a = a;
 		test_move_items[test_move_item_count].b = b;
+		test_move_items[test_move_item_count].pitch = pitch;
 		test_move_item_count++;
 	}
 }
@@ -682,9 +691,13 @@ static void test_move_gamepad(XINPUT_GAMEPAD *pad)
 					f = 1.0;
 				yaw = (test_move_items[index].a + (test_move_items[index].b - test_move_items[index].a) * f) *
 					(3.14159265358979 / 180.0);
-				facing[0] = (float)cos(yaw);
-				facing[1] = (float)sin(yaw);
-				facing[2] = 0.0f;
+				{
+					double pitch = test_move_items[index].pitch * (3.14159265358979 / 180.0);
+
+					facing[0] = (float)(cos(yaw) * cos(pitch));
+					facing[1] = (float)(sin(yaw) * cos(pitch));
+					facing[2] = (float)sin(pitch);
+				}
 				player_control_set_facing(0, facing);
 			}
 			continue;
@@ -708,6 +721,9 @@ static void test_move_gamepad(XINPUT_GAMEPAD *pad)
 			break;
 		case _test_move_throw:
 			pad->bAnalogButtons[XINPUT_GAMEPAD_LEFT_TRIGGER] = 255;
+			break;
+		case _test_move_grenade:
+			pad->bAnalogButtons[XINPUT_GAMEPAD_BLACK] = 255;
 			break;
 		}
 	}

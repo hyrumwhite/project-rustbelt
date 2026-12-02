@@ -703,7 +703,7 @@ pub unsafe extern "C" fn halo_sim_projectile_update(call: *mut ProjectileUpdateC
     let mut random = Random { seed: unsafe { *call.random_seed }, directions };
     let snapshot = *call;
     let mut host = LiveHost { callbacks, objects: &prepared.objects, structure: &prepared.structure, call: &snapshot, wander_table };
-    let result = projectile_update(&world, &prepared.definition, &mut state, &mut random, &mut host);
+    let result = projectile_update(&world, &prepared.definition, &mut state, &mut random, &mut host, crate::game_tick::current_step().movement);
     // SAFETY: as above
     unsafe { *call.random_seed = random.seed };
     call.state = state;
@@ -752,7 +752,7 @@ pub unsafe extern "C" fn halo_sim_projectile_check(call: *mut ProjectileUpdateCa
     let mut random = Random { seed: unsafe { *call.random_seed }, directions };
     let snapshot = *call;
     let mut host = CheckHost { objects: &prepared.objects, call: &snapshot, events, next: 0, wander_table, difference: None };
-    let result = projectile_update(&world, &prepared.definition, &mut state, &mut random, &mut host);
+    let result = projectile_update(&world, &prepared.definition, &mut state, &mut random, &mut host, crate::game_tick::current_step().movement);
     // SAFETY: as above
     unsafe { *call.random_seed = random.seed };
     call.state = state;

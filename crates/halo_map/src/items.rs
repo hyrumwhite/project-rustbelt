@@ -277,8 +277,21 @@ fn align_to_normal_and_point(
 }
 
 /// `item_update` (a part of every item's: weapons', equipment's and
-/// garbage's, before their own).
-pub fn item_update(inputs: &ItemInputs, definition: &ItemDefinition, host: &dyn ItemHost, item: &mut ItemState) {
+/// garbage's, before their own). `movement` is the step it moves by (delta
+/// time, the game's items.c): gravity, the move, the spin and the spin's
+/// damping at rest are its share of a tick's; what the item rests on, its
+/// detonation count and its owner's time only when it is whole.
+/// [`crate::step::Movement::TICK`]: the old game. `phase` is the game
+/// clock's place in the tick after the step (a hit between ticks takes the
+/// rest of the tick's gravity before it is answered, as the game's does).
+pub fn item_update(
+    inputs: &ItemInputs,
+    definition: &ItemDefinition,
+    host: &dyn ItemHost,
+    item: &mut ItemState,
+    movement: crate::step::Movement,
+    phase: f32,
+) {
     if item.object_flags & OBJECT_CONNECTED_TO_MAP != 0 && item.parent_object_index == NONE {
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if definition.flags & ITEM_ALWAYS_MAINTAINS_Z_UP != 0 && !((item.up[2] - 1.0).abs() < 0.0001) {
@@ -293,14 +306,27 @@ pub fn item_update(inputs: &ItemInputs, definition: &ItemDefinition, host: &dyn 
         if item.object_flags & OBJECT_AT_REST == 0 {
             let mut new_velocity = item.translational_velocity;
             if definition.flags & ITEM_ANTIGRAVITY == 0 {
-                new_velocity[2] -= inputs.global_gravity;
+                new_velocity[2] -= inputs.global_gravity * movement.scale;
+            }
+            // (the step's move: s*v_new and, at a step shorter than a tick,
+            // (v_new - v)(1 - s)/2, so that the path meets a tick's at every
+            // tick; delta time)
+            let mut step_move = [new_velocity[0] * movement.scale, new_velocity[1] * movement.scale, new_velocity[2] * movement.scale];
+            if movement.scale != 1.0 {
+                step_move[2] += (new_velocity[2] - item.translational_velocity[2]) * ((1.0 - movement.scale) * 0.5);
             }
             let mut new_position =
-                [item.position[0] + new_velocity[0], item.position[1] + new_velocity[1], item.position[2] + new_velocity[2]];
+                [item.position[0] + step_move[0], item.position[1] + step_move[1], item.position[2] + step_move[2]];
             // (collision_test_line)
             let vector = [new_position[0] - item.position[0], new_position[1] - item.position[1], new_position[2] - item.position[2]];
             let collision = host.test_vector(COLLISION_TEST_FLAGS, item.position, vector, item.ignore_object_index as u32);
             if let Some(kind) = collision.kind {
+                // (a hit between ticks: the rest of the tick's gravity
+                // before it is answered, as a tick's update takes all of it;
+                // delta time)
+                if !movement.whole && movement.scale > 0.0 && definition.flags & ITEM_ANTIGRAVITY == 0 {
+                    new_velocity[2] -= inputs.global_gravity * (1.0 - phase);
+                }
                 let n = [collision.plane[0], collision.plane[1], collision.plane[2]];
                 new_position = point_from_line3(new_position, n, 0.05);
 
@@ -408,7 +434,9 @@ pub fn item_update(inputs: &ItemInputs, definition: &ItemDefinition, host: &dyn 
             host.call(item, &translate);
         } else if definition.flags & ITEM_ANTIGRAVITY == 0 {
             let gravity = [0.0 * inputs.global_gravity, 0.0 * inputs.global_gravity, -inputs.global_gravity];
-            if item.item_flags & ITEM_ON_STRUCTURE != 0
+            // (what it rests on looked at on the tick: delta time)
+            if !movement.whole {
+            } else if item.item_flags & ITEM_ON_STRUCTURE != 0
                 && item.rested_surface_index as i32 != NONE
                 && item.bsp_index == inputs.structure_bsp_index
             {
@@ -434,21 +462,29 @@ pub fn item_update(inputs: &ItemInputs, definition: &ItemDefinition, host: &dyn 
                 }
             }
 
-            item.angular_velocity = [item.angular_velocity[0] * 0.9, item.angular_velocity[1] * 0.9, item.angular_velocity[2] * 0.9];
+            let decay = crate::step::step_decay(0.9, movement.scale);
+            item.angular_velocity = [item.angular_velocity[0] * decay, item.angular_velocity[1] * decay, item.angular_velocity[2] * decay];
             adjust_for_angular_velocity_change(item);
         }
 
         if item.item_flags & ITEM_HAS_NONZERO_ANGULAR_VELOCITY != 0 {
+            // (the spin of a tick, or the step's share of it: delta time)
+            let (rotation_sine, rotation_cosine) = if movement.scale != 1.0 {
+                let angle = magnitude3(item.angular_velocity) * movement.scale;
+                (sine(angle), cosine(angle))
+            } else {
+                (item.rotation_sine, item.rotation_cosine)
+            };
             let marker = if item.object_flags & OBJECT_AT_REST == 0 { None } else { ground_point(definition, inputs, item) };
             match marker {
                 None => {
-                    rotate_vector_about_axis(&mut item.forward, item.rotation_axis, item.rotation_sine, item.rotation_cosine);
-                    rotate_vector_about_axis(&mut item.up, item.rotation_axis, item.rotation_sine, item.rotation_cosine);
+                    rotate_vector_about_axis(&mut item.forward, item.rotation_axis, rotation_sine, rotation_cosine);
+                    rotate_vector_about_axis(&mut item.up, item.rotation_axis, rotation_sine, rotation_cosine);
                 }
                 Some(marker) => {
                     let mut m = marker.matrix;
-                    rotate_vector_about_axis(&mut m.forward, item.rotation_axis, item.rotation_sine, item.rotation_cosine);
-                    rotate_vector_about_axis(&mut m.up, item.rotation_axis, item.rotation_sine, item.rotation_cosine);
+                    rotate_vector_about_axis(&mut m.forward, item.rotation_axis, rotation_sine, rotation_cosine);
+                    rotate_vector_about_axis(&mut m.up, item.rotation_axis, rotation_sine, rotation_cosine);
                     m.left = cross3(m.up, m.forward);
                     m.forward = cross3(m.left, m.up);
                     normalize3(&mut m.forward);
@@ -464,14 +500,14 @@ pub fn item_update(inputs: &ItemInputs, definition: &ItemDefinition, host: &dyn 
         }
     }
 
-    if item.detonation_ticks > 0 {
+    if item.detonation_ticks > 0 && movement.whole {
         item.detonation_ticks -= 1;
         if item.detonation_ticks == 0 {
             host.call(item, &ItemCall { kind: call::DETONATE, ..Default::default() });
         }
     }
 
-    if item.item_flags & ITEM_ATTACHED_TO_UNIT != 0 {
+    if item.item_flags & ITEM_ATTACHED_TO_UNIT != 0 && movement.whole {
         item.last_owned_time = inputs.game_time;
     }
 }

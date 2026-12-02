@@ -143,6 +143,21 @@ symbols in this file:
 #include "units/units.h"
 #include "bevy_bridge.h"
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
+
+/* port: the simulation stepped by the frame's time (delta mode,
+port/linux/game/delta_time.h). With the projectiles system continuous a
+projectile flies every step, by the step's ticks (projectile_movement_step
+between ticks, projectile_update in the step that crosses one, a whole tick
+in the update of the tick that made it): the flight's time is the step's
+(time_remaining starts at it, a collision leaves its share of it), and so
+are the guided turn and the spin; the timers (arming, deceleration,
+detonation) and the function values count only in the step that crosses a
+tick. A bounce in contact with the ground, its speed into the surface no
+more than the step's gravity, takes the step's share of its friction. The
+movement is delta_time_movement_get()'s: 1 and whole outside it, the old
+game exactly. The Rust port (crates/halo_map's projectile_update) reads the
+same movement with the step. */
 
 /* ---------- constants */
 
@@ -705,7 +720,7 @@ void projectile_accelerate(
 	return;
 }
 
-boolean projectile_update(
+static boolean projectile_update_internal(
 	long projectile_index)
 {
 	struct projectile_datum *projectile;
@@ -714,10 +729,12 @@ boolean projectile_update(
 	short collision_count;
 	boolean flyby_sound_played;
 	boolean detonation_timer_running;
+	/* port: delta time's step (above) */
+	struct delta_time_movement movement = delta_time_movement_get();
 
 	projectile = projectile_get(projectile_index);
 	definition = projectile_definition_get(projectile->definition_index);
-	time_remaining = 1.0f;
+	time_remaining = movement.scale;
 	collision_count = 0;
 	flyby_sound_played = FALSE;
 	/* port: recorded for a Bevy renderer to replay (bevy_bridge.c) */
@@ -740,6 +757,9 @@ boolean projectile_update(
 	if (halo_sim_projectile_update(projectile_index, &collision_count, &time_remaining))
 		goto projectile_update_flown;
 
+	/* port: (the timers on the tick: delta time, above) */
+	if (movement.whole)
+	{
 	projectile->projectile.arming_time += projectile->projectile.arming_time_delta;
 	projectile->projectile.deceleration_timer += projectile->projectile.deceleration_timer_delta;
 
@@ -774,6 +794,7 @@ boolean projectile_update(
 	}
 
 	projectile_export_function_values(projectile_index);
+	}
 
 	while (time_remaining > 0.0f &&
 		(projectile->projectile.action == _projectile_action_none ||
@@ -805,7 +826,8 @@ boolean projectile_update(
 			definition->projectile.guided_angular_velocity > 0.0f)
 		{
 			struct object_datum *target = object_get(projectile->projectile.target_object_index);
-			real angular_velocity = definition->projectile.guided_angular_velocity * (1.0f / TICKS_PER_SECOND);
+			/* port: (the step's share of a tick's turn: delta time, above) */
+			real angular_velocity = definition->projectile.guided_angular_velocity * (1.0f / TICKS_PER_SECOND) * movement.scale;
 			real target_distance;
 			real wander_scale;
 			real_point3d target_point;
@@ -982,7 +1004,8 @@ boolean projectile_update(
 			(moved = TRUE) &&
 			projectile_collision_test_line(projectile_index, &new_position, &collision))
 		{
-			time_remaining = 1.0f - collision.t;
+			/* port: (the step's share of what is left: delta time, above) */
+			time_remaining = movement.scale * (1.0f - collision.t);
 			new_velocity.k += gravity_acceleration * time_remaining;
 			if (final_speed != 0.0f)
 			{
@@ -994,6 +1017,14 @@ boolean projectile_update(
 
 			if (collision.plane.n.k > 0.3f)
 				SET_FLAG(projectile->projectile.flags, _projectile_collided_once_bit, TRUE);
+			/* port: (the delta time harness's trace, at the point hit: delta_time.c) */
+			{
+				real_point3d at = projectile->object.position;
+
+				projectile->object.position = collision.point;
+				delta_time_trace_object_event(projectile_index, "hit");
+				projectile->object.position = at;
+			}
 			if (collision.type == _collision_result_object)
 				bevy_bridge_projectile_touched_object();
 
@@ -1073,6 +1104,8 @@ projectile_update_flown:
 		/* the detonated projectile is deleted below */
 
 	case _projectile_action_disappear:
+		/* port: (the delta time harness's trace, delta_time.c) */
+		delta_time_trace_object_event(projectile_index, "end");
 		object_delete(projectile_index);
 		break;
 	}
@@ -1086,6 +1119,42 @@ projectile_update_flown:
 	profile_exit(projectile_update_section);
 
 	return TRUE;
+}
+
+/* port: the tick's update: a projectile flying every step by the tick's
+step (delta time, above), anything else as the old game */
+boolean projectile_update(
+	long projectile_index)
+{
+	boolean result;
+
+	if (object_moves_continuously(projectile_index))
+	{
+		struct delta_time_movement tick = delta_time_object_tick_movement(projectile_index);
+		struct delta_time_movement saved = delta_time_movement_set(tick.scale, tick.whole);
+
+		result = projectile_update_internal(projectile_index);
+		delta_time_movement_restore(saved);
+	}
+	else
+	{
+		result = projectile_update_internal(projectile_index);
+	}
+	return result;
+}
+
+/* port: a step between ticks (delta_time.c's delta_time_objects_step): the
+flight alone, by the step's ticks; a hit's detonation as in a tick */
+void projectile_movement_step(
+	long projectile_index)
+{
+	struct delta_time_movement saved;
+
+	if (!object_moves_continuously(projectile_index))
+		return;
+	saved = delta_time_movement_set(game_time_step_scale(), 0);
+	projectile_update_internal(projectile_index);
+	delta_time_movement_restore(saved);
 }
 
 /* ---------- private code */
@@ -1636,12 +1705,33 @@ static void projectile_collision(
 		real_vector3d parallel;
 		real_vector3d perpendicular;
 
+		/* port: a bounce in contact, its speed into the surface no more than
+		a tick's gravity, takes the step's share of the friction along the
+		surface, as many ticks' worth of it at any step (delta time, above):
+		a tick's friction, k, as k^w, w the speed into it against a tick's
+		gravity, no less than the step's ticks and no more than 1 */
+		real keep_perpendicular = 1.0f - material_response->perpendicular_friction;
+		real movement_scale = delta_time_movement_get().scale;
+
 		component_vectors_from_direction3d(new_velocity, &collision->plane.n, &parallel, &perpendicular);
-		new_velocity->i = (1.0f - material_response->perpendicular_friction) * perpendicular.i -
+		if (movement_scale != 1.0f)
+		{
+			real gravity = global_gravity * (TEST_FLAG(projectile->object.flags, _object_wholly_under_media_bit) ?
+				definition->projectile.water_gravity_scale : definition->projectile.air_gravity_scale);
+			real share = 1.0f;
+
+			if (gravity > 0.0f)
+			{
+				share = -dot_product3d(new_velocity, &collision->plane.n) / gravity;
+				share = PIN(share, movement_scale, 1.0f);
+			}
+			keep_perpendicular = step_decay(keep_perpendicular, share);
+		}
+		new_velocity->i = keep_perpendicular * perpendicular.i -
 			(1.0f - material_response->parallel_friction) * parallel.i;
-		new_velocity->j = (1.0f - material_response->perpendicular_friction) * perpendicular.j -
+		new_velocity->j = keep_perpendicular * perpendicular.j -
 			(1.0f - material_response->parallel_friction) * parallel.j;
-		new_velocity->k = (1.0f - material_response->perpendicular_friction) * perpendicular.k -
+		new_velocity->k = keep_perpendicular * perpendicular.k -
 			(1.0f - material_response->parallel_friction) * parallel.k;
 	}
 	else if (response != _projectile_material_response_overpenetrate)
@@ -2081,6 +2171,17 @@ static void projectile_move(
 	struct projectile_datum *projectile = projectile_get(projectile_index);
 	struct projectile_definition const *definition = projectile_definition_get(projectile->definition_index);
 	real_vector3d movement;
+	/* port: the spin of a tick, or the step's share of it (delta time, above) */
+	real rotation_sine = projectile->projectile.rotation_sine;
+	real rotation_cosine = projectile->projectile.rotation_cosine;
+
+	if (delta_time_movement_get().scale != 1.0f)
+	{
+		real angle = magnitude3d(&projectile->object.angular_velocity) * delta_time_movement_get().scale;
+
+		rotation_sine = sine(angle);
+		rotation_cosine = cosine(angle);
+	}
 
 	vector_from_points3d(&projectile->object.position, new_position, &movement);
 	if (!*flyby_sound_played &&
@@ -2145,8 +2246,8 @@ static void projectile_move(
 		rotate_vector_about_axis(
 			&projectile->object.up,
 			&projectile->object.forward,
-			projectile->projectile.rotation_sine,
-			projectile->projectile.rotation_cosine);
+			rotation_sine,
+			rotation_cosine);
 	}
 	else if (TEST_FLAG(projectile->projectile.flags, _projectile_has_nonzero_angular_velocity_bit))
 	{
@@ -2155,13 +2256,13 @@ static void projectile_move(
 		rotate_vector_about_axis(
 			&projectile->object.forward,
 			&projectile->projectile.rotation_axis,
-			projectile->projectile.rotation_sine,
-			projectile->projectile.rotation_cosine);
+			rotation_sine,
+			rotation_cosine);
 		rotate_vector_about_axis(
 			&projectile->object.up,
 			&projectile->projectile.rotation_axis,
-			projectile->projectile.rotation_sine,
-			projectile->projectile.rotation_cosine);
+			rotation_sine,
+			rotation_cosine);
 		normalize3d(&projectile->object.forward);
 		cross_product3d(&projectile->object.up, &projectile->object.forward, &left);
 		cross_product3d(&projectile->object.forward, &left, &projectile->object.up);

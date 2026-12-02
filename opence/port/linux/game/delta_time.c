@@ -16,6 +16,7 @@ test's docs/delta-time-plan.md). The stepping itself is game_time.c's.
 #include "game/players.h"
 #include "units/units.h"
 #include "units/bipeds.h"
+#include "items/projectiles.h"
 #include "delta_time.h"
 
 #include <stdio.h>
@@ -35,6 +36,9 @@ int halo_sim_step_helpers(float (**decay)(float k, float s), float (**ease)(floa
 static char const *const delta_time_system_names[NUMBER_OF_GAME_TIME_SYSTEMS + 1] =
 {
 	"player",
+	"projectiles",
+	"items",
+	"bipeds",
 	NULL
 };
 
@@ -43,8 +47,20 @@ continuous when HALO_DELTA_TIME_SYSTEMS is unset */
 static unsigned char const delta_time_system_moved[NUMBER_OF_GAME_TIME_SYSTEMS + 1] =
 {
 	1, /* player */
+	1, /* projectiles */
+	1, /* items */
+	1, /* bipeds */
 	0
 };
+
+/* the movement of the object being updated (delta_time.h) */
+static struct delta_time_movement delta_time_movement = { 1.0f, 1 };
+/* the objects (a bit each, by absolute index) made or let go in this tick,
+whose update in it moves them a whole tick */
+static unsigned long delta_time_fresh[(MAXIMUM_OBJECTS_PER_MAP + 31) / 32];
+/* the objects (a bit each) that hit something between ticks and wait at it
+for the next tick (delta_time_object_stall) */
+static unsigned long delta_time_stalled[(MAXIMUM_OBJECTS_PER_MAP + 31) / 32];
 
 static struct
 {
@@ -68,6 +84,11 @@ static struct
 	long trace_objects_to;
 	int trace_quit;
 	unsigned long trace_start;
+	/* HALO_DELTA_TIME_TRACE_TYPES=<mask, hex>: each step a line for each
+	object of these types (1 << _object_type_...), and their ends */
+	unsigned long trace_types;
+	long trace_tick;
+	float trace_phase;
 } delta_time_globals;
 
 /* ---------- switches */
@@ -176,6 +197,177 @@ unsigned long game_time_systems_continuous(
 			mask |= 1UL << system;
 	}
 	return mask;
+}
+
+/* ---------- continuous objects */
+
+short object_continuous_system(
+	long object_index)
+{
+	struct object_datum *object = object_try_and_get(object_index);
+
+	if (!object)
+		return NONE;
+	switch (object->object.type)
+	{
+	case _object_type_biped:
+		if (object->object.parent_object_index != NONE)
+			return NONE;
+		return unit_get(object_index)->unit.player_index != NONE ? _game_time_system_player : _game_time_system_bipeds;
+
+	case _object_type_projectile:
+		return _game_time_system_projectiles;
+
+	case _object_type_weapon:
+	case _object_type_equipment:
+	case _object_type_garbage:
+		return _game_time_system_items;
+	}
+	return NONE;
+}
+
+int object_moves_continuously(
+	long object_index)
+{
+	short system = object_continuous_system(object_index);
+
+	return system != NONE && game_time_system_continuous(system);
+}
+
+struct delta_time_movement delta_time_movement_set(
+	float scale,
+	long whole)
+{
+	struct delta_time_movement saved = delta_time_movement;
+
+	delta_time_movement.scale = scale;
+	delta_time_movement.whole = whole;
+	return saved;
+}
+
+void delta_time_movement_restore(
+	struct delta_time_movement saved)
+{
+	delta_time_movement = saved;
+}
+
+struct delta_time_movement delta_time_movement_get(
+	void)
+{
+	return delta_time_movement;
+}
+
+struct delta_time_movement delta_time_object_tick_movement(
+	long object_index)
+{
+	struct delta_time_movement movement;
+
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+
+	movement.scale = game_time_step_scale();
+	movement.whole = game_time_step_whole() ? 1 : 0;
+	if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP &&
+		(delta_time_fresh[absolute_index >> 5] & (1UL << (absolute_index & 31))))
+	{
+		delta_time_fresh[absolute_index >> 5] &= ~(1UL << (absolute_index & 31));
+		movement.scale = 1.0f;
+	}
+	return movement;
+}
+
+void delta_time_object_fresh(
+	long object_index)
+{
+	long absolute_index;
+
+	if (object_index == NONE)
+	{
+		memset(delta_time_fresh, 0, sizeof(delta_time_fresh));
+		return;
+	}
+	/* (only in a tick: one let go between ticks moves from the step it
+	is let go in) */
+	if (!game_time_delta_active() || !game_time_step_whole())
+		return;
+	absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP)
+	{
+		delta_time_fresh[absolute_index >> 5] |= 1UL << (absolute_index & 31);
+		delta_time_stalled[absolute_index >> 5] &= ~(1UL << (absolute_index & 31));
+	}
+}
+
+void delta_time_object_stall(
+	long object_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+
+	if (!game_time_delta_active() || delta_time_movement.whole)
+		return;
+	if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP)
+		delta_time_stalled[absolute_index >> 5] |= 1UL << (absolute_index & 31);
+}
+
+int delta_time_object_stalled(
+	long object_index,
+	int clear)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	int stalled;
+
+	if (absolute_index < 0 || absolute_index >= MAXIMUM_OBJECTS_PER_MAP)
+		return FALSE;
+	stalled = (delta_time_stalled[absolute_index >> 5] & (1UL << (absolute_index & 31))) != 0;
+	if (clear)
+		delta_time_stalled[absolute_index >> 5] &= ~(1UL << (absolute_index & 31));
+	return stalled;
+}
+
+void delta_time_objects_step(
+	void)
+{
+	short index;
+	unsigned long seed;
+
+	/* (what the movement draws between ticks, the bounces' noise, is
+	drawn from the seed the last tick left and given back after: the game's
+	random numbers advance by ticks alone, as many a tick at any step) */
+	seed = *get_global_random_seed_address();
+	for (index = 0; index < object_header_data->count; index++)
+	{
+		struct object_header_datum *header = (struct object_header_datum *)object_header_data->data + index;
+		long object_index;
+		short system;
+
+		if (!header->identifier ||
+			!TEST_FLAG(header->flags, _object_header_active_bit) ||
+			TEST_FLAG(header->flags, _object_header_being_created_bit) ||
+			TEST_FLAG(header->flags, _object_header_being_deleted_bit))
+		{
+			continue;
+		}
+		object_index = DATUM_INDEX_NEW(index, header->identifier);
+		system = object_continuous_system(object_index);
+		if (system == NONE || system == _game_time_system_player || !game_time_system_continuous(system))
+			continue;
+		if (object_get(object_index)->object.parent_object_index != NONE)
+			continue;
+		switch (system)
+		{
+		case _game_time_system_projectiles:
+			projectile_movement_step(object_index);
+			break;
+
+		case _game_time_system_items:
+			item_movement_step(object_index);
+			break;
+
+		case _game_time_system_bipeds:
+			biped_movement_step(object_index);
+			break;
+		}
+	}
+	*get_global_random_seed_address() = seed;
 }
 
 /* ---------- the step helpers */
@@ -363,6 +555,8 @@ int delta_time_trace_enabled(
 				delta_time_globals.trace_ticks = ticks && ticks[0] ? atol(ticks) : 0;
 				delta_time_globals.trace_objects_from = 1;
 				delta_time_globals.trace_objects_to = 0;
+				if (getenv("HALO_DELTA_TIME_TRACE_TYPES"))
+					delta_time_globals.trace_types = strtoul(getenv("HALO_DELTA_TIME_TRACE_TYPES"), NULL, 16);
 				if (getenv("HALO_DELTA_TIME_TRACE_OBJECTS"))
 				{
 					sscanf(getenv("HALO_DELTA_TIME_TRACE_OBJECTS"), "%ld,%ld",
@@ -438,6 +632,26 @@ void delta_time_trace_step(
 		position.x, position.y, position.z, float_bits(position.x), float_bits(position.y), float_bits(position.z),
 		velocity.i, velocity.j, velocity.k, float_bits(velocity.i), float_bits(velocity.j), float_bits(velocity.k),
 		object_count, hash, crouch, airborne);
+	delta_time_globals.trace_tick = tick;
+	delta_time_globals.trace_phase = phase;
+	if (delta_time_globals.trace_types)
+	{
+		object_iterator_new(&iterator, delta_time_globals.trace_types, 0);
+		while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+		{
+			if (TEST_FLAG(object_header_get(iterator.index)->flags, _object_header_being_deleted_bit))
+				continue;
+			fprintf(delta_time_globals.trace,
+				"  obj tick=%ld phase=%.9g whole=%d index=%08lx type=%d definition=%08lx parent=%08lx "
+				"pos=%.9g,%.9g,%.9g vel=%.9g,%.9g,%.9g rest=%d\n",
+				tick, phase, whole, (unsigned long)iterator.index, (int)object->object.type,
+				(unsigned long)object->definition_index, (unsigned long)object->object.parent_object_index,
+				object->object.position.x, object->object.position.y, object->object.position.z,
+				object->object.translational_velocity.i, object->object.translational_velocity.j,
+				object->object.translational_velocity.k,
+				TEST_FLAG(object->object.flags, _object_at_rest_bit) ? 1 : 0);
+		}
+	}
 	if (whole && tick >= delta_time_globals.trace_objects_from && tick <= delta_time_globals.trace_objects_to)
 	{
 		object_iterator_new(&iterator, _object_mask_all, 0);
@@ -456,7 +670,7 @@ void delta_time_trace_step(
 	}
 	fflush(delta_time_globals.trace);
 
-	if (delta_time_globals.trace_ticks > 0 && tick >= delta_time_globals.trace_ticks && !delta_time_globals.trace_quit)
+	if (delta_time_globals.trace_ticks > 0 && tick >= delta_time_globals.trace_ticks && !delta_time_globals.trace_quit && delta_time_globals.trace)
 	{
 		delta_time_globals.trace_quit = TRUE;
 		fprintf(delta_time_globals.trace, "# end at tick %ld\n", tick);
@@ -465,4 +679,22 @@ void delta_time_trace_step(
 		platform_log("delta time: traced to tick %ld; quitting", tick);
 		platform_request_quit();
 	}
+}
+
+void delta_time_trace_object_event(
+	long object_index,
+	char const *event)
+{
+	struct object_datum *object;
+
+	if (!delta_time_globals.trace || !delta_time_globals.trace_types)
+		return;
+	object = object_try_and_get(object_index);
+	if (!object || !TEST_FLAG(delta_time_globals.trace_types, object->object.type))
+		return;
+	/* (during a step: the tick and phase it began at, and the step's) */
+	fprintf(delta_time_globals.trace,
+		"  event=%s tick=%ld phase=%.9g step_s=%.9g step_whole=%d index=%08lx pos=%.9g,%.9g,%.9g\n",
+		event, game_time_get(), game_time_step_phase(), game_time_step_scale(), game_time_step_whole(),
+		(unsigned long)object_index, object->object.position.x, object->object.position.y, object->object.position.z);
 }

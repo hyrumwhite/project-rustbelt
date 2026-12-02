@@ -22,17 +22,42 @@ HALO_DELTA_TIME_TRACE_TICKS=<n>  with the trace: the game quits once tick n is t
 
 /* ---------- systems */
 
-/* the systems that can run continuous; later phases add theirs here and
-their names to delta_time.c's delta_time_system_names (none has moved yet:
-every system is boundary, which is the old game exactly) */
+/* the systems that can run continuous; later phases add theirs here, their
+names to delta_time.c's delta_time_system_names and whether they have moved
+to its delta_time_system_moved, and their objects to object_continuous_system
+and delta_time_objects_step. Each is drawn from its state as it stands, not
+blended a tick behind (render_interpolation.c), and moves a whole tick in the
+update of the tick that made it or let it go (delta_time_object_fresh). */
 enum game_time_system
 {
 	/* player-controlled bipeds on foot: their movement every step
 	(bipeds.c's biped_movement_step), their camera and their drawing from
 	their state as it stands (render_interpolation.c) */
 	_game_time_system_player,
+	/* projectiles (grenades among them): their flight every step
+	(projectiles.c's projectile_movement_step), the timers and detonation by
+	time on the tick */
+	_game_time_system_projectiles,
+	/* free items (dropped weapons, equipment, garbage): their fall and
+	bounce every step (items.c's item_movement_step) */
+	_game_time_system_items,
+	/* bipeds on foot other than players' (an AI's, a dead one's): their
+	movement every step (bipeds.c's biped_movement_step), the AI's decisions
+	on the tick */
+	_game_time_system_bipeds,
 
 	NUMBER_OF_GAME_TIME_SYSTEMS
+};
+
+/* the step the object being updated moves by (delta_time_movement_set):
+`scale` ticks, and `whole` whether its update counts ticks (its timers, its
+decisions), which only an update in a step that crosses a tick does. 1 and
+1 outside a continuous object's update: the old game. halo_sim.c hands it to
+the Rust port with the step (crates/halo_map's step::Movement). */
+struct delta_time_movement
+{
+	float scale;
+	long whole;
 };
 
 /* ---------- prototypes */
@@ -48,6 +73,37 @@ int game_time_system_continuous(short system);
 /* the systems game_time_system_continuous answers TRUE for, a bit each (the
 Rust port's, halo_sim.c) */
 unsigned long game_time_systems_continuous(void);
+
+/* the system an object's movement belongs to (a player's biped on foot:
+the player system; a projectile: projectiles; ...), or NONE for one that
+moves only on the tick whatever is continuous */
+short object_continuous_system(long object_index);
+/* whether an object moves every step: its system continuous */
+int object_moves_continuously(long object_index);
+
+/* the movement of the object being updated (above): set returns what it
+replaces, for restore */
+struct delta_time_movement delta_time_movement_set(float scale, long whole);
+void delta_time_movement_restore(struct delta_time_movement saved);
+struct delta_time_movement delta_time_movement_get(void);
+/* the movement an object's update in the tick takes: the step's scale (1 in
+the update an object gets in the tick that made it or let it go: a tick of
+the old game moves such an object a whole tick at once, and the paths must
+meet at every tick), whole */
+struct delta_time_movement delta_time_object_tick_movement(long object_index);
+/* objects.c: an object made (its first update follows) or let go by its
+parent in this tick; NONE at the tick's end, forgetting them */
+void delta_time_object_fresh(long object_index);
+/* an item that hit something in a step between ticks waits where it hit
+until the next tick, as a tick's update leaves an item at what it hit for
+the rest of that tick (items.c): stall marks it (in a step between ticks
+only), stalled answers whether it waits, and clears it when asked (the
+tick's update) */
+void delta_time_object_stall(long object_index);
+int delta_time_object_stalled(long object_index, int clear);
+/* game.c's game_step, a step between ticks: every continuous object's
+movement alone (the player's bipeds are moved before it) */
+void delta_time_objects_step(void);
 
 /* k^s, exactly k when s == 1 (a branch, not a power): a per-tick damping
 factor applied over a step of s ticks. One implementation: crates/halo_map's
@@ -65,5 +121,8 @@ float step_ease_c(float k, float s);
 old path after each tick, with s 1 and whole 1) */
 int delta_time_trace_enabled(void);
 void delta_time_trace_step(long frame, long tick, float scale, int whole, float phase);
+/* HALO_DELTA_TIME_TRACE_TYPES=<object type mask, hex>: an object's end
+(a projectile detonated or gone), its last place, as a trace line */
+void delta_time_trace_object_event(long object_index, char const *event);
 
 #endif

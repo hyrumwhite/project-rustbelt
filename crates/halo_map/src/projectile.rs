@@ -588,10 +588,18 @@ fn periodic_function_evaluate(table: &[u8; 1024], time: f32) -> f32 {
 /// `projectile_update`'s guided steering: the velocity turned toward the
 /// target's centre of mass (wandering about it until close), by the
 /// guided angular velocity.
-fn steer(definition: &ProjectileDefinition, state: &ProjectileState, projectile_index: u32, guidance: &Guidance, table: &[u8; 1024]) -> [f32; 3] {
+/// (`scale`: the step's ticks, delta time: the step's share of a tick's turn)
+fn steer(
+    definition: &ProjectileDefinition,
+    state: &ProjectileState,
+    projectile_index: u32,
+    guidance: &Guidance,
+    table: &[u8; 1024],
+    scale: f32,
+) -> [f32; 3] {
     use std::f32::consts::PI;
     let mut new_velocity = state.velocity;
-    let mut angular_velocity = definition.guided_angular_velocity * (1.0 / 30.0);
+    let mut angular_velocity = definition.guided_angular_velocity * (1.0 / 30.0) * scale;
     angular_velocity *= guidance.guidance_scale;
     let d = [
         guidance.target_center[0] - guidance.projectile_center[0],
@@ -662,17 +670,25 @@ fn calculate_deceleration(definition: &ProjectileDefinition, state: &mut Project
 
 /// One `projectile_update`; `random.seed` is the seed it begins with.
 /// `Err` for an input the game didn't record.
+///
+/// `movement` is the step the projectile flies by (delta time, the game's
+/// projectiles.c): the flight's time starts at its scale and a collision
+/// leaves its share of what is left; the guided turn is its share of a
+/// tick's; the timers count only when it is whole. [`Movement::TICK`]: the
+/// old game.
 pub fn projectile_update(
     world: &World<'_>,
     definition: &ProjectileDefinition,
     state: &mut ProjectileState,
     random: &mut Random<'_>,
     host: &mut dyn ProjectileHost,
+    movement: crate::step::Movement,
 ) -> std::result::Result<UpdateSummary, MissingInput> {
     let mut summary = UpdateSummary::default();
-    let mut time_remaining = 1.0f32;
+    let mut time_remaining = movement.scale;
     let mut collision_count = 0usize;
 
+    if movement.whole {
     state.arming_time += state.arming_time_delta;
     state.deceleration_timer += state.deceleration_timer_delta;
 
@@ -692,6 +708,7 @@ pub fn projectile_update(
         }
     }
     host.timers_updated(state);
+    }
 
     while time_remaining > 0.0
         && (state.action == ACTION_NONE
@@ -706,7 +723,7 @@ pub fn projectile_update(
         if state.target_object_index != -1 && definition.guided_angular_velocity > 0.0 {
             let Some(guidance) = host.guidance(state, summary.steered) else { return Err(MissingInput::Guidance) };
             let Some(table) = host.wander_table() else { return Err(MissingInput::Guidance) };
-            new_velocity = steer(definition, state, host.projectile_index(), &guidance, table);
+            new_velocity = steer(definition, state, host.projectile_index(), &guidance, table, movement.scale);
             summary.steered += 1;
         }
         let mut final_speed = speed;
@@ -779,7 +796,8 @@ pub fn projectile_update(
             let collision = collision_test_line(world, definition, state, new_position);
             location = (collision.location_leaf, collision.location_cluster);
             if collision.kind.is_some() {
-                time_remaining = 1.0 - collision.t;
+                // (the step's share of what is left: delta time)
+                time_remaining = movement.scale * (1.0 - collision.t);
                 new_velocity[2] += gravity_acceleration * time_remaining;
                 if final_speed != 0.0 {
                     let restored = time_remaining * state.deceleration + final_speed;
@@ -802,6 +820,7 @@ pub fn projectile_update(
                     host,
                     collision_count,
                     &mut summary,
+                    movement.scale,
                 )?;
                 collision_count += 1;
                 host.impact_noise(state, collision.point, random);
@@ -893,6 +912,7 @@ fn projectile_collision(
     host: &mut dyn ProjectileHost,
     collision_index: usize,
     summary: &mut UpdateSummary,
+    movement_scale: f32,
 ) -> std::result::Result<(), MissingInput> {
     let mut material_type = collision.material_type;
     let mut material_effect_scale = 0.0f32;
@@ -974,7 +994,25 @@ fn projectile_collision(
         } else {
             ([0.0; 3], *new_velocity)
         };
-        let keep_perpendicular = 1.0 - m.perpendicular_friction;
+        // (a bounce in contact, its speed into the surface no more than a
+        // tick's gravity, takes the step's share of the friction along the
+        // surface: k^w, w that speed against a tick's gravity, held to
+        // [the step's ticks, 1]; delta time, the game's projectiles.c)
+        let mut keep_perpendicular = 1.0 - m.perpendicular_friction;
+        if movement_scale != 1.0 {
+            let gravity = GLOBAL_GRAVITY
+                * if state.object_flags & object_flags::WHOLLY_UNDER_MEDIA != 0 {
+                    definition.water_gravity_scale
+                } else {
+                    definition.air_gravity_scale
+                };
+            let mut share = 1.0f32;
+            if gravity > 0.0 {
+                share = -dot3(*new_velocity, n) / gravity;
+                share = pin(share, movement_scale, 1.0);
+            }
+            keep_perpendicular = crate::step::step_decay(keep_perpendicular, share);
+        }
         let keep_parallel = 1.0 - m.parallel_friction;
         for i in 0..3 {
             new_velocity[i] = keep_perpendicular * perpendicular[i] - keep_parallel * parallel[i];

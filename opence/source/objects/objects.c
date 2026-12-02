@@ -55,6 +55,7 @@ OBJECTS.C
 #include "units/units.h"
 #include "bevy_bridge.h" /* port: port/linux/game/bevy_bridge.c */
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
 long hs_runtime_effect(long kind, long a, long b, long c);
 /* port: object_bounds_cache.c's */
 void object_bounds_cache_update(long object_index, real_point3d const *center, real radius);
@@ -2088,6 +2089,9 @@ void object_detach(
 	child_object->object.angular_velocity = parent_object->object.angular_velocity;
 	child_object->object.parent_node_index = NONE;
 	child_object->object.parent_object_index = NONE;
+	/* port: let go: its update in this tick moves it a whole tick (delta
+	time, delta_time.h) */
+	delta_time_object_fresh(child_object_index);
 
 	object_reconnect_to_map(child_object_index, NULL);
 	object_activate(child_object_index);
@@ -4769,6 +4773,9 @@ void objects_update_call(
 			struct object_header_datum *object_header = (struct object_header_datum *)object_header_data->data + call->a;
 
 			SET_FLAG(object_header->flags, _object_header_being_created_bit, FALSE);
+			/* port: its first update follows: a whole tick's movement for
+			an object moving every step (delta_time.h) */
+			delta_time_object_fresh(DATUM_INDEX_NEW(call->a, object_header->identifier));
 		}
 		break;
 
@@ -4777,6 +4784,7 @@ void objects_update_call(
 		break;
 
 	case _objects_call_garbage_collection:
+		delta_time_object_fresh(NONE);
 		objects_garbage_collection();
 		break;
 	}

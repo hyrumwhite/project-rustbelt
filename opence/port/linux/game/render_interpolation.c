@@ -43,6 +43,7 @@ with their unit, and with what it rides.
 #include "render/render_cameras.h"
 #include "units/units.h"
 #include "units/bipeds.h"
+#include "delta_time.h"
 
 /* port/linux/src/port_config.c */
 int config_boolean(const char *name);
@@ -546,12 +547,12 @@ real render_interpolation_fraction(void)
 	return interpolation_rendering ? interpolation_fraction : 1.0f;
 }
 
-/* Delta time (port/linux/game/delta_time.h): a player's biped that moves
-every step (bipeds.c's biped_moves_continuously), and what it carries, is
-drawn where it is now, not blended a tick behind: its pose as of the last
-tick moved by how far the biped has moved since (its node matrices are made
-once a tick, its movement every step). Whether the object is one, and the
-move. */
+/* Delta time (port/linux/game/delta_time.h): an object that moves every
+step (delta_time.c's object_moves_continuously: a player's biped on foot, a
+projectile, ...), and what it carries, is drawn where it is now, not blended
+a tick behind: its pose as of the last tick moved by how far it has moved
+since (its node matrices are made once a tick, its movement every step).
+Whether the object is one, and the move. */
 static boolean render_interpolation_continuous_offset(
 	long object_index,
 	real_vector3d *offset)
@@ -564,8 +565,19 @@ static boolean render_interpolation_continuous_offset(
 	if (root_index == NONE)
 		return FALSE;
 	root = object_get(root_index);
-	if (root->object.type != _object_type_biped || !biped_moves_continuously(root_index))
+	/* (a player's biped on foot, a projectile, ...: delta_time.c; another
+	than a player's still, its velocity none, is blended as before: whatever
+	moves it, it is on the tick alone, as a cutscene's animation does an AI's
+	biped, which drawn from the latest tick would step at 30 Hz) */
+	if (!object_moves_continuously(root_index))
 		return FALSE;
+	if (object_continuous_system(root_index) != _game_time_system_player &&
+		root->object.translational_velocity.i == 0.0f &&
+		root->object.translational_velocity.j == 0.0f &&
+		root->object.translational_velocity.k == 0.0f)
+	{
+		return FALSE;
+	}
 	root_absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(root_index);
 	if (root_absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
 		return FALSE;
@@ -590,7 +602,7 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 	if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
 		return NULL;
 	record = &interpolated_objects[absolute_index];
-	/* (delta time's continuous player, above: the latest pose, moved) */
+	/* (delta time's continuous objects, above: the latest pose, moved) */
 	if (record->object_index == object_index && record->tick == interpolation_tick &&
 		render_interpolation_continuous_offset(object_index, &continuous_offset))
 	{

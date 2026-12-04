@@ -9,7 +9,7 @@
 set -u
 rate=${1:?rate}; label=${2:?label}
 export TICKS=${TICKS:-1600}
-export HS="(switch_bsp 11)" HS_TIME=1290
+export HS="(switch_bsp ${BSP:-11})" HS_TIME=1290
 export TELEPORT=${TELEPORT:-264.61,-710.59,70.75,180} TELEPORT_TIME=1300
 export TELEPORT_COMMAND="${TELEPORT_COMMAND-"(begin (object_cannot_take_damage (players)) (ai_erase_all))"}"
 export HALO_SIM_HS_COMMAND_LATER="${LIFT_COMMAND:-(device_group_set lift_d_position 1)}" HALO_SIM_HS_COMMAND_LATER_TIME=${LIFT:-1360}

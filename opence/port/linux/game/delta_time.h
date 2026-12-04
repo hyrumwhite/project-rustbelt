@@ -169,6 +169,20 @@ only), stalled answers whether it waits, and clears it when asked (the
 tick's update) */
 void delta_time_object_stall(long object_index);
 int delta_time_object_stalled(long object_index, int clear);
+/* objects.c's object_new: a new object in a slot forgets the marks above
+that the slot's last object left (playtest of 4 December 2026, the class
+audit: they are kept by slot alone) */
+void delta_time_object_created(long object_index);
+/* a note taken at a tick's end and used at the next tick or between ticks
+(a kept biped's, a vehicle's) holds a location, a cluster and a leaf of the
+structure bsp loaded then; a bsp switch made between ticks (players.c's
+trigger volumes, main.c) leaves it naming another bsp's clusters (b40, tick
+22848: cluster 40 of b40_b asked of b40_b3's 31, an EXCEPTION halt). TRUE
+when the note's bsp (delta_time_note_bsp(), taken with the note) is not
+the bsp loaded now: the location is to be found again from the position.
+HALO_DELTA_TIME_NOTE_ANY_BSP=1: never (the old) */
+short delta_time_note_bsp(void);
+int delta_time_note_bsp_stale(short noted_bsp_index);
 /* game.c's game_step, a step between ticks: every continuous object's
 movement alone (the player's bipeds are moved before it) */
 void delta_time_objects_step(void);

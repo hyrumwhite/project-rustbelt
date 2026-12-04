@@ -181,6 +181,16 @@ The drawn-only systems (`aim`, `functions`, `lights`, `cameras`) change no tick:
 by a run at 144 with and without its name (`SYSTEMS=...`) compared with `compare.py exact`, and
 measured by the share of change on tick-crossing frames (21% is even at 144).
 
+The playtest of 4 December 2026's:
+
+    scripts/delta/b40bsp.sh <rate> <label>   # b40: Grunts fighting the player in the corridor joining BSPs 1 and 8, the player stepping into its switch volumes every 40 ticks (the halt at tick 22848: `grep -a EXCEPTION log.txt`; a halted game is stopped by TIMEOUT, 300)
+    python scripts/delta/lift_drawn.py <trace> [--index <hex>] [--from T --to T]     # a lift's rider as drawn: the camera's height over the drawn platform and each one's evenness (HALO_DELTA_TIME_TRACE_POSES=80 HALO_DELTA_TIME_TRACE_CAMERA=1)
+    python scripts/delta/camera_in_object.py <trace> [--index <hex>] [--type N] [--from T --to T]  # the drawn camera in a drawn object's frame (a30's lifepod: --from 460 --to 620 with POSES=3, CAMERA=1)
+
+`lift.sh` takes `BSP` (default 11): b40's shaft lift of the playtest is `BSP=4 TICKS=1700
+TELEPORT=22.7,-103.88,49,180 LIFT_COMMAND="(device_group_set lift_a_position 1)"` (b40_lift4800,
+its platform the root node, 34 units down).
+
 ## compare.py
 
     python scripts/delta/compare.py exact <old trace> <delta trace>   # identical tick by tick

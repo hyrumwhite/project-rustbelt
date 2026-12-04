@@ -787,3 +787,57 @@ fixed 60, the clock, the viewer; device coverage.
 - Not verified: a large between-tick impulse; an AI rider on a lift; a Grunt
   running into the player; the correction with `animation` left out; device
   coverage on another level; play.
+
+### The second playtest's reports (4 December 2026)
+
+The user played the build of fc0f2a8f: vehicles (Warthog, tank, Ghost) "feel
+good"; a halt, and three drawing reports.
+
+- **A halt on b40 at tick 22848 (fixed).** `tag_groups.c #3089: #40 is not a
+  valid index in [#0,#31)`, from `ai_update` ... `scenario_location_underwater`
+  → `scenario_get_fog_region_index`: an AI's biped had cluster 40 in its
+  location while the loaded BSP has 31 clusters. A BSP switch from a trigger
+  volume runs between ticks and reconnects every object; the kept biped's
+  tick note then put back its location from the old BSP (`biped_tick_begin`).
+  The vehicles' ahead pose had the same flaw. Notes now carry their BSP and a
+  stale location is found again (`HALO_DELTA_TIME_NOTE_ANY_BSP=1` the old).
+  `scripts/delta/b40bsp.sh` halts at tick 1441 with the same message and
+  stack before, runs to 1800 after. Audit of every per-slot note and queue:
+  all keyed by datum index and tick already; the fresh, stalled and stepped
+  marks were by slot alone and are cleared for a new object now
+  (`HALO_DELTA_TIME_SLOT_MARKS_KEPT=1` the old). Not traced: three "marine
+  fell outside world and was erased" lines a minute before the halt.
+- **b40's lift shaft "super jittery" (fixed, drawn only).** A device's ahead
+  pose already moves its root node by the phase and was then carried by the
+  root's whole move again: a lift whose platform is the root drew at twice
+  its speed and jumped back at each tick (`HALO_DELTA_TIME_DEVICE_AHEAD_POSE=1`
+  the old). Camera to drawn platform, peak to peak in thousandths of a unit
+  (`scripts/delta/lift_drawn.py`): 134.8 to 0.5 at 144, 130.2 to 0.6 on the
+  clock capped at 100, 136.7 to 0.7 through the viewer; lift d 169.6 to 2.4.
+  Doors unchanged (365 moving frames, 0.96). lift.sh's pass had measured tick
+  state, not the drawing.
+- **a30's opening, "the camera leaves the drop pod" (fixed, drawn only).**
+  The shot is `camera_set_first_person` on the Chief seated in a pod playing
+  a recording; the scripted first-person camera was blended a tick behind a
+  pod drawn current. It is placed now, its direction still blended
+  (`HALO_DELTA_TIME_FIRST_PERSON_CAMERA_BLEND=1` the old). Camera in the
+  pod's drawn frame (`scripts/delta/camera_in_object.py`): forward -0.16 to
+  0.66 before, 0.664 to 0.665 after; through the viewer steady to 1.4
+  thousandths. a30's relative-camera part, b30's insertion and a50's intro
+  were even already. Not checked: a10's launch, c10's helmet camera.
+- **a30's beam pulse "much too fast" (not reproduced as a delta fault).** A
+  machine (`levels\a30\devices\beam emitter`) whose looping position carries
+  a light up 2.42 units a tick, period 450 ticks; position identical tick for
+  tick and drawn identically frame for frame on the old blend and at 144,
+  snapped to the tick in both. Whether the port is faster than the original
+  in both modes is not checked. The audit of per-tick counters was not done.
+- Checks: fixed 30 identical on b40bsp (1800 ticks), lift (1600), b30 ai
+  (1100); a30 parts at tick 316 with or without these changes (not
+  investigated); drawn-only switches A/B identical tick for tick; check mode
+  at 60 and 144 agrees with 0 left out and Rust alone at 144 identical to C
+  on b40bsp, lift, a30.
+
+Reading a halt's stack: the report prints no load base. Take
+`display_assert`'s address from the block of function starts, its address in
+the pdb (`llvm-pdbutil dump --symbols halo.pdb`), the difference is the
+slide; `llvm-symbolizer --obj=halo.exe -f -C -p <address - slide - 1>`.

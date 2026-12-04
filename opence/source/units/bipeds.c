@@ -350,6 +350,9 @@ struct biped_tick_note
 	real_vector3d translational_velocity;
 	real_vector3d angular_velocity;
 	struct location location;
+	/* (the structure bsp the location is of: delta_time.h's
+	delta_time_note_bsp_stale) */
+	short structure_bsp_index;
 	unsigned long object_flags;
 	struct _biped_datum biped;
 };
@@ -540,6 +543,7 @@ void biped_tick_end(
 	note->translational_velocity = biped->object.translational_velocity;
 	note->angular_velocity = biped->object.angular_velocity;
 	note->location = biped->object.location;
+	note->structure_bsp_index = delta_time_note_bsp();
 	note->object_flags = biped->object.flags;
 	note->biped = biped->biped;
 }
@@ -598,7 +602,28 @@ void biped_tick_begin(
 	/* (moved back only if a step moved it: a biped no step moved stays as
 	it is linked into the map, the old tick's exactly) */
 	if (memcmp(&biped->object.position, &note->position, sizeof(note->position)) != 0)
+	{
+		/* port: (a bsp switched to between ticks: the note's location is of
+		the other bsp, and is found again from its position. Playtest of 4
+		December 2026, b40: cluster 40 of b40_b put back in b40_b3, and the
+		AI's next look at it halted the game) */
+		if (delta_time_note_bsp_stale(note->structure_bsp_index))
+		{
+			/* (as objects.c's object_reconnect_to_map finds it: by the
+			bounding sphere's centre, carried to the noted place, else the
+			place) */
+			real_point3d center;
+
+			center.x = note->position.x + (biped->object.bounding_sphere_center.x - biped->object.position.x);
+			center.y = note->position.y + (biped->object.bounding_sphere_center.y - biped->object.position.y);
+			center.z = note->position.z + (biped->object.bounding_sphere_center.z - biped->object.position.z);
+			scenario_location_from_point(&note->location, &center);
+			if (note->location.cluster_index == NONE)
+				scenario_location_from_point(&note->location, &note->position);
+			note->structure_bsp_index = delta_time_note_bsp();
+		}
 		object_translate(biped_index, &note->position, &note->location);
+	}
 	/* (an impulse given between ticks given again: above) */
 	{
 		struct biped_pending_impulse *impulse = &biped_pending_impulses[absolute_index];

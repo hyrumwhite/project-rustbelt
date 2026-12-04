@@ -370,6 +370,51 @@ void delta_time_object_stall(
 		delta_time_stalled[absolute_index >> 5] |= 1UL << (absolute_index & 31);
 }
 
+static int delta_time_slot_marks_kept(
+	void)
+{
+	static int read = -1;
+
+	if (read < 0)
+		read = getenv("HALO_DELTA_TIME_SLOT_MARKS_KEPT") && getenv("HALO_DELTA_TIME_SLOT_MARKS_KEPT")[0] == '1';
+	return read;
+}
+
+/* (HALO_DELTA_TIME_SLOT_MARKS_KEPT=1: a new object takes over what its
+slot's last object left marked, the old) */
+void delta_time_object_created(
+	long object_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	unsigned long bit;
+
+	if (!game_time_delta_active() || delta_time_slot_marks_kept() ||
+		absolute_index < 0 || absolute_index >= MAXIMUM_OBJECTS_PER_MAP)
+	{
+		return;
+	}
+	bit = 1UL << (absolute_index & 31);
+	delta_time_fresh[absolute_index >> 5] &= ~bit;
+	delta_time_stalled[absolute_index >> 5] &= ~bit;
+	delta_time_stepped[absolute_index >> 5] &= ~bit;
+}
+
+short delta_time_note_bsp(
+	void)
+{
+	return global_structure_bsp_index;
+}
+
+int delta_time_note_bsp_stale(
+	short noted_bsp_index)
+{
+	static int any = -1;
+
+	if (any < 0)
+		any = getenv("HALO_DELTA_TIME_NOTE_ANY_BSP") && getenv("HALO_DELTA_TIME_NOTE_ANY_BSP")[0] == '1';
+	return !any && noted_bsp_index != global_structure_bsp_index;
+}
+
 int delta_time_object_stalled(
 	long object_index,
 	int clear)

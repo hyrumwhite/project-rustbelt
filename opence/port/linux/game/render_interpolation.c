@@ -1022,6 +1022,32 @@ continuous object's offset (above), or none. A root that moved on the tick
 alone (none of those) is blended as before. A pose whose node jumped further
 than a tick allows (another pose, not this one moving) is the latest's.
 NULL for the blend as before. */
+/* port: (delta time) a continuous device's root node as drawn. Its ahead
+pose (the next tick's, devices.c's device_animation_ahead) blended by the
+phase already moves the root node where the device's position moves it (a
+lift whose platform is its root node: b40_lift4800, b40_lift1600); carried
+then by the root node's whole move since the tick (the steps pose it again
+by the phase: devices.c's device_movement_step), it moved twice: drawn at
+twice its speed between ticks and put back on each tick. Playtest of 4
+December 2026, b40's lift shaft "super jittery": at 144 the platform up to
+0.17 units below the rider before each tick, while the rider and the camera
+moved evenly. So a device's pose is carried by what is left, from the root
+node as blended to the root node as it stands (nothing for a lift; for a
+door's panels, the root still, the same as before).
+HALO_DELTA_TIME_DEVICE_AHEAD_POSE=1: carried by the whole move (the old) */
+static boolean render_interpolation_device_whole_move(void)
+{
+	static int whole = -1;
+
+	if (whole < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_DEVICE_AHEAD_POSE");
+
+		whole = text && strcmp(text, "1") == 0;
+	}
+	return whole != 0;
+}
+
 static real_matrix4x3 *render_interpolation_ahead_pose(
 	long object_index,
 	struct interpolated_object *record)
@@ -1041,6 +1067,8 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 	real_vector3d offset = { 0.0f, 0.0f, 0.0f };
 	short node_index;
 	boolean snap;
+	/* (a device's move from its root node as blended: above) */
+	real_matrix4x3 const *device_now = NULL;
 
 	if (record->blended_frame == interpolation_frame)
 		return drawn;
@@ -1067,6 +1095,11 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 		matrix4x3_inverse(&then[0], &inverse);
 		matrix4x3_multiply(&now[0], &inverse, &move);
 		moved = TRUE;
+		if (object_continuous_system(root_index) == _game_time_system_devices &&
+			!render_interpolation_device_whole_move())
+		{
+			device_now = now;
+		}
 	}
 	else if (render_interpolation_continuous_offset(object_index, &offset))
 	{
@@ -1138,6 +1171,37 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 			matrix_blend_rotations(&latest[node_index], &ahead[node_index], &latest_rotations[node_index],
 				&ahead_rotations[node_index], interpolation_fraction, &drawn[node_index]);
 		}
+	}
+	/* (a device: from its root node as blended to where it stands, above;
+	the root's blend, the root's own record's latest and ahead, made here for
+	what is attached to it) */
+	if (device_now)
+	{
+		real_matrix4x3 blended_root;
+		real_matrix4x3 inverse;
+
+		if (object_index == root_index)
+		{
+			blended_root = drawn[0];
+		}
+		else if (root_record->ahead_tick == interpolation_tick)
+		{
+			real_matrix4x3 const *root_latest = root_record->nodes +
+				(root_record->now_tick == interpolation_tick ? 4 : root_record->latest) * root_record->node_capacity;
+			real_matrix4x3 const *root_ahead = root_record->nodes + 3 * root_record->node_capacity;
+			struct interpolation_rotation latest_rotation, ahead_rotation;
+
+			rotation_from_matrix(&root_latest[0], &latest_rotation);
+			rotation_from_matrix(&root_ahead[0], &ahead_rotation);
+			matrix_blend_rotations(&root_latest[0], &root_ahead[0], &latest_rotation, &ahead_rotation,
+				interpolation_fraction, &blended_root);
+		}
+		else
+		{
+			blended_root = root_record->nodes[root_record->latest * root_record->node_capacity];
+		}
+		matrix4x3_inverse(&blended_root, &inverse);
+		matrix4x3_multiply(&device_now[0], &inverse, &move);
 	}
 	/* (a biped whose tick is kept: the tick's jump from where its steps had
 	it spread over the tick after, bipeds.c's biped_drawn_correction_get;
@@ -1696,12 +1760,53 @@ static boolean camera_snapshot_cut(
 	return turned || jumped;
 }
 
+/* port: (delta time's cameras system) a scripted first-person camera, a
+unit's eyes (camera_set_first_person), placed where the observer has it this
+frame, moved with the unit from where it stands to where it is drawn; its
+direction (the unit's aim, which turns on the tick) still blended from its
+snapshots. Playtest of 4 December 2026, a30's opening, "the camera leaves
+the drop pod": the Chief's eyes in intro_pod_2, blended a tick behind, while
+the pod, a continuous vehicle, was drawn current, so the camera trailed the
+falling pod by up to a tick of its fall, out through its roof.
+HALO_DELTA_TIME_FIRST_PERSON_CAMERA_BLEND=1: blended whole (the old) */
+static boolean render_interpolation_first_person_camera_blended(void)
+{
+	static int blended = -1;
+
+	if (blended < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_FIRST_PERSON_CAMERA_BLEND");
+
+		blended = text && strcmp(text, "1") == 0;
+	}
+	return blended != 0;
+}
+
+static struct observer_result const *render_interpolation_first_person_placed(
+	short local_player_index,
+	struct observer_result const *observer,
+	struct observer_result const *blended,
+	real_vector3d const *offset,
+	struct interpolated_camera *camera)
+{
+	if (blended != &camera->blended)
+		camera->blended = *blended;
+	camera->blended.position.x = observer->position.x + offset->i;
+	camera->blended.position.y = observer->position.y + offset->j;
+	camera->blended.position.z = observer->position.z + offset->k;
+	camera_trace(local_player_index, "fp", observer);
+	return &camera->blended;
+}
+
 static struct observer_result const *render_interpolation_blended_camera(
 	short local_player_index,
 	struct observer_result const *observer)
 {
 	struct interpolated_camera *camera;
 	real t = interpolation_fraction;
+	/* (a scripted first-person camera placed now: above) */
+	boolean first_person_placed = FALSE;
+	real_vector3d first_person_offset = { 0.0f, 0.0f, 0.0f };
 
 	if (!interpolation_rendering || !observer)
 	{
@@ -1777,6 +1882,24 @@ static struct observer_result const *render_interpolation_blended_camera(
 			camera_trace(local_player_index, "rel", observer);
 			return &camera->blended;
 		}
+		/* (a unit's eyes: placed now, its direction blended, above) */
+		if (relative_object_index != NONE &&
+			scripted_camera_object_is_first_person_camera(relative_object_index) &&
+			game_time_system_continuous(_game_time_system_cameras) &&
+			!render_interpolation_first_person_camera_blended() &&
+			object_try_and_get_and_verify_type(relative_object_index, _object_mask_all))
+		{
+			first_person_placed = TRUE;
+			if ((drawn = render_interpolation_object_node_matrices(relative_object_index)) != NULL)
+			{
+				real_matrix4x3 const *nodes = (real_matrix4x3 const *)object_header_block_get(
+					relative_object_index, &object_get(relative_object_index)->object.node_matrices);
+
+				first_person_offset.i = drawn[0].position.x - nodes[0].position.x;
+				first_person_offset.j = drawn[0].position.y - nodes[0].position.y;
+				first_person_offset.k = drawn[0].position.z - nodes[0].position.z;
+			}
+		}
 	}
 	/* Delta time's cameras system: a scripted camera is drawn current, not
 	blended a tick behind the characters: an animated one, which stands on
@@ -1851,6 +1974,8 @@ static struct observer_result const *render_interpolation_blended_camera(
 	if (!camera->has_previous || camera->cut)
 	{
 		camera_trace(local_player_index, camera->cut ? "cut" : "first", observer);
+		if (first_person_placed)
+			return render_interpolation_first_person_placed(local_player_index, observer, observer, &first_person_offset, camera);
 		return observer;
 	}
 
@@ -1865,6 +1990,8 @@ static struct observer_result const *render_interpolation_blended_camera(
 		camera->blended.position.z += drawn.k;
 	}
 	camera_trace(local_player_index, "blend", observer);
+	if (first_person_placed)
+		return render_interpolation_first_person_placed(local_player_index, observer, &camera->blended, &first_person_offset, camera);
 	return &camera->blended;
 }
 

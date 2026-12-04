@@ -2495,6 +2495,9 @@ static struct
 	real_vector3d forward;
 	real_vector3d up;
 	struct location location;
+	/* (the structure bsp the location is of: delta_time.h's
+	delta_time_note_bsp_stale) */
+	short structure_bsp_index;
 } vehicle_tick_poses[MAXIMUM_OBJECTS_PER_MAP];
 
 /* (objects.c's: the pose made again between ticks) */
@@ -2587,6 +2590,7 @@ void vehicle_tick_end(
 	vehicle_tick_poses[absolute_index].forward = vehicle->object.forward;
 	vehicle_tick_poses[absolute_index].up = vehicle->object.up;
 	vehicle_tick_poses[absolute_index].location = vehicle->object.location;
+	vehicle_tick_poses[absolute_index].structure_bsp_index = delta_time_note_bsp();
 }
 
 void vehicle_tick_begin(
@@ -2665,6 +2669,14 @@ void vehicle_movement_step(
 		return;
 	}
 
+	/* port: (a bsp switched to between ticks: the noted location is of the
+	other bsp, and the vehicle's own, made again by the switch, is taken.
+	Playtest of 4 December 2026: delta_time.h's delta_time_note_bsp_stale) */
+	if (delta_time_note_bsp_stale(vehicle_tick_poses[absolute_index].structure_bsp_index))
+	{
+		vehicle_tick_poses[absolute_index].location = vehicle->object.location;
+		vehicle_tick_poses[absolute_index].structure_bsp_index = delta_time_note_bsp();
+	}
 	/* the next tick, worked out ahead from the tick's pose (the datum
 	otherwise as the tick left it: every step puts it back) */
 	stands = *vehicle;

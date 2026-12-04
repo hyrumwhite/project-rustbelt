@@ -3584,6 +3584,8 @@ long object_new(
 
 			SET_FLAG(object_header->flags, _object_header_being_created_bit, TRUE);
 			SET_FLAG(object_header->flags, _object_header_automatically_deactivate_bit, TRUE);
+			/* port: (delta time: the slot's marks forgotten, delta_time.h) */
+			delta_time_object_created(object_index);
 
 			object_header->type = object_definition->object.type;
 			object->definition_index = definition_index;

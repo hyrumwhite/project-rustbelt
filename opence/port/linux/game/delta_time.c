@@ -955,6 +955,34 @@ void delta_time_trace_frame(
 			fprintf(delta_time_globals.trace, " fn=%.6f,%.6f,%.6f,%.6f",
 				values[0], values[1], values[2], values[3]);
 		}
+		/* (the drawn root node's forward and left: the body's turning, which
+		the nodes in its own frame leave out) */
+		fprintf(delta_time_globals.trace, " rf=%.5f,%.5f,%.5f,%.5f,%.5f,%.5f",
+			drawn[0].forward.i, drawn[0].forward.j, drawn[0].forward.k,
+			drawn[0].left.i, drawn[0].left.j, drawn[0].left.k);
+		/* (a unit's animation state, for the survey of the states drawn:
+		state, base seat, seat, the base animation and frame, the replacement,
+		the overlay, the soft ping, the emotion, the transition's frames; and
+		its definition's name) */
+		if (TEST_FLAG(_object_mask_unit, object->object.type))
+		{
+			struct unit_datum *unit = (struct unit_datum *)object;
+			char const *name = tag_get_name(object->definition_index);
+			char const *slash = name ? strrchr(name, '\\') : NULL;
+
+			fprintf(delta_time_globals.trace,
+				" u=%d,%d,%d,%d,%d:%d,%d:%d,%d:%d,%d:%d,%d,%d:%d def=%s",
+				(int)unit->unit.animation.state, (int)unit->unit.animation.base_seat_index,
+				(int)unit->unit.animation.seat_index, (int)unit->unit.animation.desired_state,
+				(int)object->object.animation.state.index, (int)object->object.animation.state.frame_index,
+				(int)unit->unit.animation.action_animation.index, (int)unit->unit.animation.action_animation.frame_index,
+				(int)unit->unit.animation.overlay_action_animation.index,
+				(int)unit->unit.animation.overlay_action_animation.frame_index,
+				(int)unit->unit.animation.soft_ping_animation.index, (int)unit->unit.animation.soft_ping_animation.frame_index,
+				(int)unit->unit.animation.emotion_index,
+				(int)object->object.animation.interpolation_frame_index, (int)object->object.animation.interpolation_frame_count,
+				slash ? slash + 1 : (name ? name : "?"));
+		}
 		delta_time_trace_nodes(&drawn[0], drawn, node_count);
 	}
 	/* HALO_DELTA_TIME_TRACE_LIGHTS=1: the lights as the viewer is sent them

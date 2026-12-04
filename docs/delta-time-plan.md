@@ -588,3 +588,51 @@ nothing of this class.
 Pitfall: main.c's checkpoint-save countdown counts frames, not ticks, so a
 fixed-rate run parts from the old path at a level's first save (a10 at tick
 2477, at fixed 30 too, with every system out). Compare levels up to there.
+
+### The playtest's reports, second pass (3 December 2026)
+
+- **Grunts fleeing "at 30 Hz" (fixed).** The flee animation itself was
+  already even (ratio 1.00 to 1.04, where 1 is motion spread evenly over
+  frames). What stepped was the body in the world, by two causes. A turn on
+  the spot: `biped_update_moving` applies the turn animation's yaw per step,
+  while the ahead pose is made without the steps' movement and was carried by
+  translation alone, so the yaw jumped on each tick.
+  `render_interpolation_body_turn` carries a non-player biped's drawn pose by
+  its whole move since the snapshot (`HALO_DELTA_TIME_BODY_TURN=0` the old).
+  And a biped stopping between ticks flipped from the ahead pose to the blend
+  (a tick behind) and back: `render_interpolation_still_stepped` draws an
+  object its steps moved from where it stands
+  (`HALO_DELTA_TIME_STILL_STEPPED=0` the old).
+- Measured with `scripts/delta/states.py` on b30's beach, the Elites killed so
+  the Grunts flee, 144, world space: turns 2.3 to 6.2 before, 0.9 to 1.75
+  after, over Grunts, Elites and Jackals in every seat; Jackal idle 1.98 to
+  0.67; blended frames 1901 to 0. Through the viewer on the clock (Rust
+  alone, about 105 fps) every steady row 0.49 to 1.08. Already even and
+  unchanged: every move state, dives, hard pings, grenade throws, deaths,
+  overlays, marines entering and leaving seats, stunned.
+- Drawn only: the switches' A/B at 144 identical tick for tick over 1100
+  ticks; check mode at 60 and 144 agrees with 0 left out; Rust alone at 144
+  identical to C. Fixed 30 against the old path identical to tick 1034, where
+  two fixed-30 runs with the same settings also part.
+- Left: a state's first frame is a one-frame correction the ahead pose
+  cannot foresee (a turn's start up to 0.17 m in a frame; the old blend
+  spread it over a tick). The player's own body is left out (land_hard 4.2,
+  seen in shadows and reflections). Not seen in any run: melee, berserk,
+  leap, flaming.
+- **b30's delivery dialogue (reproduced, not fixed).** `scripts/delta/
+  b30lz.sh` lets the real `mission_beach_lz` run (the new `HALO_SIM_SEQUENCE`
+  hook: timed teleports and commands). Old path, 4 runs of 4: 020_bisenti,
+  030_pilot, 031_fitzgerald, 032_pilot. At 144, 2 runs of 4: 020 is Cortana's
+  and 031, the marine's line, is missing. The marine is picked in
+  `ai_conversation_find_participant` by distance and sight to the player;
+  with none the conversation falls to Cortana's variant, as the original
+  does. Why none qualifies in half the runs is not traced (the rejection
+  reasons could not be logged). Not run on the clock, through the viewer or
+  with Rust alone.
+- **a10's shut doors.** `mission_bsp` shuts and unpowers the door behind the
+  player after each BSP change (bsp0 to bsp5 doors, tunnel doors 1 and 2) in
+  the original too; not confirmed that the capture's doors are these.
+- **Audio.** By reading only: the sound backend has no doppler, and looping
+  sounds' pitch takes its scale from function values that change on ticks in
+  both modes. Nothing found.
+- Not run: another level's moving doors; a10's real walk to the airlock.

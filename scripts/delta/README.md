@@ -76,6 +76,9 @@ The playtest of 3 December 2026's:
     scripts/delta/leveldevices.sh <map> <rate> <label>  # a level as it plays, every device traced (TYPES=380)
     python scripts/delta/devices.py <reference trace> <other trace> [--to T]  # the devices whose positions part
     scripts/delta/b30hog.sh <rate> <label>       # b30's Warthog delivery by test commands; `sound` lines (HALO_DELTA_TIME_TRACE_SOUNDS=1)
+    scripts/delta/b30lz.sh <rate> <label>        # b30's landing zone by the mission script: the player walked through its volumes (HALO_SIM_SEQUENCE), the delivery's and boarding's lines in `sound` lines
+
+`HALO_SIM_SEQUENCE="<tick>:tp:x,y,z,yaw|<tick>:hs:<command>|..."` (halo_sim.c) moves the player or evaluates a command at each tick in turn.
 
 `HALO_DELTA_TIME_TRACE_SOUNDS=1` adds a `sound` line for each impulse sound started (tick, wall
 clock in ms, class, tag; class 44 is scripted dialogue). Fixed-rate runs part from the old path
@@ -118,6 +121,27 @@ Each `pose` line also carries `fn=`, the object's four function values as drawn 
 camera's timer still go by the wall clock's frame time: a camera drawn as the observer has it is
 uneven frame to frame there (about 10% on a10's opening). `scratchpad cam.py`-style reading: the
 share of the camera's motion on tick-crossing frames and its evenness frame to frame.
+
+The animation survey (3 December 2026): a unit's `pose` line also carries `rf=` (the drawn root
+node's forward and left), `u=` (its animation state, base seat, seat, desired state, base
+animation:frame, replacement, overlay, soft ping, emotion, transition frame:count) and `def=`
+(its definition's name).
+
+    python scripts/delta/states.py <trace> [--world] [--changes keep|skip|only] [--from T --to T]
+
+per unit and animation state (and per channel: `act`, `ovl`, `ping`, `interp`) the share of
+drawn node motion on tick-crossing frames, the share an even motion gives (the crossing frames'
+share of game time, so on-the-clock runs read right) and their ratio (1 even, large stepped);
+`--world` measures the nodes in the world (the body's turn and travel), `--changes skip` leaves
+out the frames where an animation changed (a state's first frame is a one-frame correction: the
+ahead pose could not know it). A fight with fleeing Grunts on b30: `AI_MAP=b30 TICKS=1100
+HS="(begin (object_cannot_take_damage (players)) (ai_kill beach_lz/camp_elite) (ai_kill
+beach_lz/arch_elite) (ai_kill beach_lz/last_elite))" HS_TIME=600
+EXTRA_ENV=HALO_DELTA_TIME_TRACE_POSES=1 scripts/delta/ai.sh 144 <label>` (ai.sh's TELEPORT
+default applies when TELEPORT is empty: the player stands at -35,-21 out of the fight); the
+player in the camp: `TELEPORT=-52.0,16.0,3.2,90 TELEPORT_TIME=450
+TELEPORT_COMMAND="(object_cannot_take_damage (players))"`. A/B of a drawn-only switch: two runs
+at 144 with and without it are tick for tick the same (`compare.py exact`), so the same states.
 
 `poses.py`: per object the largest node move a frame, at tick-crossing frames against the
 others (a pose held to the tick or a tick behind moves at the crossing frames alone), the frames

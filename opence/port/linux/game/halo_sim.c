@@ -11566,6 +11566,66 @@ int halo_sim_hs_begin(long operation, long expression, long *result, int *checki
 				hs_compile_and_evaluate(command) ? "compiled" : "didn't compile");
 		}
 	}
+	/* (and for walking a level's script through: HALO_SIM_SEQUENCE, items
+	separated by '|', each "<tick>:tp:x,y,z,yaw" (the first local player's
+	unit moved there, as HALO_SIM_TELEPORT) or "<tick>:hs:<command>" (an HS
+	command evaluated), each once, in order, at the update of its tick) */
+	if (operation == _halo_sim_hs_update && getenv("HALO_SIM_SEQUENCE"))
+	{
+		static long next_item = 0;
+		char const *text = getenv("HALO_SIM_SEQUENCE");
+		long item_index = 0;
+
+		while (*text)
+		{
+			char const *end = strchr(text, '|');
+			long length = end ? (long)(end - text) : (long)strlen(text);
+
+			if (item_index == next_item)
+			{
+				char item[1024];
+				long tick;
+				char *kind;
+
+				if (length >= (long)sizeof(item))
+					length = sizeof(item) - 1;
+				memcpy(item, text, length);
+				item[length] = 0;
+				tick = atol(item);
+				kind = strchr(item, ':');
+				if (!kind || game_time_get() < tick)
+					break;
+				next_item++;
+				kind++;
+				if (strncmp(kind, "hs:", 3) == 0)
+				{
+					platform_log("halo_sim: sequence at %ld, the command %s: %s", game_time_get(), kind + 3,
+						hs_compile_and_evaluate(kind + 3) ? "compiled" : "didn't compile");
+				}
+				else if (strncmp(kind, "tp:", 3) == 0)
+				{
+					real_point3d position;
+					float yaw = 0.0f;
+					long player_index = local_player_get_player_index(0);
+
+					if (player_index != NONE && player_get(player_index)->unit_index != NONE &&
+						sscanf(kind + 3, "%f,%f,%f,%f", &position.x, &position.y, &position.z, &yaw) >= 3)
+					{
+						real_vector3d forward = { cosf(yaw * 0.0174533f), sinf(yaw * 0.0174533f), 0.0f };
+
+						object_set_position(player_get(player_index)->unit_index, &position, &forward, NULL);
+						player_control_set_facing(0, &forward);
+						platform_log("halo_sim: sequence at %ld, the player moved to %f,%f,%f", game_time_get(),
+							position.x, position.y, position.z);
+					}
+				}
+			}
+			item_index++;
+			if (!end)
+				break;
+			text = end + 1;
+		}
+	}
 	/* (and for testing a place no flag marks: HALO_SIM_TELEPORT "x,y,z,yaw"
 	(world units, degrees), the first local player's unit moved and turned
 	there at the tick HALO_SIM_TELEPORT_TIME, 900 if not given, and then

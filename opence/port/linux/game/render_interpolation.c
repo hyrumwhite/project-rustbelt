@@ -141,6 +141,15 @@ struct interpolated_object
 	/* its position at the latest snapshot (delta time's continuous player,
 	render_interpolation_continuous_offset) */
 	real_point3d snapshot_position;
+	/* ... and its forward and up then (delta time's animation system: a
+	biped turned between ticks, render_interpolation_body_turn) */
+	real_vector3d snapshot_forward;
+	real_vector3d snapshot_up;
+	/* ... whether a continuous object was seen moved from it between ticks
+	(by its steps), and the same of the snapshot before (render_interpolation
+	_ahead_pose: one moved on the tick alone is blended) */
+	boolean stepped;
+	boolean previous_stepped;
 	/* delta time's animation system: the next tick's pose worked out ahead
 	after the latest snapshot (objects.c's object_animation_ahead), in
 	nodes' fourth place, its rotations in rotations' third, and the tick it
@@ -576,9 +585,11 @@ void render_interpolation_tick(void)
 			record->latest ^= 1;
 			correction_advance(&record->correction, &record->correction_pending);
 			record->previous_snapshot_position = record->snapshot_position;
+			record->previous_stepped = record->stepped;
 		}
 		else
 		{
+			record->previous_stepped = FALSE;
 			record->correction = *global_zero_vector3d;
 			record->correction_pending = *global_zero_vector3d;
 		}
@@ -588,6 +599,9 @@ void render_interpolation_tick(void)
 			node_count * sizeof(real_matrix4x3));
 		record->rotations_valid[record->latest] = FALSE;
 		record->snapshot_position = object->object.position;
+		record->snapshot_forward = object->object.forward;
+		record->snapshot_up = object->object.up;
+		record->stepped = FALSE;
 		record->object_index = iterator.index;
 		record->node_count = node_count;
 		record->tick = interpolation_tick;
@@ -908,6 +922,96 @@ static boolean render_interpolation_continuous_offset(
 	return TRUE;
 }
 
+/* Delta time's animation system: a continuous object whose velocity is none
+(render_interpolation_continuous_offset leaves it to the blend) but that its
+steps moved since the snapshot, as a biped stopping between ticks: drawn
+from where it stands, its offset since the snapshot; FALSE for one where the
+snapshot left it. So a biped is drawn the same way all through a tick it
+stops in, not current until it stops and a tick behind after (the drawn
+pose went back and forth). HALO_DELTA_TIME_STILL_STEPPED=0: blended (the
+old). */
+static boolean render_interpolation_still_stepped_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_STILL_STEPPED");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
+}
+
+static boolean render_interpolation_still_stepped(
+	long root_index,
+	struct interpolated_object const *root_record,
+	real_vector3d *offset)
+{
+	struct object_datum *root = object_get(root_index);
+
+	if (!render_interpolation_still_stepped_enabled() || !object_moves_continuously(root_index))
+		return FALSE;
+	offset->i = root->object.position.x - root_record->snapshot_position.x;
+	offset->j = root->object.position.y - root_record->snapshot_position.y;
+	offset->k = root->object.position.z - root_record->snapshot_position.z;
+	return offset->i != 0.0f || offset->j != 0.0f || offset->k != 0.0f;
+}
+
+/* Delta time's animation system: an AI's biped (or a body) on foot turned
+since the latest snapshot by its steps between ticks, the way a turn on the
+spot turns it (bipeds.c's biped_update_moving: the animation's yaw, a
+step's share of it every step), which the ahead pose leaves out (it is made
+without the steps' movement): `move` set to take a pose made where and as
+the biped stood at the snapshot to where and as it stands, FALSE when it has
+not turned (the offset alone moves it then). A player's biped is left to the
+aim system (its facing in the ahead pose is the frame's input's).
+HALO_DELTA_TIME_BODY_TURN=0: none, the turn drawn on the tick (the old). */
+static boolean render_interpolation_body_turn(
+	long root_index,
+	struct interpolated_object const *root_record,
+	real_matrix4x3 *move)
+{
+	static int enabled = -1;
+	struct object_datum *root = object_get(root_index);
+	real_matrix4x3 then, now, inverse;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_BODY_TURN");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	if (!enabled || root->object.type != _object_type_biped ||
+		object_continuous_system(root_index) != _game_time_system_bipeds ||
+		unit_get(root_index)->unit.player_index != NONE)
+	{
+		return FALSE;
+	}
+	if (root->object.forward.i == root_record->snapshot_forward.i &&
+		root->object.forward.j == root_record->snapshot_forward.j &&
+		root->object.forward.k == root_record->snapshot_forward.k &&
+		root->object.up.i == root_record->snapshot_up.i &&
+		root->object.up.j == root_record->snapshot_up.j &&
+		root->object.up.k == root_record->snapshot_up.k)
+	{
+		return FALSE;
+	}
+	then.scale = 1.0f;
+	then.forward = root_record->snapshot_forward;
+	then.up = root_record->snapshot_up;
+	cross_product3d(&then.up, &then.forward, &then.left);
+	then.position = root_record->snapshot_position;
+	now.scale = 1.0f;
+	now.forward = root->object.forward;
+	now.up = root->object.up;
+	cross_product3d(&now.up, &now.forward, &now.left);
+	now.position = root->object.position;
+	matrix4x3_inverse(&then, &inverse);
+	matrix4x3_multiply(&now, &inverse, move);
+	return TRUE;
+}
+
 /* Delta time's animation system: the object drawn between its latest pose
 and the next tick's, worked out ahead (render_interpolation_store_ahead), by
 the phase: the pose current, not a tick behind. Both are posed where the
@@ -964,16 +1068,38 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 		matrix4x3_multiply(&now[0], &inverse, &move);
 		moved = TRUE;
 	}
-	else if (!render_interpolation_continuous_offset(object_index, &offset))
+	else if (render_interpolation_continuous_offset(object_index, &offset))
 	{
-		/* (moved on the tick alone: blended as before) */
+		if (offset.i != 0.0f || offset.j != 0.0f || offset.k != 0.0f)
+			((struct interpolated_object *)root_record)->stepped = TRUE;
+		/* (an AI's biped turned between ticks: turned with it, above) */
+		if (render_interpolation_body_turn(root_index, root_record, &move))
+			moved = TRUE;
+	}
+	else if (render_interpolation_still_stepped(root_index, root_record, &offset))
+	{
+		/* (a continuous object come to rest between ticks: where it rests;
+		HALO_DELTA_TIME_STILL_STEPPED=0 the old) */
+		((struct interpolated_object *)root_record)->stepped = TRUE;
+		if (render_interpolation_body_turn(root_index, root_record, &move))
+			moved = TRUE;
+	}
+	else
+	{
+		/* (moved on the tick alone: blended as before; but not one seen
+		moved by its steps since the snapshot before, which, drawn from a
+		tick behind, would jump back) */
 		if (root_record->has_previous &&
 			(root_record->previous_snapshot_position.x != root_record->snapshot_position.x ||
 			root_record->previous_snapshot_position.y != root_record->snapshot_position.y ||
-			root_record->previous_snapshot_position.z != root_record->snapshot_position.z))
+			root_record->previous_snapshot_position.z != root_record->snapshot_position.z) &&
+			!(root_record->previous_stepped && render_interpolation_still_stepped_enabled()))
 		{
 			return NULL;
 		}
+		/* (a biped turning on the spot, still: turned with it, above) */
+		if (render_interpolation_body_turn(root_index, root_record, &move))
+			moved = TRUE;
 	}
 
 	/* (so written that a position not a number snaps) */

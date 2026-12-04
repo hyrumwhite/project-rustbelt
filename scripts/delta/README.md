@@ -80,6 +80,15 @@ The playtest of 3 December 2026's:
 
 `HALO_SIM_SEQUENCE="<tick>:tp:x,y,z,yaw|<tick>:hs:<command>|..."` (halo_sim.c) moves the player or evaluates a command at each tick in turn.
 
+`HALO_DELTA_TIME_TRACE_CONVERSATIONS=1` adds `conv` lines at each conversation's start
+(ai_communication.c): per participant the player's head and aim, each candidate actor's place,
+player rating, distance, sight (`blocked`), facing and the test that rejected it
+(`not-near-player` is a rating under 2.0 for the first participant found: no marine within about 9
+units of a player looking away), the result, and the conversation's lines with each variant's
+sound. `HALO_DELTA_TIME_TRACE_ACTORS=1` adds an `actor=` line a tick per actor (place, mode,
+action, combat status, moving/complete/thwarted/at destination, throttle, fire state, speech).
+On b30lz.sh: `grep ' conv ' <trace> | grep 'jeep_delivery participant=2'`.
+
 `HALO_DELTA_TIME_TRACE_SOUNDS=1` adds a `sound` line for each impulse sound started (tick, wall
 clock in ms, class, tag; class 44 is scripted dialogue). Fixed-rate runs part from the old path
 where the game counts by frames rather than ticks (a checkpoint save's `ticks_until_next_save_check`

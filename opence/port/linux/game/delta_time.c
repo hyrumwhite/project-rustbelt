@@ -28,6 +28,7 @@ test's docs/delta-time-plan.md). The stepping itself is game_time.c's.
 #include "tag_files/tag_files.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -833,6 +834,14 @@ void delta_time_trace_step(
 				TEST_FLAG(object->object.flags, _object_at_rest_bit) ? 1 : 0, extra);
 		}
 	}
+	{
+		static int actors_wanted = -1;
+
+		if (actors_wanted < 0)
+			actors_wanted = getenv("HALO_DELTA_TIME_TRACE_ACTORS") && atoi(getenv("HALO_DELTA_TIME_TRACE_ACTORS")) ? 1 : 0;
+		if (whole && actors_wanted)
+			delta_time_trace_actors();
+	}
 	if (whole && tick >= delta_time_globals.trace_objects_from && tick <= delta_time_globals.trace_objects_to)
 	{
 		object_iterator_new(&iterator, _object_mask_all, 0);
@@ -1087,4 +1096,31 @@ void delta_time_trace_sound(
 	fprintf(delta_time_globals.trace, "  sound tick=%ld phase=%.6f wall=%lu class=%d tag=%s\n",
 		game_time_get(), game_time_step_phase(), (unsigned long)system_milliseconds(), (int)sound_class,
 		name ? name : "?");
+}
+
+/* HALO_DELTA_TIME_TRACE_CONVERSATIONS=1 (with the trace): a `conv` line for
+each participant decision of a conversation's start (ai_communication.c's
+ai_conversation_find_participant: each candidate actor, its rating and the
+test that rejected it), to find why a conversation picks one variant rather
+than another (b30's Warthog delivery, 3 December 2026) */
+int delta_time_trace_conversations(void)
+{
+	static int wanted = -1;
+
+	if (wanted < 0)
+		wanted = getenv("HALO_DELTA_TIME_TRACE_CONVERSATIONS") && atoi(getenv("HALO_DELTA_TIME_TRACE_CONVERSATIONS")) ? 1 : 0;
+	return wanted && delta_time_globals.trace;
+}
+
+void delta_time_trace_text(char const *format, ...)
+{
+	va_list arguments;
+
+	if (!delta_time_globals.trace)
+		return;
+	fprintf(delta_time_globals.trace, "  conv tick=%ld phase=%.6f ", game_time_get(), game_time_step_phase());
+	va_start(arguments, format);
+	vfprintf(delta_time_globals.trace, format, arguments);
+	va_end(arguments);
+	fputc(10, delta_time_globals.trace); /* (a new line) */
 }

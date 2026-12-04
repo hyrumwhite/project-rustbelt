@@ -572,6 +572,17 @@ symbols in this file:
 #include "units/dialogue_definitions.h"
 #include "units/units.h"
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
+#include "delta_time.h" /* port: port/linux/game/delta_time.c (the conversations' trace) */
+
+/* port: the last player rating's parts, for the delta time trace's `conv`
+lines alone (HALO_DELTA_TIME_TRACE_CONVERSATIONS; read by nothing else) */
+static struct
+{
+	real distance;
+	long pvs_rejected;
+	long blocked;
+	real facing;
+} conversation_trace_rating;
 
 /* ---------- constants */
 
@@ -2877,6 +2888,36 @@ void ai_conversation_finish(
 	return;
 }
 
+/* port: HALO_DELTA_TIME_TRACE_ACTORS=1 (with the trace): an `actor` line a
+tick for each actor (delta_time.c's trace calls it on whole ticks): its unit,
+place, state, action, combat status, movement flags, throttle and speech, to
+find why AI bipeds behave differently between runs (b30's delivery) */
+void delta_time_trace_actors(
+	void)
+{
+	struct actor_iterator iterator;
+	struct actor_datum *actor;
+
+	actor_iterator_new(&iterator, TRUE);
+	while ((actor = actor_iterator_next(&iterator)) != NULL)
+	{
+		struct unit_datum *unit = actor->meta.unit_index != NONE ? unit_try_and_get(actor->meta.unit_index) : NULL;
+
+		delta_time_trace_text("actor=%08lx unit=%08lx type=%d pos=%.3f,%.3f,%.3f mode=%d action=%d combat=%d moving=%d complete=%d thwarted=%d at_dest=%d dist=%.3f throttle=%.3f,%.3f mtype=%d fire=%d target=%d conv=%08lx speech=%d timer=%d post=%d ai_delay=%d veh=%08lx",
+			(unsigned long)iterator.index, (unsigned long)actor->meta.unit_index, (int)actor->meta.type,
+			actor->input.position.body_position.x, actor->input.position.body_position.y, actor->input.position.body_position.z,
+			(int)actor->state.mode, (int)actor->state.action, (int)actor->state.combat_status,
+			(int)actor->control.moving, (int)actor->control.movement_complete, (int)actor->control.movement_thwarted,
+			(int)actor->control.path.at_destination, actor->control.path.destination_distance,
+			actor->output.throttle.i, actor->output.throttle.j, (int)actor->output.movement_type,
+			(int)actor->control.fire_state, (int)actor->control.current_fire_target_type,
+			(unsigned long)actor->external_orders.conversation_index,
+			unit ? (int)unit->unit.speech.current.priority : -1, unit ? (int)unit->unit.speech.sound_timer : -1,
+			unit ? (int)unit->unit.speech.post_delay_timer : -1, unit ? (int)unit->unit.speech.ai_delay_timer : -1,
+			(unsigned long)actor->input.vehicle_index);
+	}
+}
+
 real ai_communication_get_player_rating(
 	long unit_index,
 	boolean test_line_of_sight,
@@ -2913,6 +2954,10 @@ real ai_communication_get_player_rating(
 	real rating;
 
 	unit_get_head_position(unit_index, &position);
+	conversation_trace_rating.distance = -1.0f;
+	conversation_trace_rating.pvs_rejected = 0;
+	conversation_trace_rating.blocked = -1;
+	conversation_trace_rating.facing = -2.0f;
 	data_iterator_new(&iterator, player_data);
 	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
 	{
@@ -2924,6 +2969,7 @@ real ai_communication_get_player_rating(
 			unit_get_head_position(player->unit_index, &player_position);
 			vector_from_points3d(player_head_position, head_position, &vector);
 			distance_squared = magnitude_squared3d(&vector);
+			conversation_trace_rating.distance = square_root(distance_squared); /* port: trace only */
 			if (distance_squared <
 				communication_player_absolute_range * communication_player_absolute_range)
 			{
@@ -2945,6 +2991,7 @@ real ai_communication_get_player_rating(
 						player_cluster_index != NONE &&
 						!scenario_test_pvs(cluster_index, player_cluster_index))
 					{
+						conversation_trace_rating.pvs_rejected = 1; /* port: trace only */
 						continue;
 					}
 
@@ -2977,6 +3024,7 @@ real ai_communication_get_player_rating(
 						global_current_collision_user_depth > 1);
 					--global_current_collision_user_depth;
 
+					conversation_trace_rating.blocked = blocked ? 1 : 0; /* port: trace only */
 					clear_line_of_sight = (boolean)(distance_squared <
 						communication_player_ideal_range_min *
 							communication_player_ideal_range_min ||
@@ -3010,6 +3058,7 @@ real ai_communication_get_player_rating(
 
 						unit_get_aiming_vector(player->unit_index, &aiming_vector);
 						facing = dot_product3d(&aiming_vector, &vector) / distance;
+						conversation_trace_rating.facing = facing; /* port: trace only */
 						if (facing > communication_player_ideal_fov)
 						{
 							rating += 0.7f - (1.0f - facing) /
@@ -3430,6 +3479,41 @@ static boolean ai_conversation_find_participant(
 		short slot_index;
 
 		csmemset(rejection_counts, 0, sizeof(rejection_counts));
+		/* port: the delta time trace's `conv` lines (HALO_DELTA_TIME_TRACE_CONVERSATIONS) */
+		if (delta_time_trace_conversations())
+		{
+			struct data_iterator trace_iterator;
+			struct player_datum *trace_player;
+
+			data_iterator_new(&trace_iterator, player_data);
+			while ((trace_player = (struct player_datum *)data_iterator_next(&trace_iterator)) != NULL)
+			{
+				if (trace_player->unit_index != NONE)
+				{
+					real_point3d trace_head;
+					real_vector3d trace_aim;
+
+					unit_get_head_position(trace_player->unit_index, &trace_head);
+					unit_get_aiming_vector(trace_player->unit_index, &trace_aim);
+					delta_time_trace_text("%s participant=%d selection=%d type=%d player_head=%.4f,%.4f,%.4f aim=%.4f,%.4f,%.4f vehicle=%08lx",
+						conversation_definition->name, (int)participant_index, (int)participant->selection_type,
+						(int)participant->actor_type, trace_head.x, trace_head.y, trace_head.z,
+						trace_aim.i, trace_aim.j, trace_aim.k,
+						(unsigned long)object_get(trace_player->unit_index)->object.parent_object_index);
+				}
+			}
+		}
+#define CONVERSATION_TRACE_CANDIDATE(reason) \
+		if (delta_time_trace_conversations()) \
+		{ \
+			delta_time_trace_text("%s participant=%d actor=%08lx unit=%08lx atype=%d pos=%.4f,%.4f,%.4f veh=%08lx rating=%.4f cand=%.4f dist=%.4f pvs=%ld blocked=%ld facing=%.4f first=%d %s", \
+				conversation_definition->name, (int)participant_index, (unsigned long)candidate_actor_index, \
+				(unsigned long)candidate_actor->meta.unit_index, (int)candidate_actor->meta.type, \
+				candidate_actor->input.position.body_position.x, candidate_actor->input.position.body_position.y, \
+				candidate_actor->input.position.body_position.z, (unsigned long)candidate_actor->input.vehicle_index, \
+				player_rating, candidate_rating, conversation_trace_rating.distance, conversation_trace_rating.pvs_rejected, \
+				conversation_trace_rating.blocked, conversation_trace_rating.facing, (int)first_participant, reason); \
+		}
 		if (participant->selection_type == _ai_conversation_selection_radio ||
 			participant->selection_type == _ai_conversation_selection_radio_sargeant)
 		{
@@ -3482,7 +3566,7 @@ static boolean ai_conversation_find_participant(
 			real candidate_rating = 0.0f;
 			real candidate_player_distance = REAL_MAX;
 			struct unit_datum *player_target_unit = NULL;
-			real player_rating;
+			real player_rating = -1.0f; /* port: (set for the trace; read only after it is computed) */
 			boolean selection_valid = TRUE;
 			struct actor_datum *candidate_actor;
 			long candidate_actor_index;
@@ -3530,6 +3614,10 @@ static boolean ai_conversation_find_participant(
 				rejection_counts[1]++;
 				continue;
 			}
+			conversation_trace_rating.distance = -1.0f;
+			conversation_trace_rating.pvs_rejected = 0;
+			conversation_trace_rating.blocked = -1;
+			conversation_trace_rating.facing = -2.0f;
 
 			/* port: the participants the conversation's arrays hold (a map's count) */
 			for (slot_index = 0;
@@ -3545,6 +3633,7 @@ static boolean ai_conversation_find_participant(
 			if (slot_index < ai_conversation_participant_count(conversation_definition))
 			{
 				rejection_counts[2]++;
+				CONVERSATION_TRACE_CANDIDATE("already-conversing")
 				continue;
 			}
 
@@ -3559,6 +3648,7 @@ static boolean ai_conversation_find_participant(
 				{
 					rejection_counts[3]++;
 					better_player_rating_found = TRUE;
+					CONVERSATION_TRACE_CANDIDATE("nowhere-near-player")
 					continue;
 				}
 			}
@@ -3619,6 +3709,7 @@ static boolean ai_conversation_find_participant(
 			if (!selection_valid)
 			{
 				rejection_counts[4]++;
+				CONVERSATION_TRACE_CANDIDATE("selection")
 				continue;
 			}
 
@@ -3629,6 +3720,7 @@ static boolean ai_conversation_find_participant(
 			{
 				rejection_counts[5]++;
 				better_player_rating_found = TRUE;
+				CONVERSATION_TRACE_CANDIDATE("not-near-player")
 				continue;
 			}
 
@@ -3737,10 +3829,12 @@ static boolean ai_conversation_find_participant(
 				else
 				{
 					rejection_counts[6]++;
+					CONVERSATION_TRACE_CANDIDATE("no-dialogue-match")
 					continue;
 				}
 			}
 
+			CONVERSATION_TRACE_CANDIDATE(candidate_rating > best_rating ? "best-so-far" : "lower")
 			if (candidate_rating > best_rating)
 			{
 				selected_actor_index = candidate_actor_index;
@@ -3824,6 +3918,14 @@ static boolean ai_conversation_find_participant(
 		}
 	}
 
+#undef CONVERSATION_TRACE_CANDIDATE
+	/* port: the delta time trace's `conv` lines (HALO_DELTA_TIME_TRACE_CONVERSATIONS) */
+	if (delta_time_trace_conversations())
+	{
+		delta_time_trace_text("%s participant=%d result found=%d actor=%08lx variant=%d",
+			conversation_definition->name, (int)participant_index, (int)participant_found,
+			(unsigned long)selected_actor_index, (int)selected_variant_index);
+	}
 	if (participant_found)
 	{
 		SET_FLAG(conversation->participant_bitmask, participant_index, TRUE);
@@ -4204,6 +4306,44 @@ static boolean ai_conversation_begin(
 		}
 	}
 
+	/* port: the delta time trace's `conv` lines: the conversation's lines and
+	each line's variants (HALO_DELTA_TIME_TRACE_CONVERSATIONS) */
+	if (delta_time_trace_conversations())
+	{
+		short trace_line_index;
+
+		for (trace_line_index = 0; trace_line_index < definition->lines.count; trace_line_index++)
+		{
+			struct scenario_conversation_line_view *trace_line = TAG_BLOCK_GET_ELEMENT(
+				&definition->lines, trace_line_index, struct scenario_conversation_line_view);
+			char trace_names[1024];
+			short trace_variant;
+
+			trace_names[0] = 0;
+			for (trace_variant = 0; trace_variant < MAXIMUM_DIALOGUE_VARIANTS_PER_CONVERSATION_PARTICIPANT; trace_variant++)
+			{
+				if (trace_line->dialogue[trace_variant].index != NONE && csstrlen(trace_names) < 900)
+				{
+					char const *trace_name = tag_get_name(trace_line->dialogue[trace_variant].index);
+					char const *trace_tail = strrchr(trace_name, 92); /* (a backslash) */
+
+					sprintf(&trace_names[csstrlen(trace_names)], " %d:%s", (int)trace_variant,
+						trace_tail ? trace_tail + 1 : trace_name);
+				}
+			}
+			delta_time_trace_text("%s line=%d participant=%d flags=%04x%s", definition->name, (int)trace_line_index,
+				(int)trace_line->participant_index, (unsigned)trace_line->flags, trace_names);
+		}
+		for (index = 0; index < ai_conversation_participant_count(definition); index++)
+		{
+			struct scenario_conversation_participant_view *trace_participant = TAG_BLOCK_GET_ELEMENT(
+				&definition->participants, index, struct scenario_conversation_participant_view);
+
+			delta_time_trace_text("%s participant=%d flags=%04x selection=%d found=%d", definition->name, (int)index,
+				(unsigned)trace_participant->flags, (int)trace_participant->selection_type,
+				TEST_FLAG(conversation->participant_bitmask, index) ? 1 : 0);
+		}
+	}
 	participant_not_ready = FALSE;
 	participant_missing = FALSE;
 	/* port: the participants the conversation's arrays hold (a map's count) */

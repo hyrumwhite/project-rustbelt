@@ -636,3 +636,54 @@ fixed-rate run parts from the old path at a level's first save (a10 at tick
   sounds' pitch takes its scale from function values that change on ticks in
   both modes. Nothing found.
 - Not run: another level's moving doors; a10's real walk to the airlock.
+
+### b30's delivery dialogue, traced (4 December 2026)
+
+No behaviour changed; trace lines only (`HALO_DELTA_TIME_TRACE_CONVERSATIONS=1`
+for `conv` lines at each participant decision, `HALO_DELTA_TIME_TRACE_ACTORS=1`
+for `actor=` lines).
+
+`jeep_delivery` starts once, at tick 2321, as the Pelican's recording begins.
+Its marine (participant 2, "a marine not in a vehicle") must be the first
+participant found, with a player rating of at least 2.0
+(`ai_conversation_find_participant`, "not-near-player"): within about 9 units
+of a player looking away, about 12 of one looking at the marine. Otherwise
+Cortana's alternate speaks 020, and 031 drops with it (the line is
+participant 2's; participant 3 fails the same test). Every rejection seen was
+distance; sight, state, vehicle and variant never rejected anyone.
+
+`b30lz.sh` sits on that edge on the old path too (best ratings 2.002 to
+2.36). With the first two teleports perturbed by 0.03 to 0.18 units:
+
+| Mode | Runs with the marine line out | Mean marine distance at 2321 |
+|---|---|---|
+| Old path | 0 of 11 | 10.1 |
+| 144, all systems | 3 of 9 (and 2 of 4 before) | 12.0 |
+| 144, `bipeds` alone | 2 of 6 | 11.4 |
+| 144, all but `bipeds` | 1 of 9 | 10.5 |
+| 144, no systems | 0 of 3 | 10.9 |
+| Fixed 30 | 0 of 4 | 10.6 |
+| Fixed 60 | 0 of 3 | 11.1 |
+
+With `bipeds` on the marines are 1.5 to 2 units further off on average. They
+walk at the same speed (0.0612 against 0.0621 units a tick) with the same
+start and stop profiles, but stood longer in one pair of runs (moving 77.7%
+of ticks against 83.1%, mostly long holds at firing positions). **The
+mechanism is not found**, and the samples are small.
+
+Every path parts run to run from about tick 1171, fixed 30 against fixed 30
+included (old against old at 1389, C against C at 144 at 1052 and 1182): an
+input that varies with the wall clock, in the old game too, source not found
+(the time-seeded local random seed is the untested suspect). So shares need
+perturbed samples, not repeats.
+
+`jeep_load` (060_cortana, 070_*) never begins on any path: its participant 2
+matches no living marine's dialogue variant. `jeep_go` (080, 040) plays at
+3714 and 3767 on both.
+
+Checks with the trace built in: fixed 30 identical to the old path to tick
+1170; check mode at 60 and 144 to tick 1400 agrees, 0 left out; Rust alone
+identical to C at 144 to tick 1211.
+
+Not done: a10's real walk to the airlock (the x10 intro outlasts tick 6085;
+needs a cinematic skip) and another level's moving doors.

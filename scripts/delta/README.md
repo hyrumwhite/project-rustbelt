@@ -80,6 +80,15 @@ The playtest of 3 December 2026's:
 
 `HALO_SIM_SEQUENCE="<tick>:tp:x,y,z,yaw|<tick>:hs:<command>|..."` (halo_sim.c) moves the player or evaluates a command at each tick in turn.
 
+The bipeds question of 4 December 2026 (do AI bipeds behave differently in kind?):
+
+    scripts/delta/b30mig.sh <rate> <label>       # b30's marines sent through the landing zone's squads by ai_migrate, the mission script stopped (SEED=n: n global random draws at tick 100, the perturbation; DX; ENEMY=1)
+    python scripts/delta/actors.py [--skip-alert] [--per-run] <runs...>  # per migration window: arrival, path, moving share, holds, thwarted, firing-position changes
+
+Sample by SEED, not DX alone: the Pelicans' drop (tick ~1200) comes before any DX teleport, so
+DX-only samples share one drop. `actor=` lines now carry `fp=` (current firing position),
+`dtype=` and `dfp=` (the path's destination type and firing position).
+
 `HALO_DELTA_TIME_TRACE_CONVERSATIONS=1` adds `conv` lines at each conversation's start
 (ai_communication.c): per participant the player's head and aim, each candidate actor's place,
 player rating, distance, sight (`blocked`), facing and the test that rejected it

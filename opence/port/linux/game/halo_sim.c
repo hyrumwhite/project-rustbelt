@@ -3679,8 +3679,14 @@ void biped_rust_jumped(long biped_index);
 void biped_rust_melee_impact(long biped_index, real_point3d const *position, real_point3d const *new_position);
 void biped_rust_falling_damage(long biped_index, real landing_velocity);
 
+boolean biped_movement_is_drawn_only(void);
+
 static void halo_sim_moving_abort_animation(unsigned long biped_index, struct halo_sim_moving_state *state)
 {
+	/* (not between ticks for a biped whose tick is kept: bipeds.c's
+	biped_tick_begin; the tick aborts it) */
+	if (biped_movement_is_drawn_only())
+		return;
 	halo_sim_moving_state_store((long)biped_index, halo_sim_moving_animation, state);
 	unit_abort_animation((long)biped_index);
 	bevy_bridge_biped_aborted_animation();

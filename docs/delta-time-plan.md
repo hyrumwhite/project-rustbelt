@@ -687,3 +687,52 @@ identical to C at 144 to tick 1211.
 
 Not done: a10's real walk to the airlock (the x10 intro outlasts tick 6085;
 needs a cinematic skip) and another level's moving doors.
+
+### The bipeds question: other bipeds keep the tick (4 December 2026)
+
+**A change of design for the `bipeds` system** (the player's is unchanged):
+other bipeds on foot now keep the 30 Hz tick, by the devices approach. Their
+movement state is noted at a tick's end (`biped_tick_end`), put back at the
+next tick's start (`biped_tick_begin`) and moved a whole tick; the steps
+between ticks still move them, for drawing and between-tick collisions, with
+falling damage, melee impact and aborted animations left to the tick.
+`HALO_DELTA_TIME_BIPEDS_STEPPED=1` is the per-step movement of before.
+
+Why: per-step bipeds parted from the 30 Hz game at tick 62 on b30, and AI
+amplifies any difference. Found by trace: each tick saw the other bipeds
+(1 - s) of a tick ahead and moved them only the crossing step's s, so
+`biped_fix_position` fitted a marine leaving the Pelican 0.036 up instead of
+0.36, onto another marine, where both froze and went alert for good.
+
+Also: an object woken by a tick moved only the crossing step's share in it
+and ran most of a tick behind from then on (b30's weapons, active at tick
+62). One no step moved since the last tick now moves a whole tick
+(`HALO_DELTA_TIME_WOKEN_PART=1` the old; players excluded). Items still part
+at tick 63 by their own per-step physics.
+
+Measured with `scripts/delta/b30mig.sh` and `actors.py` (the mission script
+stopped, the marines sent by `ai_migrate` through the landing zone's squads,
+samples perturbed by `SEED=n` random draws at tick 100, before the drop):
+
+| Mode | Runs | Path | Holds | Thwart edges |
+|---|---|---|---|---|
+| Fixed 30 (the old) | 6 | 8.80 | 0.110 | 0.60 |
+| 144, as before | 6 | 9.08 | 0.127 | 0.79 |
+| 144, bipeds keeping the tick | 4 | 8.97 | 0.12 | 0.61 |
+
+Holds are the same in every mode: "marines stand longer" is not supported.
+Before, they walked about 3% further and stopped to turn somewhat more often
+(about two standard errors). The earlier samples perturbed by player
+teleports all shared one Pelican drop and misled.
+
+Checks: fixed 30 identical to the old path, 1195 ticks; 144 with `bipeds`
+alone identical to the old path, 1195 ticks (tick 62 before); check mode at
+60 and 144 to tick 1400 agrees, 0 left out; Rust alone identical to C at 144
+to 1150; item.sh and knock.sh as recorded; both cargo test sets pass.
+
+**Open.** b30lz at 144 with all systems still loses the marine's line in 3 of
+9 runs (0 of 13 on the old path); with `bipeds` alone now identical to the
+old path, another system does it (the player and items are the untested
+suspects). **Not verified:** ai.sh, player.sh, ledge.sh tables; the drawn
+pose (pops at the tick where the steps' sum differs from the whole tick);
+fixed 60, the clock, the viewer; device coverage.

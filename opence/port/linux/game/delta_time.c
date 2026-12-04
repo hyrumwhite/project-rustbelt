@@ -87,6 +87,24 @@ static unsigned long delta_time_fresh[(MAXIMUM_OBJECTS_PER_MAP + 31) / 32];
 /* the objects (a bit each) that hit something between ticks and wait at it
 for the next tick (delta_time_object_stall) */
 static unsigned long delta_time_stalled[(MAXIMUM_OBJECTS_PER_MAP + 31) / 32];
+/* the objects whose movement a step between ticks ran since the last tick
+(delta_time_objects_step); one the steps did not run, as one asleep until the
+tick woke it (an item at a level's start, made active by the tick), moves a
+whole tick in the tick, as the old tick does: by the crossing step's share
+alone it ran most of a tick behind the 30 Hz game from then on (b30's
+weapons at tick 62, 4 December 2026). HALO_DELTA_TIME_WOKEN_PART=1: the old
+(the crossing step's share) */
+static unsigned long delta_time_stepped[(MAXIMUM_OBJECTS_PER_MAP + 31) / 32];
+
+static int delta_time_woken_part(
+	void)
+{
+	static int read = -1;
+
+	if (read < 0)
+		read = getenv("HALO_DELTA_TIME_WOKEN_PART") && getenv("HALO_DELTA_TIME_WOKEN_PART")[0] == '1';
+	return read;
+}
 
 static struct
 {
@@ -308,6 +326,14 @@ struct delta_time_movement delta_time_object_tick_movement(
 		delta_time_fresh[absolute_index >> 5] &= ~(1UL << (absolute_index & 31));
 		movement.scale = 1.0f;
 	}
+	/* (one the steps since the last tick did not move: above) */
+	if (movement.scale != 1.0f && game_time_delta_active() && !delta_time_woken_part() &&
+		object_continuous_system(object_index) != _game_time_system_player &&
+		absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP &&
+		!(delta_time_stepped[absolute_index >> 5] & (1UL << (absolute_index & 31))))
+	{
+		movement.scale = 1.0f;
+	}
 	return movement;
 }
 
@@ -388,6 +414,7 @@ void delta_time_objects_step(
 			continue;
 		if (object_get(object_index)->object.parent_object_index != NONE)
 			continue;
+		delta_time_stepped[index >> 5] |= 1UL << (index & 31);
 		switch (system)
 		{
 		case _game_time_system_projectiles:
@@ -464,11 +491,34 @@ static void delta_time_devices_each(
 	}
 }
 
+/* the bipeds of the bipeds system (bipeds.c's biped_tick_begin/_end, which
+choose those whose tick is kept), each by `f` */
+static void delta_time_bipeds_each(
+	void (*f)(long biped_index))
+{
+	short index;
+
+	if (!game_time_system_continuous(_game_time_system_bipeds))
+		return;
+	for (index = 0; index < object_header_data->count; index++)
+	{
+		struct object_header_datum *header = (struct object_header_datum *)object_header_data->data + index;
+
+		if (!header->identifier || header->type != _object_type_biped ||
+			TEST_FLAG(header->flags, _object_header_being_deleted_bit))
+		{
+			continue;
+		}
+		f(DATUM_INDEX_NEW(index, header->identifier));
+	}
+}
+
 void delta_time_objects_tick_begin(
 	void)
 {
 	delta_time_vehicles_each(vehicle_tick_begin);
 	delta_time_devices_each(device_tick_begin);
+	delta_time_bipeds_each(biped_tick_begin);
 }
 
 void delta_time_objects_tick_end(
@@ -476,6 +526,8 @@ void delta_time_objects_tick_end(
 {
 	delta_time_vehicles_each(vehicle_tick_end);
 	delta_time_devices_each(device_tick_end);
+	delta_time_bipeds_each(biped_tick_end);
+	memset(delta_time_stepped, 0, sizeof(delta_time_stepped));
 }
 
 static long delta_time_ahead_index = NONE;

@@ -2903,7 +2903,7 @@ void delta_time_trace_actors(
 	{
 		struct unit_datum *unit = actor->meta.unit_index != NONE ? unit_try_and_get(actor->meta.unit_index) : NULL;
 
-		delta_time_trace_text("actor=%08lx unit=%08lx type=%d pos=%.3f,%.3f,%.3f mode=%d action=%d combat=%d moving=%d complete=%d thwarted=%d at_dest=%d dist=%.3f throttle=%.3f,%.3f mtype=%d fire=%d target=%d conv=%08lx speech=%d timer=%d post=%d ai_delay=%d veh=%08lx",
+		delta_time_trace_text("actor=%08lx unit=%08lx type=%d pos=%.3f,%.3f,%.3f mode=%d action=%d combat=%d moving=%d complete=%d thwarted=%d at_dest=%d dist=%.3f throttle=%.3f,%.3f mtype=%d fire=%d target=%d conv=%08lx speech=%d timer=%d post=%d ai_delay=%d veh=%08lx fp=%d dtype=%d dfp=%d",
 			(unsigned long)iterator.index, (unsigned long)actor->meta.unit_index, (int)actor->meta.type,
 			actor->input.position.body_position.x, actor->input.position.body_position.y, actor->input.position.body_position.z,
 			(int)actor->state.mode, (int)actor->state.action, (int)actor->state.combat_status,
@@ -2914,7 +2914,10 @@ void delta_time_trace_actors(
 			(unsigned long)actor->external_orders.conversation_index,
 			unit ? (int)unit->unit.speech.current.priority : -1, unit ? (int)unit->unit.speech.sound_timer : -1,
 			unit ? (int)unit->unit.speech.post_delay_timer : -1, unit ? (int)unit->unit.speech.ai_delay_timer : -1,
-			(unsigned long)actor->input.vehicle_index);
+			(unsigned long)actor->input.vehicle_index,
+			(int)actor->firing_positions.current_position_index,
+			(int)actor->control.path.destination_orders.destination_type,
+			(int)actor->control.path.destination_orders.firing_position_index);
 	}
 }
 

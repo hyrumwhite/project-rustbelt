@@ -322,6 +322,130 @@ static boolean biped_movement_lag_rule(
 	return player && player_lag_all;
 }
 
+/* port: (delta time) the bipeds system keeps the tick (4 December 2026). An
+AI's biped (or a body) moved by its own physics every step went its own way
+from the 30 Hz game's, and an AI acts on where its biped and the others
+stand: the tick's code saw every continuous biped (1 - s) of a tick ahead
+and moved it the crossing step's short s, so a marine let out of b30's
+Pelican was fitted out of it (biped_fix_position) against another marine
+already stepped ahead, stood on him, went alert and never took another
+order, and marines on foot held at firing positions longer and stopped to
+turn less often (scripts/delta/b30mig.sh). So, as the vehicles and devices
+do: the state the last tick left is noted at its end (biped_tick_end) and
+put back at the start of the next (biped_tick_begin), and the tick moves it
+a whole tick, the 30 Hz game's movement exactly; the steps between ticks
+move it on from that state by the step for the drawing and for what moves
+between ticks with it (a player, a projectile), with what has effects
+beyond the movement left to the tick (falling damage, a melee impact, an
+aborted animation). A player's biped keeps its own steps (the player
+system). HALO_DELTA_TIME_BIPEDS_STEPPED=1: the old (every step the
+physics, the tick a step of it). */
+struct biped_tick_note
+{
+	long object_index;
+	long time;
+	real_point3d position;
+	real_vector3d forward;
+	real_vector3d up;
+	real_vector3d translational_velocity;
+	real_vector3d angular_velocity;
+	struct location location;
+	unsigned long object_flags;
+	struct _biped_datum biped;
+};
+
+static struct biped_tick_note biped_tick_notes[MAXIMUM_OBJECTS_PER_MAP];
+/* (a step between ticks of a biped the tick is kept for: what has effects
+beyond the movement is left to the tick) */
+static boolean biped_movement_drawn_only = FALSE;
+
+static boolean biped_bipeds_stepped(
+	void)
+{
+	static int read = FALSE;
+	static boolean stepped = FALSE;
+
+	if (!read)
+	{
+		char const *value = getenv("HALO_DELTA_TIME_BIPEDS_STEPPED");
+
+		read = TRUE;
+		stepped = value && value[0] == '1';
+	}
+	return stepped;
+}
+
+/* whether a biped's tick is kept: on foot, moving continuously, no player's */
+static boolean biped_tick_kept(
+	long biped_index)
+{
+	struct biped_datum *biped = biped_get(biped_index);
+
+	return !biped_bipeds_stepped() &&
+		biped->unit.player_index == NONE &&
+		biped->object.parent_object_index == NONE &&
+		object_moves_continuously(biped_index);
+}
+
+boolean biped_movement_is_drawn_only(
+	void)
+{
+	return biped_movement_drawn_only;
+}
+
+void biped_tick_end(
+	long biped_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(biped_index);
+	struct biped_tick_note *note;
+	struct biped_datum *biped;
+
+	if (absolute_index < 0 || absolute_index >= MAXIMUM_OBJECTS_PER_MAP)
+		return;
+	note = &biped_tick_notes[absolute_index];
+	note->object_index = NONE;
+	if (!biped_tick_kept(biped_index))
+		return;
+	biped = biped_get(biped_index);
+	note->object_index = biped_index;
+	/* (the tick's count goes up after it: game_time.c) */
+	note->time = game_time_get() + 1;
+	note->position = biped->object.position;
+	note->forward = biped->object.forward;
+	note->up = biped->object.up;
+	note->translational_velocity = biped->object.translational_velocity;
+	note->angular_velocity = biped->object.angular_velocity;
+	note->location = biped->object.location;
+	note->object_flags = biped->object.flags;
+	note->biped = biped->biped;
+}
+
+void biped_tick_begin(
+	long biped_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(biped_index);
+	struct biped_tick_note *note;
+	struct biped_datum *biped;
+	unsigned long const kept_flags = FLAG(_object_on_ground_bit) | FLAG(_object_at_rest_bit);
+
+	if (absolute_index < 0 || absolute_index >= MAXIMUM_OBJECTS_PER_MAP)
+		return;
+	note = &biped_tick_notes[absolute_index];
+	if (note->object_index != biped_index || note->time != game_time_get() || !biped_tick_kept(biped_index))
+		return;
+	biped = biped_get(biped_index);
+	biped->object.forward = note->forward;
+	biped->object.up = note->up;
+	biped->object.translational_velocity = note->translational_velocity;
+	biped->object.angular_velocity = note->angular_velocity;
+	biped->object.flags = (biped->object.flags & ~kept_flags) | (note->object_flags & kept_flags);
+	biped->biped = note->biped;
+	/* (moved back only if a step moved it: a biped no step moved stays as
+	it is linked into the map, the old tick's exactly) */
+	if (memcmp(&biped->object.position, &note->position, sizeof(note->position)) != 0)
+		object_translate(biped_index, &note->position, &note->location);
+}
+
 /* port: port/linux/game/network_objects.c's (a client deletes the host's
 objects on the host's word alone) */
 boolean network_objects_may_delete(long object_index);
@@ -858,7 +982,12 @@ static void biped_falling_damage(
 {
 	struct biped_datum *biped = biped_get(biped_index);
 	struct biped_definition *definition = biped_definition_get(biped->definition_index);
-	struct game_globals_falling_damage *falling_damage = TAG_BLOCK_GET_ELEMENT(
+	struct game_globals_falling_damage *falling_damage;
+
+	/* port: (delta time: the tick's, for a biped whose tick is kept) */
+	if (biped_movement_drawn_only)
+		return;
+	falling_damage = TAG_BLOCK_GET_ELEMENT(
 		&scenario_get_game_globals()->falling_damage,
 		0,
 		struct game_globals_falling_damage);
@@ -3955,8 +4084,13 @@ static void biped_update_moving(
 						dot_product3d(&new_cross, &biped->object.up) <= 0.f)
 					{
 						rotated_forward = biped->unit.desired_facing_vector;
-						unit_abort_animation(biped_index);
-						bevy_bridge_biped_aborted_animation(); /* port: (bevy_bridge.c) */
+						/* port: (not between ticks for a biped whose tick is
+						kept: the tick aborts it, above) */
+						if (!biped_movement_drawn_only)
+						{
+							unit_abort_animation(biped_index);
+							bevy_bridge_biped_aborted_animation(); /* port: (bevy_bridge.c) */
+						}
 					}
 				}
 
@@ -4382,6 +4516,10 @@ boolean biped_update(
 		/* (a player's too: one made in the tick, as at a spawn, or let go
 		by a vehicle, moves its whole tick in it, as the old tick does) */
 		biped_movement_scale = delta_time_object_tick_movement(biped_index).scale;
+		/* (one whose tick is kept moves a whole tick from where the last
+		left it: biped_tick_begin, above) */
+		if (biped_tick_kept(biped_index))
+			biped_movement_scale = 1.0f;
 		biped_movement_whole = TRUE;
 		biped_movement_lag_all = biped_movement_lag_rule(biped->unit.player_index != NONE);
 	}
@@ -4716,6 +4854,7 @@ void biped_movement_step(
 	biped_movement_scale = game_time_step_scale();
 	biped_movement_whole = FALSE;
 	biped_movement_lag_all = biped_movement_lag_rule(biped->unit.player_index != NONE);
+	biped_movement_drawn_only = biped_tick_kept(biped_index);
 	animation.state_desired = _unit_state_idle;
 	animation.crouching = TEST_FLAG(biped->unit.control_flags, _unit_control_crouch_modifier_bit);
 	if (halo_sim_mode(_halo_sim_biped_moving) == _halo_sim_mode_c)
@@ -4750,6 +4889,7 @@ void biped_movement_step(
 	biped_movement_scale = 1.0f;
 	biped_movement_whole = TRUE;
 	biped_movement_lag_all = TRUE;
+	biped_movement_drawn_only = FALSE;
 }
 
 /* port: the step a biped's movement is in (halo_sim.c's step callback, for
@@ -4775,6 +4915,9 @@ static void biped_melee_impact(
 {
 	struct biped_datum *biped = biped_get(biped_index);
 
+	/* port: (delta time: the tick's, for a biped whose tick is kept) */
+	if (biped_movement_drawn_only)
+		return;
 	if (biped->unit.melee_attack_state == _unit_melee_attack_impact &&
 		biped->biped.impact_target_object_index != NONE)
 	{

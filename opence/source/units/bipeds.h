@@ -172,6 +172,12 @@ biped moves every step, its movement in a step between ticks, and the step
 its movement is in (halo_sim.c's, for the Rust port) */
 boolean biped_moves_continuously(
 	long biped_index);
+void biped_tick_begin(
+	long biped_index);
+void biped_tick_end(
+	long biped_index);
+boolean biped_movement_is_drawn_only(
+	void);
 void biped_movement_step(
 	long biped_index);
 void biped_movement_get(

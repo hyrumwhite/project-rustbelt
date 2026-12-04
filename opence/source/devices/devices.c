@@ -1212,30 +1212,61 @@ and the pose is made again; the device is drawn from it (render_
 interpolation.c). A ramp the tick changes (a door that a biped near it opens)
 starts on the tick, as in the old game. */
 
-/* the tick's place and velocity of each device, by absolute index (valid:
-noted at a tick) */
+/* the tick's place and velocity of each device, by absolute index: noted at
+the end of a tick (device_tick_end) for the object it was noted for and the
+tick that follows (`time`, the game time then); a note for another object or
+another tick (a slot used again, a map loaded, a revert, a device that was not
+updated) is not used. Playtest of 3 December 2026: the note had neither, and
+was put back in the device's own update, after the tick's scripts: a door a
+script set open at once (device_set_position_immediate) and unpowered in the
+same tick was put back closed, where without power it stayed (a10's airlock),
+and a note left from a slot's earlier object closed others. */
 static struct
 {
-	boolean valid;
+	long object_index;
+	long time;
 	real position;
 	real velocity;
 } device_tick_state[MAXIMUM_OBJECTS_PER_MAP];
 
-/* a continuous device's update in the tick: from the tick's place */
+/* (1 while the animation's ahead copy is made, at the end of the tick
+before its count goes up: device_animation_ahead) */
+static long device_tick_note_ahead = 0;
+
+/* the note of a device for the tick about to run or the steps before it
+(NULL: none) */
+static void *device_tick_note(
+	long device_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(device_index);
+
+	if (absolute_index < 0 || absolute_index >= MAXIMUM_OBJECTS_PER_MAP ||
+		device_tick_state[absolute_index].object_index != device_index ||
+		device_tick_state[absolute_index].time != game_time_get() + device_tick_note_ahead)
+	{
+		return NULL;
+	}
+	return &device_tick_state[absolute_index];
+}
+
+/* a continuous device at the start of the tick, before anything of the tick
+(delta_time.c's delta_time_objects_tick_begin): put back where the last tick
+left it, from wherever the steps since have drawn it; whatever the tick then
+does to it (a script, a group set, its update) stands */
 void device_tick_begin(
 	long device_index)
 {
 	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(device_index);
 	struct device_datum *device = device_get(device_index);
 
-	if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP && device_tick_state[absolute_index].valid)
+	if (device_tick_note(device_index))
 	{
 		device->device.position = device_tick_state[absolute_index].position;
 		device->device.position_velocity = device_tick_state[absolute_index].velocity;
 	}
 }
 
-/* and its place noted after it */
+/* and its place noted at the end of the tick (delta_time_objects_tick_end) */
 void device_tick_end(
 	long device_index)
 {
@@ -1244,10 +1275,51 @@ void device_tick_end(
 
 	if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP)
 	{
-		device_tick_state[absolute_index].valid = TRUE;
+		device_tick_state[absolute_index].object_index = device_index;
+		/* (the tick's count goes up after it: game_time.c) */
+		device_tick_state[absolute_index].time = game_time_get() + 1;
 		device_tick_state[absolute_index].position = device->device.position;
 		device_tick_state[absolute_index].velocity = device->device.position_velocity;
 	}
+}
+
+/* the place the next tick's ramp takes a device to from its note (the ramp
+device_update_internal makes, with the tick's power and group value: a door's
+delay counted and its power ramp on the tick, as the tick's), in *position
+from the note's place; FALSE with no note or no group */
+static boolean device_next_ramp_position(
+	long device_index,
+	real *position)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(device_index);
+	struct device_datum *device = device_get(device_index);
+	struct device_definition *definition;
+	struct device_group_datum *group;
+	real velocity;
+
+	if (!device_tick_note(device_index) || device->device.position_group_index == NONE)
+		return FALSE;
+	definition = device_definition_get(device->definition_index);
+	group = datum_get(device_groups_data, device->device.position_group_index);
+	*position = device_tick_state[absolute_index].position;
+	velocity = device_tick_state[absolute_index].velocity;
+	if ((group->actual_value != *position || velocity != 0.0f) &&
+		!(!(device->device.delay_ticks >= definition->device.runtime_delay_ticks) &&
+		*position == 0.0f && !(group->actual_value < *position)))
+	{
+		real maximum_acceleration =
+			(1.0f - device->device.power) * definition->device.runtime_maximum_depowered_position_acceleration +
+			device->device.power * definition->device.runtime_maximum_powered_position_acceleration;
+		real maximum_velocity =
+			(1.0f - device->device.power) * definition->device.runtime_maximum_depowered_position_velocity +
+			device->device.power * definition->device.runtime_maximum_powered_position_velocity;
+
+		if (fabs(velocity) > maximum_velocity)
+			velocity = velocity > 0.0f ? maximum_velocity : -maximum_velocity;
+		accelerate_to_position(position, &velocity, group->actual_value, maximum_acceleration, maximum_velocity,
+			0.0f, 1.0f, TEST_FLAG(definition->device.flags, _device_position_loops_bit));
+	}
+	return TRUE;
 }
 
 boolean device_update(
@@ -1258,13 +1330,9 @@ boolean device_update(
 
 	if (!object_moves_continuously(device_index))
 		return device_update_dispatch(device_index);
-	device_tick_begin(device_index);
 	saved = delta_time_movement_set(1.0f, 1);
 	changed = device_update_dispatch(device_index);
 	delta_time_movement_restore(saved);
-	/* (a machine's after its own part: machine_update) */
-	if (object_get(device_index)->object.type != _object_type_machine)
-		device_tick_end(device_index);
 	return changed;
 }
 
@@ -1338,35 +1406,16 @@ void device_movement_step(
 	old_position = device->device.position;
 	old_power = device->device.power;
 	/* (the way of the next tick's ramp, from the tick's place: above) */
-	if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP && device_tick_state[absolute_index].valid &&
-		device->device.position_group_index != NONE)
+	if (device_tick_note(device_index))
 	{
-		struct device_definition *definition = device_definition_get(device->definition_index);
-		struct device_group_datum *group = datum_get(device_groups_data, device->device.position_group_index);
 		real position = device_tick_state[absolute_index].position;
-		real velocity = device_tick_state[absolute_index].velocity;
 		real next = position;
 
-		if ((group->actual_value != position || velocity != 0.0f) &&
-			!(!(device->device.delay_ticks >= definition->device.runtime_delay_ticks) &&
-			position == 0.0f && !(group->actual_value < position)))
-		{
-			real maximum_acceleration =
-				(1.0f - device->device.power) * definition->device.runtime_maximum_depowered_position_acceleration +
-				device->device.power * definition->device.runtime_maximum_powered_position_acceleration;
-			real maximum_velocity =
-				(1.0f - device->device.power) * definition->device.runtime_maximum_depowered_position_velocity +
-				device->device.power * definition->device.runtime_maximum_powered_position_velocity;
-
-			if (fabs(velocity) > maximum_velocity)
-				velocity = velocity > 0.0f ? maximum_velocity : -maximum_velocity;
-			accelerate_to_position(&next, &velocity, group->actual_value, maximum_acceleration, maximum_velocity,
-				0.0f, 1.0f, TEST_FLAG(definition->device.flags, _device_position_loops_bit));
-		}
 		/* (a ramp at rest leaves the place as it stands: a platform's turn,
 		machine_update's; a looping one's way the short way round) */
-		if (next != position)
+		if (device_next_ramp_position(device_index, &next) && next != position)
 		{
+			struct device_definition *definition = device_definition_get(device->definition_index);
 			real way = next - position;
 
 			if (TEST_FLAG(definition->device.flags, _device_position_loops_bit))
@@ -1390,13 +1439,70 @@ void device_movement_step(
 	saved = delta_time_movement_set(game_time_step_scale(), 0);
 	if (object_get(device_index)->object.type == _object_type_machine)
 	{
+		/* (a platform sets its group's value to its place as it turns, which
+		the next tick's ramp would take for where to go, moving it on from the
+		steps' turn a whole tick more: a10's turning machine 1.65 times as fast
+		at 144. The groups' values are the tick's: put back after the step) */
+		short position_group_index = device->device.position_group_index;
+		real position_group_value = 0.0f;
+
+		if (position_group_index != NONE)
+			position_group_value = ((struct device_group_datum *)datum_get(device_groups_data, position_group_index))->actual_value;
 		machine_update_dispatch(device_index);
 		device_step_done(device_index);
+		if (position_group_index != NONE)
+			((struct device_group_datum *)datum_get(device_groups_data, position_group_index))->actual_value = position_group_value;
 	}
 	delta_time_movement_restore(saved);
 	device = device_get(device_index);
 	if (device->device.position != old_position || device->device.power != old_power)
 		object_movement_nodes(device_index);
+}
+
+/* the next tick's position of a continuous device, worked out from the
+tick's note as the step does (above), set in the datum for the animation's
+ahead copy (objects.c's object_animation_ahead_state, the datum put back
+after): its drawn pose and functions blend to the next tick's, as they stand
+between ticks. Playtest of 3 December 2026: the ahead copy kept the tick's
+position, so a door's panels were drawn moving on the tick alone ("doors
+that do open open at 30hz") */
+void device_animation_ahead(
+	long device_index)
+{
+	struct device_datum *device;
+	struct device_definition *definition;
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(device_index);
+	real next;
+
+	if (!object_moves_continuously(device_index))
+		return;
+	/* (made in the tick's render_interpolation_tick, before the tick's
+	count goes up: game_time.c) */
+	device_tick_note_ahead = 1;
+	if (!device_tick_note(device_index))
+	{
+		device_tick_note_ahead = 0;
+		return;
+	}
+	device = device_get(device_index);
+	definition = device_definition_get(device->definition_index);
+	next = device_tick_state[absolute_index].position;
+	if (object_get(device_index)->object.type == _object_type_machine &&
+		machine_definition_get(device->definition_index)->machine.type == 2 /* _machine_type_platform, device_machines.c */)
+	{
+		/* (machine_update's turn, a tick of it) */
+		next += (1.0f - device->device.power) * definition->device.runtime_maximum_depowered_position_velocity +
+			device->device.power * definition->device.runtime_maximum_powered_position_velocity;
+		if (next >= 1.0f)
+			next -= 1.0f;
+	}
+	else if (!device_next_ramp_position(device_index, &next))
+	{
+		device_tick_note_ahead = 0;
+		return;
+	}
+	device_tick_note_ahead = 0;
+	device->device.position = next;
 }
 
 /* a device's update's calls of the rest of the game, the game's and the

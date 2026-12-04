@@ -205,6 +205,8 @@ void delta_time_trace_step(long frame, long tick, float scale, int whole, float 
 /* HALO_DELTA_TIME_TRACE_TYPES=<object type mask, hex>: an object's end
 (a projectile detonated or gone), its last place, as a trace line */
 void delta_time_trace_object_event(long object_index, char const *event);
+/* an impulse sound's start traced (HALO_DELTA_TIME_TRACE_SOUNDS) */
+void delta_time_trace_sound(long definition_index, short sound_class);
 /* HALO_DELTA_TIME_TRACE_POSES=<object type mask, hex>: each frame the drawn
 poses of those objects (game_time.c, once a frame after its steps), and
 HALO_DELTA_TIME_TRACE_FP=1: the first-person weapon's drawn nodes

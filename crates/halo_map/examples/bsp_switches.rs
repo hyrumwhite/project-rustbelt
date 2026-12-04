@@ -13,6 +13,29 @@ fn main() {
     let volumes = scenario.block(players + 12, 0x60).unwrap();
     let switches = scenario.block(players + 12 * 6, 8).unwrap();
     eprintln!("{} trigger volumes, {} switches", volumes.count, switches.count);
+    // (`bsp_switches <map> --all`: every trigger volume, with its centre: the
+    // position is a corner, the extents along forward, left (up x forward)
+    // and up)
+    if args.get(2).map(String::as_str) == Some("--all") {
+        for (index, v) in volumes.iter().enumerate() {
+            let name = String::from_utf8_lossy(v.bytes(4, 32).unwrap()).trim_end_matches('\0').to_string();
+            let f = |o: usize| [v.f32(o).unwrap(), v.f32(o + 4).unwrap(), v.f32(o + 8).unwrap()];
+            let (forward, up, position, extents) = (f(0x30), f(0x3c), f(0x48), f(0x54));
+            let left = [
+                up[1] * forward[2] - up[2] * forward[1],
+                up[2] * forward[0] - up[0] * forward[2],
+                up[0] * forward[1] - up[1] * forward[0],
+            ];
+            let centre: Vec<f32> = (0..3)
+                .map(|i| position[i] + (forward[i] * extents[0] + left[i] * extents[1] + up[i] * extents[2]) / 2.0)
+                .collect();
+            println!(
+                "{index} {name}: centre {:.2},{:.2},{:.2} position {:?} extents {:?} forward {:?} up {:?}",
+                centre[0], centre[1], centre[2], position, extents, forward, up
+            );
+        }
+        return;
+    }
     for switch in switches.iter() {
         let [volume, source, destination, flag] = [0, 2, 4, 6].map(|o| {
             let b = switch.bytes(o, 2).unwrap();

@@ -217,7 +217,7 @@ also compared with the old path's, which must match exactly.
 | `projectiles`: flight, guidance, bounce | continuous | 2 | the same |
 | `items`: weapons, equipment and garbage in free motion | continuous | 2 | the same |
 | `bipeds`: other bipeds on foot (AI, bodies) | continuous | 2 | the same |
-| `devices`: machines' positions, lift riders | continuous | 2 | the same |
+| `devices`: machines' positions, lift riders (the tick's note keyed by object and tick, put back before the tick's scripts, taken at its end; group values put back after each step; the ahead copy at the next tick's position) | continuous | 2 | the same |
 | `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase) | continuous in pose, 30 Hz in physics | 2 | the same |
 | `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick | continuous in pose | 3 | the same |
 | `aim`: the local player's aim and look in the drawn pose from the frame's input | drawn only | 4 | the same |
@@ -531,3 +531,60 @@ frame time.
 
 **Not done by anyone: play.** Split screen not run. `HALO_DELTA_TIME` is off
 by default (Phase 8).
+
+### The first playtest's reports (3 December 2026)
+
+The user played the defaults build through the viewer on 2 December: movement,
+aiming and actions "feel much more responsive", and four reports. Two are
+fixed here, two investigated with nothing found, one not started.
+
+- **A scripted door that did not open (a10's airlock, fixed).** The script
+  opens it in one tick: power 1, `device_set_position_immediate` 1, power 0.
+  The device's note of the last tick was put back inside the device's own
+  update, which runs after the tick's scripts, so the door was put back shut
+  and, unpowered, stayed shut. The note also carried neither its object nor
+  its tick, so one left from a reused slot, a map load or a revert could be
+  put back too. Now the note is keyed by object and tick, put back at the very
+  start of the tick before scripts (`delta_time_objects_tick_begin`) and taken
+  at the tick's end; `device_update` and `machine_update` do neither.
+  `scripts/delta/a10door.sh`: shut for good at 144 before, opens at tick 401
+  as on the old path after.
+- **A platform turning 1.65 times too fast (found by the device survey,
+  fixed).** A machine's between-tick steps wrote its group's value, and the
+  tick's ramp went on from there (a10's `e4170042`: 0.0137 a tick against
+  0.00833 at 144). The group's value is put back after each step.
+- **"Doors that do open open at 30hz" (fixed).** The animation's ahead copy
+  kept the tick's device position, so panels were drawn moving only on frames
+  that crossed a tick. `device_animation_ahead` sets the next tick's position
+  in the ahead copy. b40's door at 144: moving frames 76 (all on crossings)
+  before, 365 after, the crossing frames' motion 0.96 of the others'.
+- **Audio "a hint faster" (no difference found).** The sound manager runs on
+  the wall clock and pitch has no game speed in it. Game alone on b30, capped
+  at 115 fps: 29.928 ticks a second on the old path, 29.930 in delta mode;
+  first to last dialogue line 40512 ms against 40507 ms. Through the viewer
+  29.998 ticks a second.
+- **Dialogue missed at b30's Warthog drop (not reproduced).**
+  `scripts/delta/b30hog.sh` replays the delivery by test commands with
+  `HALO_DELTA_TIME_TRACE_SOUNDS=1`: every line starts on the same tick on the
+  old path, at 144 and on the clock. The real script's gates and the marines'
+  `jeep_load` and `jeep_go` conversations were not exercised.
+- **The Grunts' flee animation at 30 Hz: not started.**
+
+| Check | Result |
+|---|---|
+| Fixed 30 against the old path | identical: a10door 800 ticks, door 1000, lift 1600 |
+| Rates (`compare.py device`) | door open and close 44 ticks at 30 and 144; lift travel +0.00%, rider 0.2 mm spread |
+| Check mode: a10door at 60 and 144, lift at 144 | agree, 0 left out |
+| Rust alone at 144 against C at 144 | identical: a10door, lift |
+| Every device, 144 against the old path (`devices.py`) | a10 to tick 2476: 184 devices, none parting |
+| Viewer on the clock, the user's spot | door shut at frame 2560, open at 2760 |
+
+Not verified: the real script's walk to the airlock (the door was opened by
+test commands); the blast doors of the user's second capture (tick 16276),
+which `mission_bsp` may close behind the player on purpose; b30 and c10 had no
+device moving in their first 2000 ticks with the player idle, so they test
+nothing of this class.
+
+Pitfall: main.c's checkpoint-save countdown counts frames, not ticks, so a
+fixed-rate run parts from the old path at a level's first save (a10 at tick
+2477, at fixed 30 too, with every system out). Compare levels up to there.

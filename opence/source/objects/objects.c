@@ -4103,6 +4103,13 @@ static void object_animation_ahead_state(
 	case _object_type_scenery:
 		scenery_animation_ahead(object_index);
 		break;
+
+	/* (a continuous device's next tick's position: devices.c's) */
+	case _object_type_machine:
+	case _object_type_control:
+	case _object_type_light_fixture:
+		device_animation_ahead(object_index);
+		break;
 	}
 }
 
@@ -4253,6 +4260,9 @@ boolean object_functions_ahead(
 	seed = *get_global_random_seed_address();
 	local_seed = *get_global_local_random_seed_address();
 	saved_ahead = delta_time_object_ahead_set(object_index);
+	/* (a continuous device's next tick's position: devices.c's) */
+	if (TEST_FLAG(_object_mask_device, header->type))
+		device_animation_ahead(object_index);
 	game_time_port_shift(1);
 	object_functions_values_ahead(object_index);
 	game_time_port_shift(-1);

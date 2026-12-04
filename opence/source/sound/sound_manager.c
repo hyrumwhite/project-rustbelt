@@ -244,6 +244,7 @@ symbols in this file:
 #include <math.h>
 #include <stdio.h>
 #include "bevy_bridge.h"
+#include "delta_time.h" /* port: port/linux/game/delta_time.c */
 
 /* port: a stereo channel's sound in the world panned towards it, muffled
 and reverberated as a 3D channel's is (sound_dsound_xbox.c; update_channels) */
@@ -2431,6 +2432,9 @@ long sound_new_impulse(
 	long sound_index = NONE;
 	struct sound_definition *definition = sound_definition_get(definition_index);
 	real scale = source->scale;
+
+	/* port: (the delta time trace's sound line: port/linux/game/delta_time.c) */
+	delta_time_trace_sound(definition_index, definition->sound_class);
 
 	match_assert(
 		"c:\\halo\\SOURCE\\sound\\sound_manager.c",

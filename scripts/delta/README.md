@@ -70,6 +70,19 @@ end, at the point hit):
     scripts/delta/lift.sh <rate> <label>   # b40: the player on lift d (BSP 11 loaded at 1290, moved at 1300), the lift sent down at 1360
     scripts/delta/door.sh <rate> <label>   # b40 as it plays: an outer door opens at about 657 and closes about 160 ticks later
 
+The playtest of 3 December 2026's:
+
+    scripts/delta/a10door.sh <rate> <label>      # a10's airlock door blown open by script (power 1, set open at once, power 0) with BSP 2 loaded
+    scripts/delta/leveldevices.sh <map> <rate> <label>  # a level as it plays, every device traced (TYPES=380)
+    python scripts/delta/devices.py <reference trace> <other trace> [--to T]  # the devices whose positions part
+    scripts/delta/b30hog.sh <rate> <label>       # b30's Warthog delivery by test commands; `sound` lines (HALO_DELTA_TIME_TRACE_SOUNDS=1)
+
+`HALO_DELTA_TIME_TRACE_SOUNDS=1` adds a `sound` line for each impulse sound started (tick, wall
+clock in ms, class, tag; class 44 is scripted dialogue). Fixed-rate runs part from the old path
+where the game counts by frames rather than ticks (a checkpoint save's `ticks_until_next_save_check`
+in main.c runs a frame at a time; a10 at tick 2477 at any fixed rate, 30 included, the old path
+having many frames a tick): compare such levels to before the first save (`devices.py --to`).
+
 (vehicle.sh traces bipeds and vehicles, `=3`: a vehicle's `veh=` speed,
 slide, turn, `thr=` and `face=` its control's throttle and facing, `fwd=`,
 `up=`, `spin=` and `air=` its airborne ticks.)

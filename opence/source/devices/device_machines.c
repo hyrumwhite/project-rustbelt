@@ -399,9 +399,8 @@ boolean machine_update_dispatch(
 }
 
 /* port: delta time: a machine moving every step runs its tick whole, from
-the tick's place (devices.c's device_update), and notes its place after */
-void device_tick_end(long device_index);
-
+the tick's place (put back at the tick's start: devices.c's device_tick_begin;
+its place noted at the tick's end) */
 boolean machine_update(
 	long machine_index)
 {
@@ -414,6 +413,5 @@ boolean machine_update(
 	changed = machine_update_dispatch(machine_index);
 	device_step_done(machine_index);
 	delta_time_movement_restore(saved);
-	device_tick_end(machine_index);
 	return changed;
 }

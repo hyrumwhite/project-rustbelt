@@ -25,6 +25,7 @@ test's docs/delta-time-plan.md). The stepping itself is game_time.c's.
 #include "units/vehicle_datum.h"
 #include "units/vehicles.h"
 #include "delta_time.h"
+#include "tag_files/tag_files.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -436,16 +437,44 @@ static void delta_time_vehicles_each(
 	}
 }
 
+/* the continuous devices (devices.c's device_tick_begin/_end), each by `f`:
+every one that exists, active or not (a note is used only by the object and
+the tick it was made for) */
+static void delta_time_devices_each(
+	void (*f)(long device_index))
+{
+	short index;
+
+	if (!game_time_system_continuous(_game_time_system_devices))
+		return;
+	for (index = 0; index < object_header_data->count; index++)
+	{
+		struct object_header_datum *header = (struct object_header_datum *)object_header_data->data + index;
+		long object_index;
+
+		if (!header->identifier || !TEST_FLAG(_object_mask_device, header->type) ||
+			TEST_FLAG(header->flags, _object_header_being_deleted_bit))
+		{
+			continue;
+		}
+		object_index = DATUM_INDEX_NEW(index, header->identifier);
+		if (object_moves_continuously(object_index))
+			f(object_index);
+	}
+}
+
 void delta_time_objects_tick_begin(
 	void)
 {
 	delta_time_vehicles_each(vehicle_tick_begin);
+	delta_time_devices_each(device_tick_begin);
 }
 
 void delta_time_objects_tick_end(
 	void)
 {
 	delta_time_vehicles_each(vehicle_tick_end);
+	delta_time_devices_each(device_tick_end);
 }
 
 static long delta_time_ahead_index = NONE;
@@ -1009,4 +1038,25 @@ void delta_time_trace_object_event(
 		"  event=%s tick=%ld phase=%.9g step_s=%.9g step_whole=%d index=%08lx pos=%.9g,%.9g,%.9g\n",
 		event, game_time_get(), game_time_step_phase(), game_time_step_scale(), game_time_step_whole(),
 		(unsigned long)object_index, object->object.position.x, object->object.position.y, object->object.position.z);
+}
+
+/* HALO_DELTA_TIME_TRACE_SOUNDS=1 (with the trace): a `sound` line for each
+impulse sound started (sound_manager.c's sound_new_impulse), with the tick,
+the wall clock in milliseconds, its class and tag, for timing dialogue and
+sounds against the old path (playtest of 3 December 2026) */
+void delta_time_trace_sound(
+	long definition_index,
+	short sound_class)
+{
+	static int wanted = -1;
+	char *name;
+
+	if (wanted < 0)
+		wanted = getenv("HALO_DELTA_TIME_TRACE_SOUNDS") && atoi(getenv("HALO_DELTA_TIME_TRACE_SOUNDS")) ? 1 : 0;
+	if (!wanted || !delta_time_globals.trace)
+		return;
+	name = definition_index != NONE ? tag_get_name(definition_index) : NULL;
+	fprintf(delta_time_globals.trace, "  sound tick=%ld phase=%.6f wall=%lu class=%d tag=%s\n",
+		game_time_get(), game_time_step_phase(), (unsigned long)system_milliseconds(), (int)sound_class,
+		name ? name : "?");
 }

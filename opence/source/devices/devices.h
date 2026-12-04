@@ -181,6 +181,16 @@ real device_step_ratio(
 	long device_index);
 void device_step_done(
 	long device_index);
+/* port: (delta time) a continuous device put back at the tick's start where
+the last tick left it, and its place noted at the tick's end (delta_time.c's
+delta_time_objects_tick_begin/_end); its next tick's position set for the
+animation's ahead copy */
+void device_tick_begin(
+	long device_index);
+void device_tick_end(
+	long device_index);
+void device_animation_ahead(
+	long device_index);
 
 extern struct data_array *device_groups_data;
 

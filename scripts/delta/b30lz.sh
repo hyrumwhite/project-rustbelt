@@ -20,5 +20,8 @@ seq="$seq|1650:tp:-54.19,4.96,4.7,250|1950:tp:-66.59,-16.44,3.6,0|2100:tp:-62.36
 seq="$seq|2250:tp:-52.22,-18.09,5.3,180|2260:hs:(ai_kill beach_lz)|${NEAR:-2750}:tp:-60.0,-23.0,4.0,180"
 seq="$seq|${DRIVE:-3700}:hs:(unit_enter_vehicle (unit (list_get (players) 0)) jeep \"w-driver\")"
 export EXTRA_ENV="HALO_DELTA_TIME_TRACE_SOUNDS=1 ${EXTRA_ENV:-}"
-export HALO_SIM_SEQUENCE="${SEQUENCE:-$seq}"
+# (SEED=n: n global random draws at tick 100 before the sequence, the perturbation b30mig.sh uses;
+# 5 December 2026)
+seeds=""; for ((i = 0; i < ${SEED:-0}; i++)); do seeds="${seeds}100:hs:(random_range 0 2)|"; done
+export HALO_SIM_SEQUENCE="$seeds${SEQUENCE:-$seq}"
 exec bash "$(dirname "$0")/run.sh" b30 "$rate" "$label"

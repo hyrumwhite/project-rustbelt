@@ -89,6 +89,14 @@ Sample by SEED, not DX alone: the Pelicans' drop (tick ~1200) comes before any D
 DX-only samples share one drop. `actor=` lines now carry `fp=` (current firing position),
 `dtype=` and `dfp=` (the path's destination type and firing position).
 
+The drawn pops of tick-kept bipeds (5 December 2026):
+
+    python scripts/delta/pops.py <trace> [--from T] [--worst N]   # per unit class, the drawn root's move on tick-crossing frames off the neighbours' (thousandths of a unit; p50/p90/p99/max, against other frames), along/vertical parts, rotation
+    scripts/delta/b30nade.sh <rate> <label>    # b30: the player in the camp throwing frags at the Grunts from 1230, the AI fighting back; poses and projectiles traced
+    scripts/delta/b30push.sh <rate> <label>    # b30: braindead marines, the player walking into one from 1210 (player jitter against a tick-kept biped)
+
+`b30lz.sh` takes `SEED=n` (n random draws at tick 100) for perturbed samples of the delivery line.
+
 `HALO_DELTA_TIME_TRACE_CONVERSATIONS=1` adds `conv` lines at each conversation's start
 (ai_communication.c): per participant the player's head and aim, each candidate actor's place,
 player rating, distance, sight (`blocked`), facing and the test that rejected it

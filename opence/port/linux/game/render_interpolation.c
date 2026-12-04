@@ -1139,6 +1139,29 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 				&ahead_rotations[node_index], interpolation_fraction, &drawn[node_index]);
 		}
 	}
+	/* (a biped whose tick is kept: the tick's jump from where its steps had
+	it spread over the tick after, bipeds.c's biped_drawn_correction_get;
+	HALO_DELTA_TIME_BIPED_CORRECTION=0 none) */
+	{
+		real_vector3d correction;
+
+		if (object_get(root_index)->object.type == _object_type_biped &&
+			biped_drawn_correction_get(root_index, interpolation_fraction, &correction))
+		{
+			if (moved)
+			{
+				move.position.x += correction.i;
+				move.position.y += correction.j;
+				move.position.z += correction.k;
+			}
+			else
+			{
+				offset.i += correction.i;
+				offset.j += correction.j;
+				offset.k += correction.k;
+			}
+		}
+	}
 	for (node_index = 0; node_index < record->node_count; node_index++)
 	{
 		if (moved)

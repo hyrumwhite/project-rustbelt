@@ -736,3 +736,54 @@ old path, another system does it (the player and items are the untested
 suspects). **Not verified:** ai.sh, player.sh, ledge.sh tables; the drawn
 pose (pops at the tick where the steps' sum differs from the whole tick);
 fixed 60, the clock, the viewer; device coverage.
+
+### Bipeds keeping the tick, verified and its drawing corrected (4 December 2026)
+
+- The older tables at 30/60/120/144 are as recorded (player within 0.30%
+  but jump air time and fall time as before, ledge +1.74 to +1.89%, knock
+  -1.86%, proj, item, door, lift pass, vehicle fails as before); fixed 30
+  identical to the old path on all ten scenarios; check mode on ai.sh and
+  item.sh at 60 and 144 agrees with 0 left out; Rust alone at 144 identical
+  to C on ai, item, player.
+- **The kept tick had broken the drawing.** `scripts/delta/pops.py` measures
+  a tick-crossing frame's root move against the speed of the frames either
+  side, in thousandths of a world unit. The steps between ticks use the last
+  tick's control and the tick redoes the move with the new heading, start or
+  stop, so the body jumped sideways at every tick. A drawn-only correction
+  (`HALO_DELTA_TIME_BIPED_CORRECTION=0` the old) guesses where the steps
+  would have reached, and spreads the difference from the tick's place over
+  the next tick. Crossing-frame p90 at 144 on b30's flee scenario:
+
+| Class | Per step (before the kept tick) | Kept tick | Kept tick, corrected |
+|---|---|---|---|
+| Grunt run | 1.8 | 6.9 | 1.8 |
+| Grunt stop | 1.4 | 7.0 | 1.5 |
+| Grunt start | 4.1 | 7.1 | 4.7 |
+| Jackal walk | 0.8 | 4.9 | 0.8 |
+| Elite run (fight with grenades) | 2.0 | 18.3 | 2.4 |
+| Grunt run, viewer on the clock | 2.7 | 7.0 | 2.7 |
+
+- Tick state identical with the correction on or off. The body turn and
+  still-stepped fixes are still needed (turn ratios 1.2 to 6.6 without the
+  first; blended frames 11 to 186 without the second).
+- Left: animation state changes and root-animated deaths (an Elite dying, 97
+  to 140), in every arm.
+- **An impulse given between ticks to a kept biped was lost** at the
+  put-back (`biped_accelerate` from a projectile's damage). It is queued and
+  given again after it (`HALO_DELTA_TIME_KEEP_IMPULSES=0` the old). Not
+  exercised by a large impulse (needs an explosive that detonates on impact
+  near AI).
+- The player walking into a still marine (`b30push.sh`): as the old path,
+  deflected round; per-step bipeds had held the player. No tick pattern in
+  the player's drawn motion in contact.
+- Cost, game alone at 144 on b30's beach: 0.79 ms of work a frame on the old
+  path, 1.29 now, 1.25 with per-step bipeds.
+- **The delivery line.** Each system alone at 144 against the old path:
+  devices, vehicles, fuse, bipeds identical; player parts at tick 2 (0.18
+  thousandths in its settle), items at 63, projectiles at 846, each by
+  per-step rounding, none a defect. Perturbed by SEED: old path 4 of 4 with
+  the line, delta arms 18 of 21; every loss within 0.12 of the 2.0 rating,
+  which the old path clears by only 0.08 to 0.16. Undecided; no fix.
+- Not verified: a large between-tick impulse; an AI rider on a lift; a Grunt
+  running into the player; the correction with `animation` left out; device
+  coverage on another level; play.

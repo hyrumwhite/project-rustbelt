@@ -178,6 +178,12 @@ void biped_tick_end(
 	long biped_index);
 boolean biped_movement_is_drawn_only(
 	void);
+/* (delta time: the drawn correction of a biped whose tick is kept at the
+phase `fraction`, FALSE for none) */
+boolean biped_drawn_correction_get(
+	long object_index,
+	real fraction,
+	real_vector3d *correction);
 void biped_movement_step(
 	long biped_index);
 void biped_movement_get(

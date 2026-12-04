@@ -355,6 +355,83 @@ struct biped_tick_note
 };
 
 static struct biped_tick_note biped_tick_notes[MAXIMUM_OBJECTS_PER_MAP];
+
+/* port: (delta time) the drawn correction of a biped whose tick is kept
+(5 December 2026). Its steps between ticks move it on with the control the
+last tick gave it; the tick then moves it a whole tick from where the last
+left it with the control this tick's AI gives (a path's new heading, a
+start, a stop), so where the steps had it and where the tick puts it part,
+and the drawn body jumped by that on every frame crossing a tick (b30's
+fleeing Grunts at 144: the drawn root's move on a crossing frame off the
+neighbours' by 6.9 thousandths of a unit at the 90th percentile running,
+against 1.8 for per-step bipeds). So the tick's place is drawn moved by the
+difference, which goes to none over the tick after, linearly with the
+phase: where the steps would have reached at the tick less where the tick
+put it (biped_tick_begin's guess, biped_tick_end's difference). Drawn only:
+the tick's state is untouched. HALO_DELTA_TIME_BIPED_CORRECTION=0: none, the
+jump drawn (the old). */
+struct biped_drawn_correction
+{
+	long object_index;
+	long time;
+	boolean guessed;
+	real_point3d guess;
+	real_vector3d difference;
+};
+
+static struct biped_drawn_correction biped_drawn_corrections[MAXIMUM_OBJECTS_PER_MAP];
+
+static boolean biped_drawn_correction_enabled(
+	void)
+{
+	static int read = -1;
+
+	if (read < 0)
+	{
+		char const *value = getenv("HALO_DELTA_TIME_BIPED_CORRECTION");
+
+		read = !(value && value[0] == '0');
+	}
+	return read != 0;
+}
+
+/* (a difference over this is a teleport or a fit out of something: drawn
+as it is) */
+#define BIPED_DRAWN_CORRECTION_LIMIT 0.25f
+
+/* port: (delta time) an impulse given between ticks to a biped whose tick
+is kept (5 December 2026): a projectile hitting it in a step (projectiles
+fly every step), its damage's acceleration (biped_accelerate) added to the
+biped as it stands, which the next tick's start put back to the last
+tick's note, so the knock was lost for good (a rocket, a plasma bolt or a
+needle hitting an AI between ticks pushed it on the drawing for a frame or
+two and then not at all). The acceleration as given is kept and given
+again at the tick's start after the note is put back (biped_tick_begin),
+so the tick moves the biped with it, as the 30 Hz game does with a hit in
+that tick. HALO_DELTA_TIME_KEEP_IMPULSES=0: lost (the old). */
+struct biped_pending_impulse
+{
+	long object_index;
+	long time;
+	real_vector3d acceleration;
+};
+
+static struct biped_pending_impulse biped_pending_impulses[MAXIMUM_OBJECTS_PER_MAP];
+static boolean biped_pending_impulse_giving = FALSE;
+
+static boolean biped_keep_impulses(
+	void)
+{
+	static int read = -1;
+
+	if (read < 0)
+	{
+		char const *value = getenv("HALO_DELTA_TIME_KEEP_IMPULSES");
+
+		read = !(value && value[0] == '0');
+	}
+	return read != 0;
+}
 /* (a step between ticks of a biped the tick is kept for: what has effects
 beyond the movement is left to the tick) */
 static boolean biped_movement_drawn_only = FALSE;
@@ -393,6 +470,26 @@ boolean biped_movement_is_drawn_only(
 	return biped_movement_drawn_only;
 }
 
+boolean biped_drawn_correction_get(
+	long object_index,
+	real fraction,
+	real_vector3d *correction)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
+	struct biped_drawn_correction const *entry;
+	real left = 1.0f - fraction;
+
+	if (absolute_index < 0 || absolute_index >= MAXIMUM_OBJECTS_PER_MAP || !biped_drawn_correction_enabled())
+		return FALSE;
+	entry = &biped_drawn_corrections[absolute_index];
+	if (entry->object_index != object_index || entry->time != game_time_get() || entry->guessed || !(left > 0.0f))
+		return FALSE;
+	correction->i = entry->difference.i * left;
+	correction->j = entry->difference.j * left;
+	correction->k = entry->difference.k * left;
+	return TRUE;
+}
+
 void biped_tick_end(
 	long biped_index)
 {
@@ -405,8 +502,35 @@ void biped_tick_end(
 	note = &biped_tick_notes[absolute_index];
 	note->object_index = NONE;
 	if (!biped_tick_kept(biped_index))
+	{
+		biped_drawn_corrections[absolute_index].object_index = NONE;
 		return;
+	}
 	biped = biped_get(biped_index);
+	/* (the drawn correction: where the steps would have had it at the tick
+	less where the tick put it, above) */
+	{
+		struct biped_drawn_correction *correction = &biped_drawn_corrections[absolute_index];
+		boolean valid = correction->guessed && correction->object_index == biped_index &&
+			correction->time == game_time_get();
+
+		correction->guessed = FALSE;
+		correction->object_index = NONE;
+		if (valid)
+		{
+			real_vector3d difference;
+
+			difference.i = correction->guess.x - biped->object.position.x;
+			difference.j = correction->guess.y - biped->object.position.y;
+			difference.k = correction->guess.z - biped->object.position.z;
+			if (magnitude_squared3d(&difference) <= BIPED_DRAWN_CORRECTION_LIMIT * BIPED_DRAWN_CORRECTION_LIMIT)
+			{
+				correction->object_index = biped_index;
+				correction->time = game_time_get() + 1;
+				correction->difference = difference;
+			}
+		}
+	}
 	note->object_index = biped_index;
 	/* (the tick's count goes up after it: game_time.c) */
 	note->time = game_time_get() + 1;
@@ -434,6 +558,37 @@ void biped_tick_begin(
 	if (note->object_index != biped_index || note->time != game_time_get() || !biped_tick_kept(biped_index))
 		return;
 	biped = biped_get(biped_index);
+	/* (the drawn correction's guess: where the steps had it, moved on to the
+	tick, the crossing step's share being what is left of the tick, at the
+	rate the steps moved it since the last tick (what carried it included,
+	a lift's platform), or by its velocity when the steps covered too little
+	of the tick to tell; only for one a step moved, one the steps left alone
+	being drawn by the blend) */
+	{
+		struct biped_drawn_correction *correction = &biped_drawn_corrections[absolute_index];
+		real remaining = game_time_step_scale();
+		real covered = 1.0f - remaining;
+
+		correction->guessed = FALSE;
+		if (biped_drawn_correction_enabled() &&
+			memcmp(&biped->object.position, &note->position, sizeof(note->position)) != 0)
+		{
+			real_vector3d rate = biped->object.translational_velocity;
+
+			if (covered >= 0.25f)
+			{
+				rate.i = (biped->object.position.x - note->position.x) / covered;
+				rate.j = (biped->object.position.y - note->position.y) / covered;
+				rate.k = (biped->object.position.z - note->position.z) / covered;
+			}
+			correction->guessed = TRUE;
+			correction->object_index = biped_index;
+			correction->time = game_time_get();
+			correction->guess.x = biped->object.position.x + rate.i * remaining;
+			correction->guess.y = biped->object.position.y + rate.j * remaining;
+			correction->guess.z = biped->object.position.z + rate.k * remaining;
+		}
+	}
 	biped->object.forward = note->forward;
 	biped->object.up = note->up;
 	biped->object.translational_velocity = note->translational_velocity;
@@ -444,6 +599,20 @@ void biped_tick_begin(
 	it is linked into the map, the old tick's exactly) */
 	if (memcmp(&biped->object.position, &note->position, sizeof(note->position)) != 0)
 		object_translate(biped_index, &note->position, &note->location);
+	/* (an impulse given between ticks given again: above) */
+	{
+		struct biped_pending_impulse *impulse = &biped_pending_impulses[absolute_index];
+
+		if (impulse->object_index == biped_index && impulse->time == game_time_get())
+		{
+			real_vector3d acceleration = impulse->acceleration;
+
+			impulse->object_index = NONE;
+			biped_pending_impulse_giving = TRUE;
+			biped_accelerate(biped_index, &acceleration);
+			biped_pending_impulse_giving = FALSE;
+		}
+	}
 }
 
 /* port: port/linux/game/network_objects.c's (a client deletes the host's
@@ -1837,6 +2006,30 @@ void biped_accelerate(
 	struct biped_datum *biped = biped_get(biped_index);
 	struct biped_definition *definition = biped_definition_get(biped->definition_index);
 
+	/* port: (delta time: an impulse between ticks to a biped whose tick is
+	kept, kept for the tick's start; above) */
+	if (!biped_pending_impulse_giving && game_time_delta_active() && !game_time_step_whole() &&
+		biped_keep_impulses() && biped_tick_kept(biped_index))
+	{
+		long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(biped_index);
+
+		if (absolute_index >= 0 && absolute_index < MAXIMUM_OBJECTS_PER_MAP)
+		{
+			struct biped_pending_impulse *impulse = &biped_pending_impulses[absolute_index];
+
+			if (impulse->object_index != biped_index || impulse->time != game_time_get())
+			{
+				impulse->object_index = biped_index;
+				impulse->time = game_time_get();
+				impulse->acceleration.i = 0.0f;
+				impulse->acceleration.j = 0.0f;
+				impulse->acceleration.k = 0.0f;
+			}
+			impulse->acceleration.i += acceleration->i;
+			impulse->acceleration.j += acceleration->j;
+			impulse->acceleration.k += acceleration->k;
+		}
+	}
 	if (!TEST_FLAG(definition->unit.flags, _unit_is_special_bit))
 	{
 		biped_verify_object_vectors(biped_index, "pre-accel");

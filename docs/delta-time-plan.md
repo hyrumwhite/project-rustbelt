@@ -841,3 +841,16 @@ Reading a halt's stack: the report prints no load base. Take
 `display_assert`'s address from the block of function starts, its address in
 the pdb (`llvm-pdbutil dump --symbols halo.pdb`), the difference is the
 slide; `llvm-symbolizer --obj=halo.exe -f -C -p <address - slide - 1>`.
+
+### The user's third session (4 December 2026)
+
+Played on 096f7d66, delta mode and the old path both: b40's lift fixed; a30's
+drop pod camera fixed; a30's beam pulse confirmed correct (the same speed on
+the old path); doors working on b40. Vehicles: "I think 30hz is ok for
+vehicles" (the question of Phase 2 closed: they keep the tick's physics);
+Warthog, tank, Ghost and Banshee played with nothing wrong noticed. Nothing
+new reported; more play to come.
+
+Still open: the b30 marine line (undecided), doors on a level other than a10
+and b40 by script, the audit of per-tick counters, the unverified items of
+the sections above. `HALO_DELTA_TIME` stays off by default.

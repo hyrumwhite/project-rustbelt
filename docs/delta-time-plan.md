@@ -216,7 +216,7 @@ also compared with the old path's, which must match exactly.
 | `player`: a player biped's movement on foot, its camera and drawing | continuous | 1 | `HALO_DELTA_TIME_SYSTEMS` without the name |
 | `projectiles`: flight, guidance, bounce | continuous | 2 | the same |
 | `items`: weapons, equipment and garbage in free motion | continuous | 2 | the same |
-| `bipeds`: other bipeds on foot (AI, bodies) | continuous | 2 | the same |
+| `bipeds`: other bipeds on foot (AI, bodies): since 4 December the tick kept whole (state noted at its end, put back at the next start), the steps between drawn, a drawn-only correction spreading the difference | continuous in pose, 30 Hz in state | 2 | the same |
 | `devices`: machines' positions, lift riders (the tick's note keyed by object and tick, put back before the tick's scripts, taken at its end; group values put back after each step; the ahead copy at the next tick's position) | continuous | 2 | the same |
 | `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase) | continuous in pose, 30 Hz in physics | 2 | the same |
 | `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick | continuous in pose | 3 | the same |

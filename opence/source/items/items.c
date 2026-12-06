@@ -534,6 +534,7 @@ static void item_align_to_normal_and_point(
 }
 
 long item_call(long item_index, long kind, long a, long b, long c, real const *f);
+void object_movement_nodes(long object_index); /* objects.c */
 
 static boolean item_update_internal(
 	long item_index)
@@ -1009,6 +1010,9 @@ boolean item_update(
 		the tick: no movement in this one, a step of none) */
 		if (delta_time_object_stalled(item_index, TRUE))
 			tick.scale = 0.0f;
+		/* (its pose made again where the steps left it: delta_time.h) */
+		if (delta_time_item_nodes_stale(item_index, FALSE))
+			object_movement_nodes(item_index);
 		saved = delta_time_movement_set(tick.scale, tick.whole);
 
 		item_update_dispatch(item_index);
@@ -1031,6 +1035,9 @@ void item_movement_step(
 
 	if (!object_moves_continuously(item_index))
 		return;
+	/* (its pose made again where the last step left it: delta_time.h) */
+	if (delta_time_item_nodes_stale(item_index, TRUE))
+		object_movement_nodes(item_index);
 	saved = delta_time_movement_set(delta_time_object_stalled(item_index, FALSE) ? 0.0f : game_time_step_scale(), 0);
 	item_update_dispatch(item_index);
 	delta_time_movement_restore(saved);

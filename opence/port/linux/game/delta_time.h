@@ -169,6 +169,14 @@ only), stalled answers whether it waits, and clears it when asked (the
 tick's update) */
 void delta_time_object_stall(long object_index);
 int delta_time_object_stalled(long object_index, int clear);
+/* items.c: TRUE if a free item's node matrices are to be made again before
+its update, because a step between ticks has moved it since the last tick
+made them (the fourth session's report, 5 December 2026: a dropped weapon
+landing between ticks was aligned by its ground point marker read from the
+last tick's pose, and rested up to 0.09 above or below the floor at 144).
+`between`: the update is a step's, not the tick's. HALO_DELTA_TIME_ITEM_
+STALE_NODES=1: never (the old) */
+int delta_time_item_nodes_stale(long item_index, int between);
 /* objects.c's object_new: a new object in a slot forgets the marks above
 that the slot's last object left (playtest of 4 December 2026, the class
 audit: they are kept by slot alone) */

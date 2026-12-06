@@ -19,6 +19,8 @@ test's docs/delta-time-plan.md). The stepping itself is game_time.c's.
 #include "units/units.h"
 #include "units/bipeds.h"
 #include "items/projectiles.h"
+#include "items/items.h"
+#include "physics/collisions.h"
 #include "devices/devices.h"
 #include "devices/device_machines.h"
 #include "devices/device_definitions.h"
@@ -428,6 +430,48 @@ int delta_time_object_stalled(
 	if (clear)
 		delta_time_stalled[absolute_index >> 5] &= ~(1UL << (absolute_index & 31));
 	return stalled;
+}
+
+/* (delta_time.h) An item update aligns an item that comes to rest by its
+ground point marker, read from the item's node matrices, against the item's
+place as it stands (items.c's item_align_to_normal_and_point,
+object_align_marker_to_matrix). The tick's update makes the matrices
+(objects_update) after the item has moved, so on the old path they always
+stand where the item does when the next update reads them. The steps
+between ticks move the item and leave the matrices at the last tick's pose:
+a landing then took the marker's offset with the steps' move and turn in it,
+and the item rested that far off the floor, either way (a spinning weapon
+turned most). Made again from the place as it stands before a step's update,
+and before the tick's when a step ran since the last; not for an item at
+rest, which the steps move only by its spin about its ground point (the
+marker's place stays). The Rust port's update reads the same matrices
+(halo_sim.c). */
+static int delta_time_item_stale_nodes_kept(
+	void)
+{
+	static int read = -1;
+
+	if (read < 0)
+		read = getenv("HALO_DELTA_TIME_ITEM_STALE_NODES") && getenv("HALO_DELTA_TIME_ITEM_STALE_NODES")[0] == '1';
+	return read;
+}
+
+int delta_time_item_nodes_stale(
+	long item_index,
+	int between)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(item_index);
+	struct object_datum *object;
+
+	if (!game_time_delta_active() || delta_time_item_stale_nodes_kept() ||
+		absolute_index < 0 || absolute_index >= MAXIMUM_OBJECTS_PER_MAP)
+	{
+		return FALSE;
+	}
+	object = object_get(item_index);
+	if (object->object.parent_object_index != NONE || TEST_FLAG(object->object.flags, _object_at_rest_bit))
+		return FALSE;
+	return between || (delta_time_stepped[absolute_index >> 5] & (1UL << (absolute_index & 31))) != 0;
 }
 
 void delta_time_objects_step(
@@ -919,6 +963,37 @@ void delta_time_trace_step(
 						}
 					}
 				}
+			}
+			/* (a free item's floor: the structure, scenery or a device straight
+			under it, its ground point marker, its at-rest flags, its cluster and
+			whether it is active: the floating dropped weapons of 5 December
+			2026; looked at only, nothing changed) */
+			if (TEST_FLAG(_object_mask_item, object->object.type) && object->object.parent_object_index == NONE)
+			{
+				struct item_datum *item = (struct item_datum *)object;
+				struct collision_result collision;
+				struct object_marker marker;
+				real_point3d top = object->object.position;
+				real_point3d bottom = object->object.position;
+				real floor = -10000.0f;
+				real ground = object->object.position.z;
+
+				top.z += 0.5f;
+				bottom.z -= 20.0f;
+				if (collision_test_line(
+						FLAG(_collision_test_front_facing_surfaces_bit) | FLAG(_collision_test_ignore_invisible_surfaces_bit) |
+							FLAG(_collision_test_structure_bit) | FLAG(_collision_test_objects_bit) |
+							FLAG(_collision_test_objects_scenery_bit) | FLAG(_collision_test_objects_machines_bit) |
+							FLAG(_collision_test_objects_controls_bit) | FLAG(_collision_test_objects_light_fixtures_bit),
+						&top, &bottom, iterator.index, &collision))
+				{
+					floor = collision.point.z;
+				}
+				if (object_get_marker_by_name(iterator.index, "ground point", &marker, 1))
+					ground = marker.matrix.position.z;
+				sprintf(extra + strlen(extra), " floor=%.6f ground=%.6f iflags=%lx cl=%d active=%d",
+					floor, ground, (unsigned long)item->item.flags, (int)object->object.location.cluster_index,
+					TEST_FLAG(object_header_get(iterator.index)->flags, _object_header_active_bit) ? 1 : 0);
 			}
 			fprintf(delta_time_globals.trace,
 				"  obj tick=%ld phase=%.9g whole=%d index=%08lx type=%d definition=%08lx parent=%08lx "

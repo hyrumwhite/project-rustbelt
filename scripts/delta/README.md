@@ -62,7 +62,7 @@ object, and `event=hit` / `event=end` lines for a projectile's hits and its
 end, at the point hit):
 
     scripts/delta/proj.sh <rate> <label>   # bloodgulch: one shot (WEAPON, PITCH) at 100, a grenade at 200
-    scripts/delta/item.sh <rate> <label>   # bloodgulch: the player killed at KILL (100): its weapon and grenades drop
+    scripts/delta/item.sh <rate> <label>   # bloodgulch: the player killed at KILL (100): its weapon and grenades drop (ITEM_XY, ITEM_Z: where)
     scripts/delta/ai.sh <rate> <label>     # a campaign level's AI left alive (AI_MAP=b30 TELEPORT= TICKS=1100: the beach)
 
     scripts/delta/vehicle.sh <rate> <label> # bloodgulch: VEHICLE=warthog|tank driven (see its header)
@@ -186,6 +186,19 @@ The playtest of 4 December 2026's:
     scripts/delta/b40bsp.sh <rate> <label>   # b40: Grunts fighting the player in the corridor joining BSPs 1 and 8, the player stepping into its switch volumes every 40 ticks (the halt at tick 22848: `grep -a EXCEPTION log.txt`; a halted game is stopped by TIMEOUT, 300)
     python scripts/delta/lift_drawn.py <trace> [--index <hex>] [--from T --to T]     # a lift's rider as drawn: the camera's height over the drawn platform and each one's evenness (HALO_DELTA_TIME_TRACE_POSES=80 HALO_DELTA_TIME_TRACE_CAMERA=1)
     python scripts/delta/camera_in_object.py <trace> [--index <hex>] [--type N] [--from T --to T]  # the drawn camera in a drawn object's frame (a30's lifepod: --from 460 --to 620 with POSES=3, CAMERA=1)
+
+The fourth session's report of 5 December 2026 (floating dropped weapons):
+
+    scripts/delta/a10drops.sh <rate> <label>  # a10's containment_2 (BSP 4, metal floor at 2.03): the encounter placed and killed by ai_kill, CYCLES (4 in the tables) rounds 200 ticks apart; FIGHT=1 the player firing instead
+    scripts/delta/drops.sh <rate> <label>     # b30's beach: the landing zone's Covenant killed at 1230, the marines at 1300 (NADES=1: frags thrown first)
+    python scripts/delta/drops.py [--after T] [--tol D] [--list] <runs...>  # per run and per arm (folder name without _s<n>): dropped items, floating (gap > D), sunk (gap < -D), still moving, |gap| p50/p90/max, drawn lag
+
+Both take `SEED=n` and trace every step's free items with `floor=` (structure, scenery or a device
+straight under the item), `ground=` (its ground point marker's height), `iflags=`, `cl=` (cluster)
+and `active=` (delta_time.c, with `HALO_DELTA_TIME_TRACE_TYPES` naming items), and their drawn
+poses. The gap is ground point minus floor: within 0.011 of 0 for every item on the old path. a10
+loads another BSP late in the run (items then cluster -1): drops.py reads an item at rest at the
+last tick with a floor under it. Use `--after 330` for a10drops, the default 1200 for drops.sh.
 
 `lift.sh` takes `BSP` (default 11): b40's shaft lift of the playtest is `BSP=4 TICKS=1700
 TELEPORT=22.7,-103.88,49,180 LIFT_COMMAND="(device_group_set lift_a_position 1)"` (b40_lift4800,

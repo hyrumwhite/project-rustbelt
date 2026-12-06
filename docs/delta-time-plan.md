@@ -215,7 +215,7 @@ also compared with the old path's, which must match exactly.
 | (everything else) | boundary | 0 | `HALO_DELTA_TIME=0` |
 | `player`: a player biped's movement on foot, its camera and drawing | continuous | 1 | `HALO_DELTA_TIME_SYSTEMS` without the name |
 | `projectiles`: flight, guidance, bounce | continuous | 2 | the same |
-| `items`: weapons, equipment and garbage in free motion | continuous | 2 | the same |
+| `items`: weapons, equipment and garbage in free motion (since 5 December the pose made again before a moving item's step, `HALO_DELTA_TIME_ITEM_STALE_NODES=1` the old) | continuous | 2 | the same |
 | `bipeds`: other bipeds on foot (AI, bodies): since 4 December the tick kept whole (state noted at its end, put back at the next start), the steps between drawn, a drawn-only correction spreading the difference | continuous in pose, 30 Hz in state | 2 | the same |
 | `devices`: machines' positions, lift riders (the tick's note keyed by object and tick, put back before the tick's scripts, taken at its end; group values put back after each step; the ahead copy at the next tick's position) | continuous | 2 | the same |
 | `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase) | continuous in pose, 30 Hz in physics | 2 | the same |
@@ -854,3 +854,110 @@ new reported; more play to come.
 Still open: the b30 marine line (undecided), doors on a level other than a10
 and b40 by script, the audit of per-tick counters, the unverified items of
 the sections above. `HALO_DELTA_TIME` stays off by default.
+
+### The fourth session's report: floating dropped weapons (5 December 2026)
+
+The user, at about 90 to 120 game frames a second: "I think I'm noticing
+more floating weapons after they've been discarded in the Delta time mode".
+Their a10 capture (tick 28270) had a Grunt's plasma pistol at z 2.215 where
+weapons rest at about 2.04 on that floor.
+
+**A delta fault, fixed.** An item that comes to rest is aligned by its
+ground point marker (items.c's `item_align_to_normal_and_point`, objects.c's
+`object_align_marker_to_matrix`): the marker is read from the item's node
+matrices and taken relative to the item's place as it stands. The matrices
+are made in the tick's object update, after the item moves, so on the old
+path they always stand where the item does when its next update reads them.
+The steps between ticks (`item_movement_step`) move and turn the item and
+left the matrices at the last tick's pose: a landing in a step, or in the
+tick after steps had run, took the steps' move and turn into the marker's
+offset, and the item came to rest that far off the floor, above or below (a
+spinning weapon turned most). Now a moving free item's pose is made again
+(`object_movement_nodes`) before each step's update, and before the tick's
+when a step ran since the last tick (delta_time.c's
+`delta_time_item_nodes_stale`, items.c's `item_update` and
+`item_movement_step`). `HALO_DELTA_TIME_ITEM_STALE_NODES=1` is the old. An
+item at rest is left alone: the steps only spin it about its ground point,
+whose place they keep. The Rust port reads the same matrices (handed over at
+the update), so it needs no change and `HALO_SIM_VERSION` stays.
+
+Example, a10, seed 0, at 144: a plasma grenade's last step before the tick
+is the same in both arms; at the tick it rests at z 2.057 with the pose made
+again (where every grenade rests on that floor) and at 2.111 without.
+
+**Measured.** The trace's `obj` line for a free item now carries `floor=`
+(structure, scenery or a device straight under it), `ground=` (its ground
+point marker's height), `iflags=`, `cl=` and `active=`; the gap is ground
+point minus floor, read at the end for each item dropped in the run and at
+rest (on bloodgulch 12 to 20 of the 72 were still bouncing when the run ended, as the
+game removes them soon after) (`scripts/delta/drops.py`). Three scenarios: `a10drops.sh` (a10's
+containment_2, the user's room, metal floor: the encounter placed and killed
+by `ai_kill` four times, 4 seeds), `drops.sh` (b30's beach, sand and rock:
+the Covenant and the marines killed, 3 seeds) and `item.sh` with the player
+killed 2 to 3 units in the air (bloodgulch, 12 places and heights). Seeds are
+`SEED=n` random draws at tick 100. "Clock" is delta mode on the clock with a
+frame cap that held at about 140 frames a second, steps from 0.013 to 0.67
+of a tick. |gap| p50 / p90 / max in world units; then items over 0.05 above
+the floor and under 0.05 below it:
+
+| Scenario | Arm | Items dropped | abs gap (at rest) p50 / p90 / max | over +0.05 | under -0.05 |
+|---|---|---|---|---|---|
+| a10 | old path | 95 | 0.000 / 0.000 / 0.010 | 0 | 0 |
+| a10 | 60, before | 92 | 0.001 / 0.016 / 0.028 | 0 | 0 |
+| a10 | 90, before | 92 | 0.005 / 0.019 / 0.046 | 0 | 0 |
+| a10 | 120, before | 91 | 0.008 / 0.021 / 0.046 | 0 | 0 |
+| a10 | 144, before | 92 | 0.008 / 0.022 / 0.054 | 1 | 0 |
+| a10 | clock, before | 91 | 0.006 / 0.022 / 0.046 | 0 | 0 |
+| a10 | 60, 90, 120, 144, clock, now | 91 to 92 each | 0.000 / 0.000 / 0.006 (0.046 once, below) | 0 | 0 |
+| b30 | old path | 90 | 0.001 / 0.008 / 0.011 | 0 | 0 |
+| b30 | 144, before | 81 | 0.006 / 0.031 / 0.057 | 0 | 2 |
+| b30 | clock, before | 81 | 0.007 / 0.026 / 0.061 | 1 | 1 |
+| b30 | 144, now | 81 | 0.001 / 0.007 / 0.009 | 0 | 0 |
+| b30 | clock, now | 81 | 0.001 / 0.009 / 0.010 | 0 | 0 |
+| bloodgulch | old path | 72 | 0.002 / 0.008 / 0.010 | 0 | 0 |
+| bloodgulch | 120 / 144 / clock, before | 72 each | 0.005 to 0.006 / 0.020 to 0.027 / 0.036 to 0.040 | 0 | 0 |
+| bloodgulch | 120 / 144 / clock, now | 72 each | 0.002 / 0.010 / 0.013 to 0.014 | 0 | 0 |
+
+Over 0.03 either way, before: a10 2 to 4 per arm at 90 and above, b30 7 or 8
+of 81 at each rate, bloodgulch 1 to 3; now none outside the one a10 item below.
+The largest gap of all, before the fix, was 0.085 above the floor (b30 with
+frags, 144, one run). The a10 item at -0.046 "now" is one plasma pistol of
+seed 1 lying across a lip of the floor at -93.5,38.6, the same in every rate:
+the ray under its origin hits the lip, not where it lies. The same reading on
+the old path gave -0.09 and -0.11 for two grenades on b30's rocks (the
+grenade run): the measure's limit on uneven ground, not floating. The
+drawn position of every item at rest is the tick's (lag 0 in every arm), so
+nothing drawn-only adds to it.
+
+Not reproduced: a gap as large as the user's 0.17. These drops are gentle
+(`ai_kill`, or a fall of 2 to 3 units with little spin); the error was the
+item's move and turn over the steps since the last tick, so a weapon flung
+and spinning from a kill by gunfire or a blast would show more. That is
+inferred, not measured: the player's fire in the scenario (`FIGHT=1`) killed
+nobody and b30's thrown frags killed nobody before the scripted kill.
+
+**Also seen, and on the old path too:** an item now and then falls through
+the floor and away (a10: 1 of 95 items on the old path, 1 per arm in delta
+mode; b30: 1 of 90 on the old path; it leaves the world with cluster -1, as
+in the user's a50 note). In the one traced (a10, 144), a plasma pistol 1.2
+cm above the floor bounced off something with a downward normal between
+ticks and was pushed 0.05 along it (items.c's bounce, `point_from_line3d`
+after `collision_test_point`), under the floor. Not changed.
+
+**Checks.** Fixed 30 identical to the old path on a10drops (1400 ticks) and
+item.sh (400 ticks). b30's drops.sh at fixed 30 parts from the old path at
+tick 1171, and two fixed-30 runs part from each other there (two old-path
+runs are identical to 1700), with the switch either way: the fixed path's
+own, not this change, which never runs at a step of a whole tick (no step
+between ticks). Not investigated. Check mode on a10drops at 60 and 144: item
+update 131072 of 131072 agree, 0 left out; one biped movement and update
+differs (a body falling at 501,-145,-44, a flag), the same at 60 with the
+switch on and on the old path, so it is not this change. compare.py item at
+30, 60, 144: rest places within 0.1 cm of 30 Hz, settle times as before; at
+144 with the switch, within 1.4 cm.
+
+`scripts/delta/a10drops.sh`, `drops.sh` (with `NADES=1`) and `drops.py`
+added; `item.sh` takes `ITEM_XY`.
+
+Not verified: a weapon flung by a kill in combat; the user's own spot at
+tick 28270; play.

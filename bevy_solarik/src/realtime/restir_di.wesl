@@ -375,6 +375,25 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
 
     var reservoir = empty_reservoir();
 
+    // The pick's shadow rays leave from where the shading's do
+    // (shade_di_reservoir): the raster's snapping counted
+    // (raster_reconstruction_error), which grows with the pixel's footprint.
+    // Without it these rays left the surface by less than the raster's own
+    // error on a distant one: on the Pillar of Autumn receding in a10's
+    // opening (report of 6 December 2026, "the autumns upper hull flickers a
+    // bit as it gets further away"), the sun's candidate met its own hull, was
+    // dropped, and hull pixels went dark for a frame (one-frame dark specks
+    // in motion fell by about 60%, the rest at fins and silhouettes; the
+    // shading's own ray already counted the snapping). (SOLARIK_SHADER_DEFS=
+    // DI_PICK_UNSNAPPED the old: no snapping allowance here)
+    var pick_raster_error = 0.0;
+@if((!(DI_PICK_UNSNAPPED))) {
+    if (textureLoad(gbuffer, pixel_id, 0).a & 0x28000000u) == 0u {
+        pick_raster_error = raster_reconstruction_error(pixel_id, depth, world_normal,
+            view.main_pass_viewport.zw, view.world_from_clip, RASTER_SUBPIXEL_STEP);
+    }
+}
+
     // Two strategies pick a light: the tiles, by the table's selection
     // probability (over what isn't the sun's, presample_light_tiles), and the
     // cell's slots, by the light's weight in them; a point on the light is
@@ -518,11 +537,11 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
         if target_function > 0.0 {
             var transmission = vec4(1.0);
 @if((!(DI_TIME_NO_SUN_RAY || SUN_SOFT))) {
-            transmission = trace_surface_light_transmission(surface_ray_origin(world_position, world_normal, view.world_position, 0.0, di_pixel_keep), resolved.world_position);
+            transmission = trace_surface_light_transmission(surface_ray_origin(world_position, world_normal, view.world_position, pick_raster_error, di_pixel_keep), resolved.world_position);
 }
             // (soft on terrain: di_sun_transmission)
 @if((SUN_SOFT && !(DI_TIME_NO_SUN_RAY))) {
-            transmission = di_sun_transmission(surface_ray_origin(world_position, world_normal, view.world_position, 0.0, di_pixel_keep),
+            transmission = di_sun_transmission(surface_ray_origin(world_position, world_normal, view.world_position, pick_raster_error, di_pixel_keep),
                 world_position, world_normal, resolved.world_position, candidate.seed, pixel_id, depth);
 }
             if max(transmission.r, max(transmission.g, transmission.b)) > 0.0 {
@@ -555,7 +574,7 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
         if !sun_selected {
             var transmission = vec4(1.0);
 @if((!(DI_TIME_NO_PICK_RAY))) {
-            transmission = trace_surface_light_transmission(surface_ray_origin(world_position, world_normal, view.world_position, 0.0, di_pixel_keep), pick.light_position);
+            transmission = trace_surface_light_transmission(surface_ray_origin(world_position, world_normal, view.world_position, pick_raster_error, di_pixel_keep), pick.light_position);
 }
             if max(transmission.r, max(transmission.g, transmission.b)) <= 0.0 {
                 reservoir.unbiased_contribution_weight = 0.0;

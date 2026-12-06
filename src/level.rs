@@ -820,10 +820,114 @@ fn colour_following_stage(
     })
 }
 
-/// Whether a shader's emitter lights both ways (see [`EMITTERS_BOTH_WAYS`]).
-fn emits_both_ways(shader: &str) -> bool {
-    EMITTERS_BOTH_WAYS.iter().any(|n| shader.eq_ignore_ascii_case(n))
-        && std::env::var("HALO_RT_EMITTERS_BOTH_WAYS").map_or(true, |v| v.trim() != "0")
+/// The Truth and Reconciliation grav lift's column (a50, under the ship): an
+/// open 18-sided cylinder of additive energy, its faces turned outward.
+const GRAV_LIFT_SHADER: &str = "levels\\a50\\shaders\\grav lift energy";
+/// The grav lift column's light inside it: the share of its light its back
+/// faces cast, for the rays alone, its faces turned outward keeping the
+/// rest. Its faces turned outward lit the ground round its foot lavender
+/// and left the pad inside, which sees only their backs, unlit, a hard edge
+/// at the column's wall (play feedback, 5 December 2026: "can we make the
+/// soft lavender light from the lift particles also apply inside the lift
+/// area, see how it cuts off"). Shared, not added: the column is light-only
+/// (met by no ray), so its far wall's backs shine out through it too:
+/// backs added at half the front's raised the ground outside by more than
+/// 40%, shared at 0.4 it moved 2 to 3% and the pad read as bright as the
+/// ground round it (level viewer, linear light, 5 December). (Tuning:
+/// `HALO_RT_GRAV_LIFT_INSIDE=<share>`, at most [`GRAV_LIFT_INSIDE_MAX`];
+/// `0` none, all outside as before; also none with
+/// `HALO_RT_EMITTERS_BOTH_WAYS=0`.)
+const GRAV_LIFT_INSIDE_SHARE: f32 = 0.4;
+/// The most of the grav lift's light its inside takes (the front keeps a
+/// tenth: the back's radiance is set against the front's).
+const GRAV_LIFT_INSIDE_MAX: f32 = 0.9;
+
+/// A share from its switch's value: unset the default, `0` none, a number
+/// that share (at most `max`); anything else the default, and `false` (a
+/// warning).
+fn parse_back_share(value: Option<&str>, default: f32, max: f32) -> (Option<f32>, bool) {
+    let Some(value) = value.map(str::trim) else { return (Some(default), true) };
+    match value.parse::<f32>() {
+        Ok(share) if share == 0.0 => (None, true),
+        Ok(share) if share.is_finite() && share > 0.0 => (Some(share.min(max)), true),
+        _ => (Some(default), false),
+    }
+}
+
+/// The grav lift's inside share ([`GRAV_LIFT_INSIDE_SHARE`],
+/// `HALO_RT_GRAV_LIFT_INSIDE`), if backs are on at all. Read once.
+fn grav_lift_inside() -> Option<f32> {
+    static SHARE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| {
+        let value = std::env::var("HALO_RT_GRAV_LIFT_INSIDE").ok();
+        let (share, valid) = parse_back_share(value.as_deref(), GRAV_LIFT_INSIDE_SHARE, GRAV_LIFT_INSIDE_MAX);
+        if !valid {
+            warn!("HALO_RT_GRAV_LIFT_INSIDE={:?} is not a share; {GRAV_LIFT_INSIDE_SHARE} instead", value.unwrap_or_default());
+        }
+        share.filter(|_| emitter_backs())
+    })
+}
+
+/// Whether any emitter's back emits (`HALO_RT_EMITTERS_BOTH_WAYS=0`: none).
+fn emitter_backs() -> bool {
+    std::env::var("HALO_RT_EMITTERS_BOTH_WAYS").map_or(true, |v| v.trim() != "0")
+}
+
+/// A shader's emitter's back's radiance against its front's, if its back
+/// emits (see [`EMITTERS_BOTH_WAYS`], [`GRAV_LIFT_INSIDE_SHARE`]), given
+/// whether backs are on at all and the grav lift's inside share.
+fn back_share_for(shader: &str, backs: bool, grav_lift: Option<f32>) -> Option<f32> {
+    if !backs {
+        None
+    } else if EMITTERS_BOTH_WAYS.iter().any(|n| shader.eq_ignore_ascii_case(n)) {
+        Some(1.0)
+    } else if shader.eq_ignore_ascii_case(GRAV_LIFT_SHADER) {
+        grav_lift.map(|share| share / (1.0 - share))
+    } else {
+        None
+    }
+}
+
+/// A shader's emitter's front's share of its light: the grav lift's
+/// column's what its inside leaves (see [`GRAV_LIFT_INSIDE_SHARE`]), others
+/// all.
+fn front_share_for(shader: &str, grav_lift: Option<f32>) -> f32 {
+    match grav_lift {
+        Some(share) if shader.eq_ignore_ascii_case(GRAV_LIFT_SHADER) => 1.0 - share,
+        _ => 1.0,
+    }
+}
+
+/// A shader's emitter's back's radiance against its front's, if its back
+/// emits (see [`back_share_for`]).
+fn emitter_back_share(shader: &str) -> Option<f32> {
+    back_share_for(shader, emitter_backs(), grav_lift_inside())
+}
+
+/// A shader's emitter's front's share of its light (see [`front_share_for`]).
+fn emitter_front_share(shader: &str) -> f32 {
+    front_share_for(shader, grav_lift_inside())
+}
+
+/// Whether a model's emitter's back emits, at the front's light: a model's
+/// pieces have their materials recoloured and animated by shader later
+/// (front and back one copy), so a part share is the BSP's alone (the grav
+/// lift's column is the BSP's), and a model's back is left out there.
+fn model_emits_back(shader: &str) -> bool {
+    emitter_back_share(shader) == Some(1.0)
+}
+
+/// An emitter's back's surface: the front's, its light at `share` of the
+/// front's (a material of its own then, the emission being the material's:
+/// see `apply_lighting`).
+fn back_surface(surface: &Surface, share: f32, materials: &mut Assets<StandardMaterial>) -> Surface {
+    match surface {
+        Surface::Solid(solid) if share != 1.0 => {
+            let Some(material) = materials.get(&solid.standard).cloned() else { return surface.clone() };
+            Surface::Solid(SolidSurface { standard: materials.add(material), radiance: solid.radiance.map(|r| r * share), ..solid.clone() })
+        }
+        _ => surface.clone(),
+    }
 }
 /// Whether a light card's emitter is refined to the texels that emit (see
 /// [`refined_emitter`]). (Tuning: `HALO_RT_EMITTER_REFINE=0`, the BSP's own
@@ -1941,11 +2045,11 @@ impl LevelBuilder {
                 }
                 self.stats.triangles += material.indices.len() / 3;
                 // (and its back, for an emitter that lights both ways: see
-                // EMITTERS_BOTH_WAYS)
+                // EMITTERS_BOTH_WAYS, GRAV_LIFT_INSIDE_SHARE)
                 if let Surface::Solid(solid) = &surface
                     && solid.radiance.is_some()
                     && let Some(datum) = material.shader.datum
-                    && self.cache.tag(datum).is_ok_and(|tag| emits_both_ways(&tag.name))
+                    && let Some(share) = self.cache.tag(datum).ok().and_then(|tag| emitter_back_share(&tag.name))
                 {
                     let back = material.vertices.iter().map(|v| SourceVertex {
                         position: v.position,
@@ -1960,7 +2064,8 @@ impl LevelBuilder {
                         Some(refined) => assets.meshes.add(refined),
                         None => assets.meshes.add(build_mesh(back, &indices, shader.uv_scale)),
                     };
-                    self.spawn_mesh(commands, parent, format!("{name} back"), mesh, &surface, false);
+                    let back_surface = back_surface(&surface, share, assets.materials);
+                    self.spawn_mesh(commands, parent, format!("{name} back"), mesh, &back_surface, false);
                 }
                 // (HALO_RT_GLOW_LOG: each refined emitter, in the log)
                 if card.is_some() && std::env::var_os("HALO_RT_GLOW_LOG").is_some() {
@@ -2999,7 +3104,7 @@ impl LevelBuilder {
                 // (and its back, for an emitter that lights both ways: see
                 // EMITTERS_BOTH_WAYS; the rays' alone, none for the camera)
                 let both_ways = matches!(&surface, Surface::Solid(solid) if solid.radiance.is_some())
-                    && shader_ref.datum.and_then(|d| cache.tag(d).ok()).is_some_and(|tag| emits_both_ways(&tag.name));
+                    && shader_ref.datum.and_then(|d| cache.tag(d).ok()).is_some_and(|tag| model_emits_back(&tag.name));
                 let last_node = model.nodes.len().saturating_sub(1) as u16;
                 let joints: Vec<[u16; 4]> = part
                     .vertices
@@ -3513,7 +3618,7 @@ impl LevelBuilder {
                 // (and its back, for an emitter that lights both ways: see
                 // EMITTERS_BOTH_WAYS)
                 let both_ways = matches!(&surface, Surface::Solid(solid) if solid.radiance.is_some())
-                    && shader_ref.datum.and_then(|d| cache.tag(d).ok()).is_some_and(|tag| emits_both_ways(&tag.name));
+                    && shader_ref.datum.and_then(|d| cache.tag(d).ok()).is_some_and(|tag| model_emits_back(&tag.name));
                 if both_ways {
                     let back = part.vertices.iter().map(|v| SourceVertex {
                         position: v.position,
@@ -3951,6 +4056,9 @@ impl LevelBuilder {
             let tinted = tint.map_or(radiance, |tint| Vec3::from(tint) * radiance.dot(Vec3::new(0.2126, 0.7152, 0.0722)));
             tinted * gain
         });
+        // (the grav lift's column, its light shared with its inside: see
+        // GRAV_LIFT_INSIDE_SHARE)
+        let radiance = radiance * emitter_front_share(&info.name);
 
         if info.shader_type.is_transparent() && !emits {
             if let Some(material) = self.glass_or_water_material(info, assets) {
@@ -5893,6 +6001,48 @@ fn build_mesh_oriented(vertices: impl Iterator<Item = SourceVertex>, indices: &[
 mod tests {
     use super::*;
     use halo_map::objects::ObjectKind;
+
+    /// The grav lift's inside switch: unset the default, `0` none, a
+    /// number that share (at most the cap), anything else the default with
+    /// a warning.
+    #[test]
+    fn back_share_parsing() {
+        let parse = |v| parse_back_share(v, 0.4, 0.9);
+        assert_eq!(parse(None), (Some(0.4), true));
+        assert_eq!(parse(Some("0")), (None, true));
+        assert_eq!(parse(Some(" 0.0 ")), (None, true));
+        assert_eq!(parse(Some("0.25")), (Some(0.25), true));
+        assert_eq!(parse(Some("1")), (Some(0.9), true));
+        assert_eq!(parse(Some("lots")), (Some(0.4), false));
+        assert_eq!(parse(Some("-1")), (Some(0.4), false));
+        assert_eq!(parse(Some("inf")), (Some(0.4), false));
+        assert_eq!(parse(Some("")), (Some(0.4), false));
+    }
+
+    /// The back's radiance against the front's, by shader: the light cards
+    /// and b40's cones whole, the grav lift's column its inside share set
+    /// against what its front keeps, others none; none with backs off. And
+    /// the front's share: the grav lift's what its inside leaves.
+    #[test]
+    fn back_share_per_shader() {
+        let close = |a: Option<f32>, b: f32| a.is_some_and(|a| (a - b).abs() < 1e-6);
+        let lift = Some(0.5);
+        assert_eq!(back_share_for("levels\\c20\\shaders\\c20 light bright white", true, lift), Some(1.0));
+        assert_eq!(back_share_for("levels\\b40\\shaders\\B40_VOLUMELIGHT", true, lift), Some(1.0));
+        assert!(close(back_share_for(GRAV_LIFT_SHADER, true, lift), 1.0));
+        assert!(close(back_share_for("Levels\\A50\\Shaders\\Grav Lift Energy", true, Some(0.25)), 1.0 / 3.0));
+        assert_eq!(back_share_for(GRAV_LIFT_SHADER, true, None), None);
+        assert_eq!(back_share_for("levels\\a50\\shaders\\covenant light bright white", true, lift), None);
+        assert_eq!(back_share_for(GRAV_LIFT_SHADER, false, lift), None);
+        assert_eq!(back_share_for("levels\\c20\\shaders\\c20 light bright white", false, lift), None);
+        assert_eq!(front_share_for(GRAV_LIFT_SHADER, Some(0.25)), 0.75);
+        assert_eq!(front_share_for(GRAV_LIFT_SHADER, None), 1.0);
+        assert_eq!(front_share_for("levels\\c20\\shaders\\c20 light bright white", Some(0.25)), 1.0);
+        // (the front's and the back's light together the column's whole)
+        let front = front_share_for(GRAV_LIFT_SHADER, Some(GRAV_LIFT_INSIDE_SHARE));
+        let back = back_share_for(GRAV_LIFT_SHADER, true, Some(GRAV_LIFT_INSIDE_SHARE)).unwrap() * front;
+        assert!((front + back - 1.0).abs() < 1e-6 && (back - GRAV_LIFT_INSIDE_SHARE).abs() < 1e-6);
+    }
 
     /// The a30 card's fix moves its own four corners and none of its
     /// neighbours' (corners as the map has them).

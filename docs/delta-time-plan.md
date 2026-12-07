@@ -961,3 +961,7 @@ added; `item.sh` takes `ITEM_XY`.
 
 Not verified: a weapon flung by a kill in combat; the user's own spot at
 tick 28270; play.
+
+### The user's fifth session (6 December 2026)
+
+Played a10 and a50 with `HALO_DELTA_TIME=1` after the fix above: "I saw no instances of floating weapons." (Two viewer changes unrelated to delta time were confirmed in the same session: the Autumn's hull in a10's opening and the light inside a50's gravity lift.)

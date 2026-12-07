@@ -63,6 +63,8 @@ bit for bit; differences are counted and the first few logged.
 #include "objects/damage_effect_definitions.h"
 #include "render/render_cameras.h"
 #include "main/console.h"
+#include "main/main.h" /* (main_skip_cinematic: HALO_SIM_SEQUENCE's skip) */
+#include "cutscene/cinematics.h" /* (cinematic_can_be_skipped: the same) */
 #include "hs/hs.h"
 #include "saved games/game_state.h" /* (game_state_reverted: HALO_SIM_HS_COMMAND_REVERTED) */
 #include "memory/data.h"
@@ -11607,6 +11609,15 @@ int halo_sim_hs_begin(long operation, long expression, long *result, int *checki
 				{
 					platform_log("halo_sim: sequence at %ld, the command %s: %s", game_time_get(), kind + 3,
 						hs_compile_and_evaluate(kind + 3) ? "compiled" : "didn't compile");
+				}
+				else if (strncmp(kind, "skip", 4) == 0)
+				{
+					/* ("<tick>:skip": the cinematic skipped, as the accept button
+					does while the script allows it: a10's long intro) */
+					platform_log("halo_sim: sequence at %ld, the cinematic %s", game_time_get(),
+						cinematic_can_be_skipped() ? "skipped" : "not skippable");
+					if (cinematic_can_be_skipped())
+						main_skip_cinematic();
 				}
 				else if (strncmp(kind, "tp:", 3) == 0)
 				{

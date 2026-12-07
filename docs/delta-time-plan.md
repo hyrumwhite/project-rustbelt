@@ -219,7 +219,7 @@ also compared with the old path's, which must match exactly.
 | `bipeds`: other bipeds on foot (AI, bodies): since 4 December the tick kept whole (state noted at its end, put back at the next start), the steps between drawn, a drawn-only correction spreading the difference | continuous in pose, 30 Hz in state | 2 | the same |
 | `devices`: machines' positions, lift riders (the tick's note keyed by object and tick, put back before the tick's scripts, taken at its end; group values put back after each step; the ahead copy at the next tick's position) | continuous | 2 | the same |
 | `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase) | continuous in pose, 30 Hz in physics | 2 | the same |
-| `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick | continuous in pose | 3 | the same |
+| `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick; since 6 December a speaking unit's mouth drawn a tick behind (`HALO_DELTA_TIME_MOUTH_BLEND=0` the old) and an AI turning on the spot turned in its ahead pose (`HALO_DELTA_TIME_TURN_AHEAD=0` the old) | continuous in pose | 3 | the same |
 | `aim`: the local player's aim and look in the drawn pose from the frame's input | drawn only | 4 | the same |
 | `functions`: object function values, change colours, wheels and suspension as drawn | drawn only | 4 | the same |
 | `lights`: the lights the viewer is sent, from the drawn values; fades by the phase | drawn only | 4 | the same |
@@ -965,3 +965,116 @@ tick 28270; play.
 ### The user's fifth session (6 December 2026)
 
 Played a10 and a50 with `HALO_DELTA_TIME=1` after the fix above: "I saw no instances of floating weapons." (Two viewer changes unrelated to delta time were confirmed in the same session: the Autumn's hull in a10's opening and the light inside a50's gravity lift.)
+
+### The fifth session's report: a talking crewman's jitter (6 December 2026)
+
+The user, at about 115 to 130 game frames a second: the crewman who leads the
+Chief out of a10's cryo room "jitters as he speaks" when he waits by the door
+and says his line, the talking face.
+
+**Reproduced by script** (`scripts/delta/a10talk.sh`): a10 reset at tick 30
+(`map_reset`, so the intro does not play), the cryo tutorial left to run (the
+technician, a `crewman` AI biped, speaks a10_010, a10_020 and a10_040 while
+he stands and turns at the tube, to tick 700). With `ESCAPE=1` the tutorial's
+scripts are stopped at 700 and its mark set, so the level's own
+`mission_cryo_explosion` runs: a10_450 at tick 701 (he speaks standing, then
+runs to the door still speaking), he waits by the door, the player is moved
+into `cryo_explosion_trigger_1` at 1300 and at 1305 he says a10_460 while he
+turns on the spot to face the Chief (turn_left, frames 0 to 9 at ticks 1309 to
+1318), then runs off. That is the report's moment; which of the two lines is
+"we've got to get out of here" was not checked by ear.
+
+**Measured** with `scripts/delta/talk.py`: each node's turn from frame to
+frame in the drawn root node's frame (new trace fields `axes=` and `m=`),
+over the frames where his mouth is open; the share of that turn on
+tick-crossing frames against the crossing frames' share of game time (ratio 1
+is even, about 4.8 is everything on the tick), and the share of frames
+between crossings on which the node did not move. Node 16 is the jaw (the
+"talk" overlay), node 12 moves with it. "Old drawing" is delta mode with
+`SYSTEMS=none` (everything blended a tick behind, as the old path draws).
+
+**Two causes, both in the drawing between ticks:**
+
+1. **The mouth on the tick.** A unit's `mouth_aperture` (units.c, the
+   one-frame "talk" overlay scaled by it in the node preprocess) is set each
+   frame by the sound manager from the line's mouth data
+   (sound_manager.c's `game_sound_set_mouth_aperture`) and eased towards 0 by
+   0.1 each tick (unit_update). The tick's pose and the ahead pose made just
+   after it (render_interpolation.c's `render_interpolation_tick`) both take
+   the aperture the tick left, so between ticks the jaw stood still and
+   jumped at each tick, while the old blend moved it from one tick's
+   aperture to the next. The next tick's aperture cannot be known at the tick
+   (the sound decides it), so the mouth is now drawn a tick behind, as the
+   old blend drew it: when the aperture changed since the snapshot before,
+   the tick's pose is made again with that snapshot's aperture
+   (`object_animation_ahead_frame`, the datum put back) and drawn in place
+   of the latest (`render_interpolation_mouths`), so the jaw goes from the
+   last tick's aperture to this one's by the phase while the body stays
+   current. A local player's unit is left alone.
+   `HALO_DELTA_TIME_MOUTH_BLEND=0` is the old.
+2. **A turn on the spot.** A turn animation turns the biped by its frame's
+   yaw in the next tick's movement (bipeds.c's `biped_update_moving`; the
+   steps between ticks a share each, drawn by the body turn of 3 December).
+   The ahead pose was made with the body not turned, so the aim, look and
+   talk overlays were pointed against the tick's facing, the next tick's
+   against the turned body: in the body's frame the head and arms lagged
+   through each tick and jumped back at the crossing. The ahead pose of an
+   AI's biped now turns the body as its next tick will
+   (`biped_animation_turn_ahead`, the frame it stands on at the tick, with
+   the exact-facing stop) and turns the poses made back by as much about its
+   place (objects.c's `object_animation_ahead_turn`), so it is drawn where it
+   was and the body turn still carries it. `HALO_DELTA_TIME_TURN_AHEAD=0` is
+   the old.
+
+Face (nodes 16 and 12) ratio, then the share of between-tick frames held, and
+every node's ratio. Tutorial: the technician's three lines, ticks 0 to 700:
+
+| Arm (144 fixed) | Face, all frames | Face standing | Face turning | All nodes turning |
+|---|---|---|---|---|
+| Old drawing | 0.97, 0.30 | 0.96, 0.38 | 0.90 | 0.91 |
+| Before | 3.95, 0.73 | 4.36, 0.94 | 2.55 | 2.07 |
+| Mouth fix alone | 1.23, 0.36 | 0.99, 0.46 | 2.37 | 2.05 |
+| Both | 1.01, 0.37 | 0.99, 0.47 | 0.93 | 0.94 |
+
+The report's moment, a10_460 while he turns (ticks 1300 to 1328) and a10_450
+(700 to 800, standing then running), "before" being the same build with both
+switches at 0; "clock" is delta mode on the clock capped at 125 frames a
+second:
+
+| Arm | a10_460 face | a10_460 all nodes | a10_450 face |
+|---|---|---|---|
+| Old drawing, 144 | 0.98, 0.26 | 0.97 | 0.96 |
+| 144, before | 4.30, 0.68 | 2.51 | 2.29 |
+| 144, now | 1.02, 0.26 | 1.13 | 1.20 |
+| 120, before | 3.59, 0.65 | 2.17 | 1.92 |
+| 120, now | 1.00, 0.26 | 1.11 | 1.15 |
+| Clock, before | 3.74, 0.66 | 2.21 | 2.29 |
+| Clock, now | 0.95, 0.30 | 1.10 | 1.14 |
+
+What is left above 1 is the known one-frame correction at a state's start
+(idle to run at tick 727, run to idle, the first frame of a turn: 7 to 10
+degrees on the crossing frame), which the ahead pose cannot foresee, and the
+jaw's path through the tick values being piecewise linear, as on the old
+blend.
+
+**Bisect:** the existing switches (`BODY_TURN`, `STILL_STEPPED`,
+`BIPED_CORRECTION`, `BIPEDS_STEPPED`) only place the root in the world; the
+measure is in the root node's frame, and the per-node series showed the jaw
+held between ticks and the other nodes jumping back on turns, so the two
+causes were found from the trace rather than by those switches (not run).
+
+**Checks.** Drawn only: the a10 escape scenario at 144 with and without both
+switches tick for tick identical (1900 ticks), and b30's flee scenario the
+same (1100 ticks). Fixed 30 against the old path on the escape scenario:
+1900 ticks identical. b30's flee at 144, `pops.py`: every root position row
+identical; root yaw on crossing frames lower in turns (Grunt turn_left p90
+2.17 to 0.49 degrees, turn_right 1.49 to 0.31, Jackal turn_right 2.65 to
+1.38), one small class higher (Jackal start move_front, 10 crossing frames,
+8.60 to 11.12). `states.py --world --changes skip`: turn rows 1.48 to 1.53
+before, 0.97 to 1.03 now (Grunt alert and stand turns), the rest as before.
+Not run: check mode and Rust alone (nothing simulated changed, no Rust
+touched, `HALO_SIM_VERSION` unchanged), the viewer, play.
+
+Trace additions: `HALO_DELTA_TIME_TRACE_AXES=1`, `m=` on unit pose lines,
+`HALO_DELTA_TIME_TRACE_POSES_FROM` and `_POSES_DEF`; `HALO_SIM_SEQUENCE`
+takes `<tick>:skip` (the cinematic skipped).

@@ -4055,12 +4055,76 @@ enum
 	_object_ahead_frame_now
 };
 
+/* port: delta time's animation system: an AI's biped turning on the spot
+(a turn animation: bipeds.c's biped_update_moving turns it by the frame's
+yaw in its next tick, and the steps between ticks a step's share each). The
+ahead pose was made with the body not turned, its aim, look and talk overlays
+then pointed against the tick's facing, while the next tick's are pointed
+against the turned body: the head and arms, in the body's frame, stood still
+between ticks and jumped back at each (a10's cryo technician turning as he
+speaks, the fifth session's report of 6 December 2026). The body is turned
+for the ahead pose as its next tick turns it (biped_animation_turn_ahead),
+and the pose made is turned back by as much about the biped's place, so that
+it is drawn where it was (render_interpolation.c's body turn carries it by
+the steps' turn). HALO_DELTA_TIME_TURN_AHEAD=0: not turned (the old). */
+boolean biped_animation_turn_ahead(long biped_index, short frame_index, real_vector3d *forward); /* bipeds.c */
+
+static struct
+{
+	boolean valid;
+	long object_index;
+	real_matrix4x3 back;
+} object_ahead_turn;
+
+static boolean object_ahead_turn_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_TURN_AHEAD");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
+}
+
+/* (after unit_animation_ahead: the biped turned by the frame it stood on at
+the tick, `frame_index`, its turn back kept for the poses made) */
+static void object_animation_ahead_turn(
+	long object_index,
+	short frame_index)
+{
+	struct object_datum *object = object_get(object_index);
+	real_vector3d forward = object->object.forward;
+	real_matrix4x3 from, to;
+
+	if (!biped_animation_turn_ahead(object_index, frame_index, &forward))
+		return;
+	from.scale = 1.f;
+	from.forward = object->object.forward;
+	from.up = object->object.up;
+	cross_product3d(&from.up, &from.forward, &from.left);
+	from.position = object->object.position;
+	to = from;
+	to.forward = forward;
+	cross_product3d(&to.up, &to.forward, &to.left);
+	matrix4x3_inverse(&to, &object_ahead_turn.back);
+	matrix4x3_multiply(&from, &object_ahead_turn.back, &object_ahead_turn.back);
+	object->object.forward = forward;
+	object_ahead_turn.valid = TRUE;
+	object_ahead_turn.object_index = object_index;
+}
+
 static void object_animation_ahead_state(
 	long object_index,
 	short mode)
 {
 	struct object_datum *object = object_get(object_index);
 	struct object_definition *object_definition = object_definition_get(object->definition_index);
+	/* (the frame its base animation stands on at the tick: an AI's biped
+	turning on the spot, above) */
+	short tick_frame_index = object->object.animation.state.frame_index;
 
 	if (mode!=_object_ahead_tick && TEST_FLAG(_object_mask_unit, object->object.type) &&
 		game_time_system_continuous(_game_time_system_aim))
@@ -4091,6 +4155,14 @@ static void object_animation_ahead_state(
 	case _object_type_biped:
 	case _object_type_vehicle:
 		unit_animation_ahead(object_index);
+		/* (an AI's biped turning on the spot: above) */
+		if (mode==_object_ahead_tick && object->object.type==_object_type_biped &&
+			object->object.parent_object_index==NONE && object_ahead_turn_enabled() &&
+			object_continuous_system(object_index)==_game_time_system_bipeds &&
+			unit_get(object_index)->unit.player_index==NONE)
+		{
+			object_animation_ahead_turn(object_index, tick_frame_index);
+		}
 		break;
 
 	case _object_type_weapon:
@@ -4193,6 +4265,7 @@ static boolean object_animation_ahead_internal(
 	local_seed = *get_global_local_random_seed_address();
 	saved_ahead = delta_time_object_ahead_set(root_index);
 
+	object_ahead_turn.valid = FALSE;
 	for (index = 0; index<count; index++)
 		object_animation_ahead_state(objects[index], mode);
 	if (mode!=_object_ahead_frame_now)
@@ -4205,6 +4278,26 @@ static boolean object_animation_ahead_internal(
 	object_animation_ahead_nodes(root_index);
 	if (mode!=_object_ahead_frame_now)
 		game_time_port_shift(-1);
+	/* (an AI's biped turned for its pose: the poses turned back, above) */
+	if (object_ahead_turn.valid && object_ahead_turn.object_index==root_index)
+	{
+		for (index = 0; index<count; index++)
+		{
+			struct object_datum *object = object_get(objects[index]);
+			real_matrix4x3 *nodes = (real_matrix4x3 *)object_header_block_get(objects[index], &object->object.node_matrices);
+			short node_count = (short)(object->object.node_matrices.size / (short)sizeof(real_matrix4x3));
+			short node_index;
+
+			for (node_index = 0; node_index<node_count; node_index++)
+			{
+				real_matrix4x3 turned;
+
+				matrix4x3_multiply(&object_ahead_turn.back, &nodes[node_index], &turned);
+				nodes[node_index] = turned;
+			}
+		}
+	}
+	object_ahead_turn.valid = FALSE;
 	for (index = 0; index<count; index++)
 	{
 		struct object_datum *object = object_get(objects[index]);

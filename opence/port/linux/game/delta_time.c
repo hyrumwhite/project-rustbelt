@@ -1074,6 +1074,21 @@ static void delta_time_trace_nodes(
 		matrix4x3_transform_point(&inverse, &nodes[node_index].position, &local);
 		fprintf(delta_time_globals.trace, "%s%.6f,%.6f,%.6f", node_index ? ";" : "", local.x, local.y, local.z);
 	}
+	/* HALO_DELTA_TIME_TRACE_AXES=1: and each node's forward and up in the
+	same frame (a node turning in place, a jaw, moves no node's position) */
+	if (getenv("HALO_DELTA_TIME_TRACE_AXES"))
+	{
+		fprintf(delta_time_globals.trace, " axes=");
+		for (node_index = 0; node_index < node_count; node_index++)
+		{
+			real_vector3d forward, up;
+
+			matrix4x3_transform_vector(&inverse, &nodes[node_index].forward, &forward);
+			matrix4x3_transform_vector(&inverse, &nodes[node_index].up, &up);
+			fprintf(delta_time_globals.trace, "%s%.6f,%.6f,%.6f,%.6f,%.6f,%.6f", node_index ? ";" : "",
+				forward.i, forward.j, forward.k, up.i, up.j, up.k);
+		}
+	}
 	fprintf(delta_time_globals.trace, "\n");
 }
 
@@ -1082,6 +1097,11 @@ void delta_time_trace_frame(
 {
 	static int read = FALSE;
 	static unsigned long types;
+	/* HALO_DELTA_TIME_TRACE_POSES_FROM=<tick>: from that tick on;
+	HALO_DELTA_TIME_TRACE_POSES_DEF=<name>: only objects of that definition
+	(the tag name's last part: a long run's trace kept small) */
+	static long poses_from;
+	static char const *poses_definition;
 	struct object_iterator iterator;
 	struct object_datum *object;
 
@@ -1090,8 +1110,10 @@ void delta_time_trace_frame(
 	{
 		read = TRUE;
 		types = getenv("HALO_DELTA_TIME_TRACE_POSES") ? strtoul(getenv("HALO_DELTA_TIME_TRACE_POSES"), NULL, 16) : 0;
+		poses_from = getenv("HALO_DELTA_TIME_TRACE_POSES_FROM") ? atol(getenv("HALO_DELTA_TIME_TRACE_POSES_FROM")) : 0;
+		poses_definition = getenv("HALO_DELTA_TIME_TRACE_POSES_DEF");
 	}
-	if (!types || !delta_time_trace_enabled())
+	if (!types || !delta_time_trace_enabled() || game_time_get() < poses_from)
 		return;
 	object_iterator_new(&iterator, types, 0);
 	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
@@ -1102,6 +1124,14 @@ void delta_time_trace_frame(
 
 		if (TEST_FLAG(object_header_get(iterator.index)->flags, _object_header_being_deleted_bit) || node_count <= 0)
 			continue;
+		if (poses_definition)
+		{
+			char const *name = tag_get_name(object->definition_index);
+			char const *slash = name ? strrchr(name, '\\') : NULL;
+
+			if (!name || strcmp(slash ? slash + 1 : name, poses_definition) != 0)
+				continue;
+		}
 		real_matrix4x3 const *latest = (real_matrix4x3 const *)object_header_block_get(iterator.index,
 			&object->object.node_matrices);
 		real lag = 0.0f;
@@ -1163,6 +1193,9 @@ void delta_time_trace_frame(
 				(int)unit->unit.animation.emotion_index,
 				(int)object->object.animation.interpolation_frame_index, (int)object->object.animation.interpolation_frame_count,
 				slash ? slash + 1 : (name ? name : "?"));
+			/* (its mouth's aperture as the datum stands: the sound manager's,
+			each frame, and the tick's decay) */
+			fprintf(delta_time_globals.trace, " m=%.4f", unit->unit.mouth_aperture);
 		}
 		delta_time_trace_nodes(&drawn[0], drawn, node_count);
 	}

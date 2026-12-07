@@ -179,6 +179,10 @@ struct interpolated_object
 	long values_tick;
 	unsigned long vehicle_serial;
 	long vehicle_serial_tick;
+	/* delta time's animation system: a unit's mouth aperture at the latest
+	snapshot and at the one before (render_interpolation_mouths) */
+	real mouth_aperture;
+	real previous_mouth_aperture;
 };
 
 struct interpolated_camera
@@ -461,6 +465,7 @@ boolean object_functions_ahead(long object_index, void (*store)(long object_inde
 boolean object_functions_ahead_wanted(long object_index);
 short object_function_blend_kind(long object_index, short function_index);
 static void render_interpolation_store_values(long object_index);
+static void render_interpolation_mouths(void);
 
 /* delta time's functions system: an object's function values and change
 colours as the next tick makes them, worked out ahead (objects.c's
@@ -610,6 +615,13 @@ void render_interpolation_tick(void)
 		record->ahead_tick = NONE;
 		record->now_tick = NONE;
 		record->values_tick = NONE;
+		{
+			real mouth_aperture = TEST_FLAG(_object_mask_unit, object->object.type) ?
+				((struct unit_datum *)object)->unit.mouth_aperture : 0.0f;
+
+			record->previous_mouth_aperture = continuing ? record->mouth_aperture : mouth_aperture;
+			record->mouth_aperture = mouth_aperture;
+		}
 		memcpy(record->latest_values, object->object.outgoing_function_values, sizeof(record->latest_values));
 		memcpy(record->latest_colors, object->object.outgoing_change_colors, sizeof(record->latest_colors));
 	}
@@ -624,6 +636,8 @@ void render_interpolation_tick(void)
 			if (object_animation_ahead_wanted(iterator.index))
 				object_animation_ahead(iterator.index, render_interpolation_store_ahead);
 		}
+		/* (a speaking unit's mouth drawn a tick behind: below) */
+		render_interpolation_mouths();
 	}
 	/* delta time's functions system: the function values of an object the
 	poses' ahead left out, worked out ahead alone (objects.c) */
@@ -753,6 +767,78 @@ static void render_interpolation_store_frame(
 		record->now_rotations_valid = FALSE;
 	}
 	record->blended_frame = NONE;
+}
+
+/* Delta time's animation system: a speaking unit's mouth. Its aperture
+(units.c's mouth_aperture: the "talk" overlay, scaled) is set by the sound
+manager each frame from the line's mouth data, which changes on the line's
+ticks, and eased towards none by each tick (unit_update). The tick's pose and
+the ahead pose made after it (render_interpolation_tick) both take the
+aperture the tick left, so between ticks the mouth was drawn still and jumped
+at each tick: drawn at 30 Hz against a body drawn every frame (the fifth
+session's report of 6 December 2026, a10's cryo technician "jitters as he
+speaks"; at 144 the jaw's turn landed 89% on tick-crossing frames, 21% even).
+The next tick's aperture cannot be known at the tick (the sound decides it),
+so the mouth is drawn a tick behind, as the old blend drew everything: when
+the aperture has changed since the snapshot before, the unit's tick pose is
+made again with the aperture of the snapshot before (objects.c's
+object_animation_ahead_frame, the datum put back after) and drawn in place of
+the latest (nodes' fifth place, as the aim system's), so that between it and
+the ahead pose the mouth goes from the last tick's aperture to this one's by
+the phase. A local player's unit is left alone (its fifth place is the aim
+system's). HALO_DELTA_TIME_MOUTH_BLEND=0: the mouth on the tick (the old). */
+static boolean render_interpolation_mouth_blend_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_MOUTH_BLEND");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
+}
+
+static void render_interpolation_mouths(void)
+{
+	struct object_iterator iterator;
+	struct object_datum *object;
+
+	if (!render_interpolation_mouth_blend_enabled() || !interpolated_objects)
+		return;
+	object_iterator_new(&iterator, _object_mask_unit, 0);
+	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.index);
+		struct interpolated_object const *record;
+		struct unit_datum *unit = (struct unit_datum *)object;
+		long root_index;
+		real mouth_aperture;
+
+		if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+			continue;
+		record = &interpolated_objects[absolute_index];
+		if (record->object_index != iterator.index || record->tick != interpolation_tick ||
+			record->ahead_tick != interpolation_tick || !record->has_previous ||
+			record->previous_mouth_aperture == record->mouth_aperture ||
+			unit->unit.player_index != NONE)
+		{
+			continue;
+		}
+		root_index = object_get_ultimate_parent(iterator.index);
+		if (root_index == NONE)
+			continue;
+		mouth_aperture = unit->unit.mouth_aperture;
+		unit->unit.mouth_aperture = record->previous_mouth_aperture;
+		local_facing_unit_index = iterator.index;
+		local_facing_map_valid = FALSE;
+		local_facing_next = FALSE;
+		object_animation_ahead_frame(root_index, render_interpolation_store_frame, FALSE);
+		unit = unit_get(iterator.index);
+		unit->unit.mouth_aperture = mouth_aperture;
+		local_facing_map_valid = FALSE;
+	}
 }
 
 /* Delta time's functions system: a vehicle's wheels, suspension and

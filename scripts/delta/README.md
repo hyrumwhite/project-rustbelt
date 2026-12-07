@@ -200,6 +200,20 @@ poses. The gap is ground point minus floor: within 0.011 of 0 for every item on 
 loads another BSP late in the run (items then cluster -1): drops.py reads an item at rest at the
 last tick with a floor under it. Use `--after 330` for a10drops, the default 1200 for drops.sh.
 
+The fifth session's report of 6 December 2026 (a talking crewman's jitter):
+
+    scripts/delta/a10talk.sh <rate> <label>   # a10 reset at 30 (map_reset), the cryo tutorial's technician speaking a10_010 (246), a10_020 (366), a10_040 (577), to 700; ESCAPE=1: the tutorial stopped at 700, mission_cryo_explosion's a10_450 (701, he talks, runs to the door, turns), the player moved into cryo_explosion_trigger_1 at 1300, a10_460 at about 1305 (he turns as he speaks), to 1900
+    python scripts/delta/talk.py <trace> [--index <hex>] [--from T --to T] [--nodes 16,12] [--states 0|2,3|28]  # a speaking unit's face nodes as drawn: the share of their turn on tick-crossing frames against even, the ratio (1 even), frames held through a tick, reversals
+
+The technician is `e3f80001` in these runs; his jaw is node 16 and node 12 moves with it.
+`HALO_DELTA_TIME_TRACE_AXES=1` adds `axes=` to each `pose` line (every node's forward and up in the
+drawn root node's frame: a node turning in place moves no node's position), unit `pose` lines carry
+`m=` (the mouth aperture as the datum stands), and `HALO_DELTA_TIME_TRACE_POSES_FROM=<tick>` and
+`HALO_DELTA_TIME_TRACE_POSES_DEF=<name>` (a definition's last name part, `crewman`) keep a long
+run's trace small. `HALO_SIM_SEQUENCE` takes `<tick>:skip` (halo_sim.c: the cinematic skipped
+as the accept button does, when the script allows it). "Old drawing" is delta mode with `SYSTEMS=none` (everything blended a tick
+behind, as the old path draws; the old path writes no `pose` lines).
+
 `lift.sh` takes `BSP` (default 11): b40's shaft lift of the playtest is `BSP=4 TICKS=1700
 TELEPORT=22.7,-103.88,49,180 LIFT_COMMAND="(device_group_set lift_a_position 1)"` (b40_lift4800,
 its platform the root node, 34 units down).

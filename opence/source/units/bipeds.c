@@ -3783,6 +3783,71 @@ void biped_turning_ahead(
 	biped_update_turning(biped_index, &animation);
 }
 
+/* port: delta time's animation system (objects.c's object_animation_ahead):
+the turn a turning animation's frame `frame_index` (the frame the tick stands
+on before its animation moves on) gives the biped in its next tick's
+movement (biped_update_moving: its yaw, and an exact facing's stop at the
+desired facing), applied to `forward`; FALSE when it gives none */
+boolean biped_animation_turn_ahead(
+	long biped_index,
+	short frame_index,
+	real_vector3d *forward)
+{
+	struct biped_datum *biped = biped_get(biped_index);
+	struct biped_definition *definition = biped_definition_get(biped->definition_index);
+	struct animation_graph *animation_graph;
+	struct animation *animation_definition;
+	real dyaw = 0.f;
+	real_vector3d rotated_forward;
+
+	if (biped->object.animation.state.index == NONE || biped->object.animation.animation_graph_index == NONE ||
+		TEST_FLAG(biped->object.damage_flags, _object_dead_bit) ||
+		TEST_FLAG(definition->biped.flags, _biped_flying_bit) ||
+		TEST_FLAG(biped->unit.animation.flags, _unit_animation_ignore_translation_bit) ||
+		TEST_FLAG(biped->biped.flags, _biped_airborne_bit))
+	{
+		return FALSE;
+	}
+	animation_graph = animation_graph_definition_get(biped->object.animation.animation_graph_index);
+	if (!VALID_INDEX(biped->object.animation.state.index, animation_graph->animations.count))
+		return FALSE;
+	animation_definition = TAG_BLOCK_GET_ELEMENT(&animation_graph->animations,
+		biped->object.animation.state.index, struct animation);
+	if (frame_index < 0 || frame_index >= animation_definition->frame_count)
+		return FALSE;
+	switch (animation_definition->frame_info_type)
+	{
+	case _animation_frame_info_xy_translation_yaw_rotation:
+		dyaw = ((struct animation_frame_info_dx_dy_dyaw const *)animation_get_frame_info(animation_definition,
+			frame_index, sizeof(struct animation_frame_info_dx_dy_dyaw)))->dyaw;
+		break;
+	case _animation_frame_info_xyz_translation_yaw_rotation:
+		dyaw = ((struct animation_frame_info_dx_dy_dz_dyaw const *)animation_get_frame_info(animation_definition,
+			frame_index, sizeof(struct animation_frame_info_dx_dy_dz_dyaw)))->dyaw;
+		break;
+	default:
+		return FALSE;
+	}
+	if (fabs(dyaw) < _real_epsilon)
+		return FALSE;
+	rotated_forward = *forward;
+	rotate_vector_about_axis(&rotated_forward, &biped->object.up, (real)sin(dyaw), (real)cos(dyaw));
+	if (TEST_FLAG(biped->unit.control_flags, _unit_control_exact_facing_bit) &&
+		(biped->unit.animation.state == _unit_state_turn_left || biped->unit.animation.state == _unit_state_turn_right) &&
+		dot_product3d(forward, &biped->unit.desired_facing_vector) > 0.5f)
+	{
+		real_vector3d old_cross;
+		real_vector3d new_cross;
+
+		cross_product3d(&biped->unit.desired_facing_vector, forward, &old_cross);
+		cross_product3d(&biped->unit.desired_facing_vector, &rotated_forward, &new_cross);
+		if (dot_product3d(&old_cross, &biped->object.up) * dot_product3d(&new_cross, &biped->object.up) <= 0.f)
+			rotated_forward = biped->unit.desired_facing_vector;
+	}
+	*forward = rotated_forward;
+	return TRUE;
+}
+
 static void biped_update_turning(
 	long biped_index,
 	struct unit_animation_update_data *animation)

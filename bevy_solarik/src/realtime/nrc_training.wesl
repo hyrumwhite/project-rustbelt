@@ -18,6 +18,7 @@ import bevy_solarik::scene::sampling::calculate_resolved_light_contribution;
 import bevy_solarik::scene::sampling::trace_hit_light_transmission_with_support;
 import bevy_solarik::scene::thin_glass::offset_thin_glass_ray;
 import bevy_solarik::scene::raytracing_scene_bindings::trace_ray;
+import bevy_solarik::scene::raytracing_scene_bindings::near_rays_mark_pixel;
 import bevy_solarik::scene::raytracing_scene_bindings::resolve_ray_hit_full;
 import bevy_solarik::scene::raytracing_scene_bindings::sample_sky;
 import bevy_solarik::scene::raytracing_scene_bindings::emitted_radiance;
@@ -162,6 +163,7 @@ fn nrc_train(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
     }
     let gbuffer_texel = textureLoad(gbuffer, pixel, 0);
     let gpixel = gpixel_resolve(gbuffer_texel, depth, pixel, view.main_pass_viewport.zw, view.world_from_clip);
+    near_rays_mark_pixel(gbuffer_texel.a);
     // The G-buffer has no geometric normal; the shading normal stands in for
     // it, as restir_gi.wesl's sample rays do.
     var surface = TrainingSurface(gpixel.world_position, gpixel.world_normal, gpixel.world_normal, gpixel.material);

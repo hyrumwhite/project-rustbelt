@@ -203,11 +203,24 @@ impl Default for SolarikSeenLights {
 /// leaving a point within `radius` of `centre` (world space, metres; none
 /// with a radius of zero). A first-person view's centre is the camera: its
 /// arms and weapon, and the camera's own rays, never meet the player's body.
-#[derive(Resource, ExtractResource, Clone, Copy, Default, Debug)]
+///
+/// With `by_surface`, only rays from the camera and from the first-person
+/// surfaces keep that rule: the passes that trace from G-buffer pixels and
+/// from the world cache's cells see the body from every other surface,
+/// however near it is (`near_rays_cull` in `raytracing_scene_bindings.wesl`).
+/// A first-person pixel is one whose G-buffer has Bevy's deferred fog flag
+/// clear (bit 25 of the normal word), which the application arranges (the
+/// viewer: `TransmittedShadowReceiver` on the first-person arms' and weapon's
+/// raster entities, read by the vendored `deferred_flags_from_mesh_material_flags`).
+/// A wall nearer the camera than `radius` lost the body's shadow in a sharp
+/// disc that grew as the player came closer (report of 6 December 2026, a10:
+/// "a perfect circle appears, hiding the path traced shadows").
+#[derive(Resource, ExtractResource, Clone, Copy, Default, Debug, PartialEq)]
 #[extract_app(bevy_render::RenderApp)]
 pub struct SolarikNearRays {
     pub centre: Vec3,
     pub radius: f32,
+    pub by_surface: bool,
 }
 
 /// Fog over what the specular paths see beyond the surfaces they leave, for
@@ -1749,6 +1762,7 @@ pub(crate) fn prepare_raytracing_scene_bindings(
         relative_ray_min: ray_settings.relative_min_distance(),
         material_transport_flags,
         near_rays: near_rays.centre.extend(near_rays.radius),
+        near_rays_by_surface: u32::from(near_rays.by_surface),
         medium: GpuLightMedium::new(
             planet.as_deref(),
             atmosphere.as_deref(),
@@ -2319,6 +2333,9 @@ struct GpuSkyLight {
     fog: SolarikRayFog,
     /// Seconds (wrapped, as the globals' time): the water ripples' drift.
     time: f32,
+    /// 1: rays from surfaces away from the first person see the body however
+    /// near they start ([`SolarikNearRays::by_surface`]).
+    near_rays_by_surface: u32,
 }
 
 /// Mirrors `LightMedium` in `light_medium.wesl`. Metres.

@@ -31,7 +31,8 @@ pub struct RaytracingMesh3d(pub Handle<Mesh>);
 ///
 /// Rays leaving a point near [`super::SolarikNearRays`]'s centre see only
 /// instances with [`RaytracingMask::NEAR`] set: [`RaytracingMask::AWAY`]
-/// (the player's body) is seen from everywhere else.
+/// (the player's body) is seen from everywhere else (and, with
+/// `SolarikNearRays::by_surface`, from every surface but the first person's).
 ///
 /// A mask's bits 0 to 2 are these; any of its bits 3 to 7 means "met by the
 /// usual rays" and nothing more. The scene binder owns those bits of the

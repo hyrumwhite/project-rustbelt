@@ -33,6 +33,7 @@ import bevy_solarik::scene::sampling::analytic_light_radiance;
 import bevy_solarik::scene::ray_fog::ray_fog_active;
 import bevy_solarik::scene::ray_fog::fog_ray_segment;
 import bevy_solarik::scene::raytracing_scene_bindings::sky_light;
+import bevy_solarik::scene::raytracing_scene_bindings::near_rays_mark_pixel;
 import bevy_solarik::scene::sampling::shade_gi_connection;
 import bevy_solarik::scene::sampling::sample_random_light_transmitted;
 import bevy_solarik::scene::sampling::shade_gi_connection_from;
@@ -160,6 +161,7 @@ fn specular_gi(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     let gpixel = textureLoad(gbuffer, global_id.xy, 0);
     let surface = gpixel_resolve(gpixel, depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
+    near_rays_mark_pixel(gpixel.a);
 // With NRC's specular query the pass runs in two stages: this one
 // (NRC_SPECULAR) before QueryAndTrain for the surfaces that trace a glossy
 // path, and NRC_SPECULAR_REUSE at the usual place, after the GI's spatial

@@ -33,6 +33,7 @@ import bevy_solarik::scene::raytracing_scene_bindings::PIXEL_GI_RAY_T_MIN;
 import bevy_solarik::scene::sampling::balance_heuristic;
 import bevy_solarik::scene::sampling::isnan;
 import bevy_solarik::scene::raytracing_scene_bindings::trace_ray;
+import bevy_solarik::scene::raytracing_scene_bindings::near_rays_mark_pixel;
 import bevy_solarik::scene::raytracing_scene_bindings::resolve_ray_hit_full;
 import bevy_solarik::scene::raytracing_scene_bindings::sample_sky;
 import bevy_solarik::scene::raytracing_scene_bindings::RAY_T_MIN;
@@ -202,6 +203,7 @@ fn initial_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     let gpixel = textureLoad(gbuffer, global_id.xy, 0);
     let surface = gpixel_resolve(gpixel, depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
+    near_rays_mark_pixel(gpixel.a);
     if surface.material.metallic > 0.9999 && surface.material.roughness <= DIFFUSE_GI_REUSE_ROUGHNESS_THRESHOLD {
 @if(NRC) {
         write_nrc_query_path_info(pixel_index);
@@ -405,6 +407,7 @@ fn nrc_resolve_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>)
     let depth = textureLoad(depth_buffer, global_id.xy, 0);
     if depth == 0.0 { return; }
     let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
+    near_rays_mark_pixel(textureLoad(gbuffer, global_id.xy, 0).a);
     if surface.material.metallic > 0.9999 && surface.material.roughness <= DIFFUSE_GI_REUSE_ROUGHNESS_THRESHOLD { return; }
 
     var reservoir = gi_reservoirs_b[pixel_index];
@@ -517,6 +520,7 @@ fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
     let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
+    near_rays_mark_pixel(textureLoad(gbuffer, global_id.xy, 0).a);
     if surface.material.metallic > 0.9999 && surface.material.roughness <= DIFFUSE_GI_REUSE_ROUGHNESS_THRESHOLD {
         gi_reservoirs_a[pixel_index] = empty_reservoir();
         return;

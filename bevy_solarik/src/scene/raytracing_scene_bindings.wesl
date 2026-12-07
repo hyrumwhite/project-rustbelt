@@ -206,6 +206,9 @@ struct SkyLight {
     fog: RayFog,
     // Seconds: the water ripples' drift.
     time: f32,
+    // 1: rays from surfaces away from the first person see the body
+    // however near they start (near_rays_cull); 0: the distance rule alone.
+    near_rays_by_surface: u32,
 }
 
 struct RayFog {
@@ -574,6 +577,33 @@ const RAY_MASK_PANE = 0x10u;
 const RAY_MASK_FOLIAGE_NEAR = 0x20u;
 const RAY_MASK_FOLIAGE = 0x40u;
 
+// Whether the rays being traced leave from a surface away from the first
+// person (SolarikNearRays::by_surface): every ray then sees the player's
+// body, however near the camera it starts. Set by the passes that trace from
+// G-buffer pixels (near_rays_mark_pixel) and from the world cache's cells
+// (near_rays_mark_away); false, the distance rule alone, everywhere else
+// (rays from the camera, the first-person arms and weapon). A wall within
+// the near sphere lost the body's shadow in a sharp disc that grew as the
+// player came closer (report of 6 December 2026, a10).
+var<private> near_rays_surface_away: bool = false;
+// A G-buffer pixel of a surface away from the first person: Bevy's deferred
+// fog flag (deferred/types.wesl), which the viewer clears on the first-person
+// arms' and weapon's pixels (their raster entities' TransmittedShadowReceiver;
+// nothing here fogs by Bevy's flag).
+const GBUFFER_NEAR_RAYS_AWAY: u32 = 0x02000000u;
+fn near_rays_mark_pixel(gbuffer_a: u32) {
+    near_rays_surface_away = sky_light.near_rays_by_surface != 0u && (gbuffer_a & GBUFFER_NEAR_RAYS_AWAY) != 0u;
+}
+fn near_rays_mark_away() {
+    near_rays_surface_away = sky_light.near_rays_by_surface != 0u;
+}
+// The cull mask of a ray leaving `ray_origin`: `near_bits` within the near
+// sphere from a first-person surface (or the camera), `away_bits` otherwise.
+fn near_rays_cull(ray_origin: vec3<f32>, near_bits: u32, away_bits: u32) -> u32 {
+    let near = sky_light.near_rays;
+    return select(away_bits, near_bits, !near_rays_surface_away && near.w > 0.0 && distance(ray_origin, near.xyz) < near.w);
+}
+
 fn trace_ray(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ray_t_min: f32, ray_t_max: f32, ray_flag: u32) -> SceneHit {
     return trace_ray_impl(ray_origin, ray_direction, ray_t_min, ray_t_max, ray_flag, false);
 }
@@ -634,8 +664,7 @@ fn trace_triangle_ray_masked(ray_origin: vec3<f32>, ray_direction: vec3<f32>, ra
         var miss: RayIntersection;
         return miss;
     }
-    let near = sky_light.near_rays;
-    let cull_mask = select(RAY_NO_CULL, RAY_MASK_NEAR, near.w > 0.0 && distance(ray_origin, near.xyz) < near.w) | also_seen;
+    let cull_mask = near_rays_cull(ray_origin, RAY_MASK_NEAR, RAY_NO_CULL) | also_seen;
     let ray = RayDesc(ray_flag, cull_mask, minimum, maximum, ray_origin, ray_direction);
     var rq: ray_query;
     rayQueryInitialize(&rq, tlas, ray);
@@ -663,8 +692,7 @@ fn trace_kind_probe(ray_origin: vec3f, ray_direction: vec3f, ray_t_min: f32, ray
     let minimum = max(ray_t_min, max(max(abs(ray_origin.x), abs(ray_origin.y)), abs(ray_origin.z)) * sky_light.relative_ray_min);
     let maximum = min(ray_t_max, ray_max_distance());
     if minimum > maximum { return false; }
-    let near = sky_light.near_rays;
-    let cull_mask = select(away_bit, near_bit, near.w > 0.0 && distance(ray_origin, near.xyz) < near.w);
+    let cull_mask = near_rays_cull(ray_origin, near_bit, away_bit);
     var rq: ray_query;
     rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, cull_mask, minimum, maximum, ray_origin, ray_direction));
     while rayQueryProceed(&rq) {
@@ -695,8 +723,7 @@ fn trace_transmission_ray_from(ray_origin: vec3f, ray_direction: vec3f, ray_t_mi
     let minimum = max(ray_t_min, max(max(abs(ray_origin.x), abs(ray_origin.y)), abs(ray_origin.z)) * sky_light.relative_ray_min);
     let maximum = min(ray_t_max, ray_max_distance());
     if minimum > maximum { return TransmissionRay(vec4(1.0), max(ray_t_max, 0.0)); }
-    let near = sky_light.near_rays;
-    let cull_mask = select(RAY_NO_CULL, RAY_MASK_NEAR, near.w > 0.0 && distance(ray_origin, near.xyz) < near.w);
+    let cull_mask = near_rays_cull(ray_origin, RAY_MASK_NEAR, RAY_NO_CULL);
     var rq: ray_query;
     let flags = select(RAY_FLAG_TERMINATE_ON_FIRST_HIT, RAY_FLAG_NONE, closest);
     rayQueryInitialize(&rq, tlas, RayDesc(flags, cull_mask, minimum, maximum, ray_origin, ray_direction));
@@ -791,8 +818,7 @@ fn trace_sun_soft_probe(ray_origin: vec3f, ray_direction: vec3f, ray_t_max: f32)
     let minimum = max(RAY_T_MIN, max(max(abs(ray_origin.x), abs(ray_origin.y)), abs(ray_origin.z)) * sky_light.relative_ray_min);
     let maximum = min(ray_t_max, ray_max_distance());
     if minimum > maximum { return landing; }
-    let near = sky_light.near_rays;
-    let cull_mask = select(RAY_NO_CULL, RAY_MASK_NEAR, near.w > 0.0 && distance(ray_origin, near.xyz) < near.w);
+    let cull_mask = near_rays_cull(ray_origin, RAY_MASK_NEAR, RAY_NO_CULL);
     var flags = RAY_FLAG_CULL_BACK_FACING;
     if !SUN_SOFT_OUTSIDE_FRONT { flags = RAY_FLAG_CULL_FRONT_FACING; }
     var rq: ray_query;
@@ -827,8 +853,7 @@ fn trace_sun_soft_clearance(ray_origin: vec3f, ray_direction: vec3f, ray_t_max: 
     let minimum = max(RAY_T_MIN, max(max(abs(ray_origin.x), abs(ray_origin.y)), abs(ray_origin.z)) * sky_light.relative_ray_min);
     let maximum = min(ray_t_max, ray_max_distance());
     if minimum > maximum { return ray_t_max; }
-    let near = sky_light.near_rays;
-    let cull_mask = select(RAY_NO_CULL, RAY_MASK_NEAR, near.w > 0.0 && distance(ray_origin, near.xyz) < near.w);
+    let cull_mask = near_rays_cull(ray_origin, RAY_MASK_NEAR, RAY_NO_CULL);
     var flags = RAY_FLAG_CULL_BACK_FACING;
     if !SUN_SOFT_OUTSIDE_FRONT { flags = RAY_FLAG_CULL_FRONT_FACING; }
     var rq: ray_query;
@@ -853,8 +878,7 @@ fn trace_sun_terrain_visibility(ray_origin: vec3f, ray_direction: vec3f, inside:
     let minimum = max(RAY_T_MIN, max(max(abs(ray_origin.x), abs(ray_origin.y)), abs(ray_origin.z)) * sky_light.relative_ray_min);
     let maximum = ray_max_distance();
     if minimum > maximum { return 1.0; }
-    let near = sky_light.near_rays;
-    let cull_mask = select(RAY_NO_CULL, RAY_MASK_NEAR, near.w > 0.0 && distance(ray_origin, near.xyz) < near.w);
+    let cull_mask = near_rays_cull(ray_origin, RAY_MASK_NEAR, RAY_NO_CULL);
     var rq: ray_query;
     rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_FORCE_NO_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, cull_mask, minimum, maximum, ray_origin, ray_direction));
     while rayQueryProceed(&rq) {
@@ -881,8 +905,7 @@ fn trace_transmission_ray_past_terrain(ray_origin: vec3f, ray_direction: vec3f, 
     let minimum = max(SURFACE_RAY_T_MIN, max(max(abs(ray_origin.x), abs(ray_origin.y)), abs(ray_origin.z)) * sky_light.relative_ray_min);
     let maximum = min(ray_t_max, ray_max_distance());
     if minimum > maximum { return vec4(1.0); }
-    let near = sky_light.near_rays;
-    let cull_mask = select(RAY_NO_CULL, RAY_MASK_NEAR, near.w > 0.0 && distance(ray_origin, near.xyz) < near.w);
+    let cull_mask = near_rays_cull(ray_origin, RAY_MASK_NEAR, RAY_NO_CULL);
     var rq: ray_query;
     rayQueryInitialize(&rq, tlas, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT | RAY_FLAG_FORCE_NO_OPAQUE, cull_mask, minimum, maximum, ray_origin, ray_direction));
     var energy = vec4(1.0);

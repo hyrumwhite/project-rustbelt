@@ -56,6 +56,8 @@ import bevy_solarik::realtime::realtime_bindings::world_cache_radiance;
 import bevy_solarik::realtime::realtime_bindings::world_cache_luminance_deltas;
 import bevy_solarik::realtime::realtime_bindings::world_cache_active_cells_new_radiance;
 
+import bevy_solarik::scene::raytracing_scene_bindings::near_rays_mark_away;
+
 enable wgpu_ray_query;
 
 
@@ -69,6 +71,13 @@ fn sample_di(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
     let geometry_data = world_cache_geometry_data[cell_index];
     var rng = cell_index + constants.frame_index;
     forest_set_seed(vec2u(cell_index,constants.frame_index^0x4173bda1u));
+    // (a cell is a world surface: its rays see the first-person body
+    // however near the camera it is, as the pixels' do, near_rays_cull;
+    // SOLARIK_SHADER_DEFS=NEAR_RAYS_CELLS_BY_DISTANCE, a diagnostic: the
+    // distance rule alone for the cells)
+@if((!(NEAR_RAYS_CELLS_BY_DISTANCE))) {
+    near_rays_mark_away();
+}
 
     // Several shadow-tested lights an update, each from a tile of its own: a
     // cell's single light sample (one of the level's hundreds of emitters)
@@ -123,6 +132,10 @@ fn sample_gi(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
     let geometry_data = world_cache_geometry_data[cell_index];
     var rng = cell_index + constants.frame_index;
     forest_set_seed(vec2u(cell_index,constants.frame_index^0x79b4da17u));
+    // (as sample_di's)
+@if((!(NEAR_RAYS_CELLS_BY_DISTANCE))) {
+    near_rays_mark_away();
+}
 
     var pending = world_cache_active_cells_new_radiance[active_cell_id.x];
     var rays = 1u;

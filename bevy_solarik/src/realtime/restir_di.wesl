@@ -60,6 +60,7 @@ import bevy_solarik::scene::raytracing_scene_bindings::previous_frame_light_id_t
 import bevy_solarik::scene::raytracing_scene_bindings::LIGHT_NOT_PRESENT_THIS_FRAME;
 import bevy_solarik::scene::raytracing_scene_bindings::RAY_T_MIN;
 import bevy_solarik::scene::raytracing_scene_bindings::surface_ray_origin;
+import bevy_solarik::scene::raytracing_scene_bindings::near_rays_mark_pixel;
 import bevy_solarik::realtime::specular_gi::SPECULAR_GI_FOR_DI_ROUGHNESS_THRESHOLD;
 import bevy_solarik::realtime::specular_gi::DIFFUSE_GI_REUSE_ROUGHNESS_THRESHOLD;
 import bevy_solarik::realtime::realtime_bindings::view_output;
@@ -209,6 +210,7 @@ fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin
         return;
     }
     let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
+    near_rays_mark_pixel(textureLoad(gbuffer, global_id.xy, 0).a);
     di_pixel_keep = pixel_keeps_side(global_id.xy, depth, surface.world_position, surface.world_normal, surface.material.diffuse_transmission > 0.0, view.world_position, view.main_pass_viewport.zw, view.world_from_clip, depth_buffer);
 
     let lobe = target_lobe(surface.material, surface.world_position);
@@ -245,6 +247,7 @@ fn spatial_and_shade(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
     let surface = gpixel_resolve(textureLoad(gbuffer, global_id.xy, 0), depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
+    near_rays_mark_pixel(textureLoad(gbuffer, global_id.xy, 0).a);
     di_pixel_keep = pixel_keeps_side(global_id.xy, depth, surface.world_position, surface.world_normal, surface.material.diffuse_transmission > 0.0, view.world_position, view.main_pass_viewport.zw, view.world_from_clip, depth_buffer);
 
     let lobe = target_lobe(surface.material, surface.world_position);

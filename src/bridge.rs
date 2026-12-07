@@ -428,8 +428,32 @@ struct Tracked {
 /// lie within (their nodes up to 0.69 m from the camera, b40), and the
 /// camera's own rays start there. Further away, the body shades the world.
 /// A wall within it lost the body's shadow in a disc there (at a metre, the
-/// disc grew and shrank with the wall's distance; play feedback).
+/// disc grew and shrank with the wall's distance; play feedback). Since 6
+/// December 2026 the radius holds only for rays from the camera and from the
+/// first-person arms and weapon: rays from every other surface see the body
+/// however near they start (see [`near_rays_by_surface`]; at 0.85 m the disc
+/// came back on a10's wall, "a perfect circle appears, hiding the path
+/// traced shadows ... getting bigger as I approach the wall").
 const NEAR_RAYS_RADIUS: f32 = 0.85;
+
+/// Whether the near rays' rule ([`NEAR_RAYS_RADIUS`]) is kept to the rays
+/// leaving the first-person arms and weapon (and the camera), every other
+/// surface's rays seeing the player's body however near the camera they
+/// start (`SolarikNearRays::by_surface`). The first-person model's raster
+/// entities carry `TransmittedShadowReceiver`, which clears their pixels'
+/// G-buffer fog flag (Solarik's vendored deferred packing); Solarik's passes
+/// that trace from G-buffer pixels and from the world cache's cells take
+/// a pixel with the flag set, and every cell, as away from the first person.
+/// No radius separates the weapon (up to 0.69 m from the camera) from a wall
+/// the player stands against, so the choice is per surface: on a10 a wall
+/// within 0.85 m lost the body's shadow in a sharp disc that grew as the
+/// player came closer (report of 6 December 2026).
+/// `HALO_RT_NEAR_RAYS_BY_SURFACE=0` the old (the radius for every ray, no
+/// marking). Read once.
+pub(crate) fn near_rays_by_surface() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("HALO_RT_NEAR_RAYS_BY_SURFACE").is_ok_and(|v| v.trim() == "0"))
+}
 
 /// The game's objects drawn so far, by object datum index.
 #[derive(Resource, Default)]
@@ -1325,10 +1349,11 @@ fn sync_camera(
         Some(game) => bevy_solarik::scene::SolarikNearRays {
             centre: Vec3::from(halo_map::math::halo_to_bevy(game.position, halo_map::math::METERS_PER_WORLD_UNIT)),
             radius: NEAR_RAYS_RADIUS,
+            by_surface: near_rays_by_surface(),
         },
         None => bevy_solarik::scene::SolarikNearRays::default(),
     };
-    if near_rays.centre != near.centre || near_rays.radius != near.radius {
+    if *near_rays != near {
         *near_rays = near;
     }
     // (HALO_RT_CAMERA_LOG: the game's camera each second, in --camera's form)

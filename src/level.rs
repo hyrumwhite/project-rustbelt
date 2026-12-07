@@ -3007,6 +3007,9 @@ impl LevelBuilder {
                     if self.soft_sun_receiver {
                         commands.entity(traced).insert(bevy::light::NotShadowReceiver);
                     }
+                    if self.first_person && crate::bridge::near_rays_by_surface() {
+                        commands.entity(traced).insert(bevy::light::TransmittedShadowReceiver);
+                    }
                 }
                 (raster, _) => {
                     let mut drawn = commands.spawn((Name::new(name), Mesh3d(mesh), Transform::default(), ChildOf(parent)));
@@ -3014,6 +3017,12 @@ impl LevelBuilder {
                     // G-buffer's shadow-receiver bit clear)
                     if self.soft_sun_receiver {
                         drawn.insert(bevy::light::NotShadowReceiver);
+                    }
+                    // (the first-person arms and weapon: Solarik's sign of a
+                    // first-person pixel, the G-buffer's fog bit clear, whose
+                    // rays keep the near rule; see near_rays_by_surface)
+                    if self.first_person && crate::bridge::near_rays_by_surface() {
+                        drawn.insert(bevy::light::TransmittedShadowReceiver);
                     }
                     match raster {
                         // the camera sees the Halo material; rays see the standard one

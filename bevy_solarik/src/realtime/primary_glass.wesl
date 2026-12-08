@@ -28,6 +28,7 @@ import bevy_solarik::scene::raytracing_scene_bindings::ray_uv_width;
 import bevy_solarik::scene::raytracing_scene_bindings::sample_texture_rgba_filtered;
 import bevy_solarik::scene::raytracing_scene_bindings::geometry_ids;
 import bevy_solarik::scene::raytracing_scene_bindings::transforms;
+import bevy_solarik::scene::raytracing_scene_bindings::previous_frame_transforms;
 import bevy_solarik::scene::raytracing_scene_bindings::TEXTURE_MAP_NONE;
 import bevy_solarik::scene::raytracing_scene_bindings::MATERIAL_FLAG_GRIME;
 import bevy_solarik::scene::scene_hit::scene_hit_is_triangle;
@@ -350,25 +351,32 @@ fn composite_primary_glass(pixel_id: vec2u, initial_origin: vec3f, direction: ve
         // read of the pane reflections (query_world_cache_spread) was tried
         // here too, cost 0.29 ms at a10's bridge and showed no gain, the
         // film already steady by the single cell;
-        // SOLARIK_SHADER_DEFS=GLASS_GRIME_SPREAD turns it on)
+        // SOLARIK_SHADER_DEFS=GLASS_GRIME_SPREAD turns it on; GLASS_GRIME_OFF,
+        // a diagnostic: the film unlit, black where it covers)
         let grime = hit.material.grime;
         if grime.a > 0.0 {
             let grime_ray_t = length(hit.world_position - initial_origin);
             // (a first-person pane's, the needler's needles: see
             // near_grime_irradiance)
             let near_grime = near.w > 0.0 && distance(hit.world_position, near.xyz) < near.w;
+            // (how far the pane moved since the last frame, or else its
+            // instance's held last step: see grime_irradiance)
+            let pane_motion = pane_step(ray, hit.world_position - hit.previous_frame_world_position);
             var irradiance = vec3(0.0);
             if near_grime {
-                irradiance = near_grime_irradiance(hit.world_position, facing, grime_ray_t, rng);
+                irradiance = near_grime_irradiance(hit.world_position, facing, grime_ray_t, pane_motion, rng);
 @if(!(GLASS_GRIME_ONE_SIDED)) {
-                irradiance += near_grime_irradiance(hit.world_position, -facing, grime_ray_t, rng);
+                irradiance += near_grime_irradiance(hit.world_position, -facing, grime_ray_t, pane_motion, rng);
 }
             } else {
-                irradiance = grime_irradiance(hit.world_position, facing, grime_ray_t, rng);
+                irradiance = grime_irradiance(hit.world_position, facing, grime_ray_t, pane_motion, rng);
 @if(!(GLASS_GRIME_ONE_SIDED)) {
-                irradiance += grime_irradiance(hit.world_position, -facing, grime_ray_t, rng);
+                irradiance += grime_irradiance(hit.world_position, -facing, grime_ray_t, pane_motion, rng);
 }
             }
+@if(GLASS_GRIME_OFF) {
+            irradiance = vec3(0.0);
+}
             radiance += transmission * grime.a * grime.rgb / PI * irradiance;
             transmission *= 1.0 - grime.a;
         }
@@ -432,13 +440,110 @@ fn near_pane_grime(ray: SceneHit, direction: vec3f, cone: vec2f, uv: vec2f, grim
 // (the world cache's irradiance for a pane's grime on one side: one cell,
 // query_world_cache; GLASS_GRIME_SPREAD the four cells around the point,
 // query_world_cache_spread, as the pane reflections read it: 0.29 ms at
-// a10's bridge and no gain seen)
-fn grime_irradiance(position: vec3f, normal: vec3f, ray_t: f32, rng: ptr<function, u32>) -> vec3f {
+// a10's bridge and no gain seen.
+// A moving pane, `motion` its step since the last frame, reads cells about
+// GLASS_GRIME_MOVING_FRAMES times its step wide, blending two along the step
+// and two levels of detail: the cells are keyed by world place, so a pane
+// carried along (c10's lift floor, levels\c10\shaders\glass floor, five to
+// twenty centimetres a frame) crossed the nearest level's 15 cm cells every
+// frame or two and was lit by cells always new, a mottle of cell-sized
+// blotches boiling under the player while the lift ran (the user's report of
+// 7 December 2026, c10_1796699935844: still on a stopped lift it was fine).
+// The pane's pixels carry the background's guides and motion, so the
+// denoiser's history did not steady it either. Wide cells alone
+// (GLASS_GRIME_MOVING_ONE_CELL, the nearest whole level, no dither) left the
+// whole floor stepping in brightness each time it crossed into a new row of
+// them, all its pixels at once; so the blend along the step: the two points a
+// cell apart along it that hold the pixel's point between them, fixed in the
+// world while the pane passes (one is the other's successor when it wraps),
+// weighted by where between them the point is, a cell read from a weight of
+// nothing, and so made and lit, a cell's width before it counts in full. One
+// whole level (GLASS_GRIME_MOVING_ONE_LEVEL) still stepped, now and then for
+// a single frame, as the lift sped up and as its step from frame to frame
+// wavered across a level's bound; the two levels round the step's own are
+// blended by where between them it lies. Four lookups a side for a moving
+// pane's pixel, against one. SOLARIK_SHADER_DEFS=GLASS_GRIME_MOVING_FINE the
+// old, the camera's level whatever the pane does)
+@if(GLASS_GRIME_MOVING_16)
+const GLASS_GRIME_MOVING_FRAMES: f32 = 16.0;
+@if(!GLASS_GRIME_MOVING_16)
+const GLASS_GRIME_MOVING_FRAMES: f32 = 32.0;
+const GLASS_GRIME_MOVING_THRESHOLD: f32 = 0.001;
+fn grime_irradiance(position: vec3f, normal: vec3f, ray_t: f32, motion: vec3f, rng: ptr<function, u32>) -> vec3f {
+@if(!GLASS_GRIME_MOVING_FINE) {
+    let moved = length(motion);
+    // (the level whose cells are about GLASS_GRIME_MOVING_FRAMES steps wide,
+    // as a fraction, and the camera's own at the point, get_cell_size's: a
+    // pane slower than that keeps the ordinary read)
+    let level = log2(max(moved * GLASS_GRIME_MOVING_FRAMES / WORLD_CACHE_BASE_CELL, 1e-6));
+    let camera_level = log2(1.0 + distance(position, view.world_position) / 15.0);
+    if moved > GLASS_GRIME_MOVING_THRESHOLD && level > camera_level {
+        let along = motion / moved;
+@if(GLASS_GRIME_MOVING_ONE_CELL) {
+        return moving_grime_cell(position, normal, along, ray_t, round(level), true, rng);
+}
+@if(GLASS_GRIME_MOVING_ONE_LEVEL && !GLASS_GRIME_MOVING_ONE_CELL) {
+        return moving_grime_cell(position, normal, along, ray_t, round(level), false, rng);
+}
+@if(!(GLASS_GRIME_MOVING_ONE_CELL || GLASS_GRIME_MOVING_ONE_LEVEL)) {
+        let lower = floor(level);
+        let finer = moving_grime_cell(position, normal, along, ray_t, lower, false, rng);
+        let coarser = moving_grime_cell(position, normal, along, ray_t, lower + 1.0, false, rng);
+        return mix(finer, coarser, level - lower);
+}
+    }
+}
+    return grime_query(position, normal, view.world_position, ray_t, rng);
+}
+
+// (a moving pane's grime light from cells of one whole level of detail:
+// get_cell_size's level is log2(1 + distance / 15) from the point to the view
+// position given it, so a stand-in view position along the normal at the
+// distance whose level is the one wanted, a twentieth past the whole level so
+// its cubed dither (1e-4) almost never steps up; blended between the two
+// points a cell apart along the pane's step, or the point's own cell alone
+// with `single`; see grime_irradiance)
+fn moving_grime_cell(position: vec3f, normal: vec3f, along: vec3f, ray_t: f32, level: f32, single: bool, rng: ptr<function, u32>) -> vec3f {
+    let size = WORLD_CACHE_BASE_CELL * exp2(level);
+    let stand_in = 15.0 * (exp2(level + 0.05) - 1.0);
+    if single {
+        return grime_query(position, normal, position + normal * stand_in, ray_t, rng);
+    }
+    let f = fract(dot(position, along) / size);
+    let behind = position - along * (f * size);
+    let ahead = behind + along * size;
+    let from_behind = grime_query(behind, normal, behind + normal * stand_in, ray_t, rng);
+    let from_ahead = grime_query(ahead, normal, ahead + normal * stand_in, ray_t, rng);
+    return mix(from_behind, from_ahead, f);
+}
+
+// (a pane's step for its grime: its point's own since the last frame, or,
+// where that is nothing, its instance's last step held a few frames
+// (RayHeldStep, the bottom row of its previous transform): a drawn frame
+// that repeats the bridged game's last frame moves nothing, and the lift's
+// floor read its standing cells every other frame, flashing whole (7 December
+// 2026, at 2560x1440). SOLARIK_SHADER_DEFS=GLASS_GRIME_STEP_UNHELD the
+// frame's own step alone)
+fn pane_step(ray: SceneHit, own: vec3f) -> vec3f {
+@if(GLASS_GRIME_STEP_UNHELD) {
+    return own;
+}
+@if(!GLASS_GRIME_STEP_UNHELD) {
+    if length(own) > GLASS_GRIME_MOVING_THRESHOLD || !scene_hit_is_triangle(ray) { return own; }
+    let previous = previous_frame_transforms[ray.triangle.slot];
+    return vec3(previous[0].w, previous[1].w, previous[2].w);
+}
+}
+
+// (the world cache's nearest level's cell size, get_cell_size's base)
+const WORLD_CACHE_BASE_CELL: f32 = 0.15;
+
+fn grime_query(position: vec3f, normal: vec3f, view_position: vec3f, ray_t: f32, rng: ptr<function, u32>) -> vec3f {
 @if(GLASS_GRIME_SPREAD) {
-    return query_world_cache_spread(position, normal, view.world_position, ray_t, WORLD_CACHE_CELL_LIFETIME, rng);
+    return query_world_cache_spread(position, normal, view_position, ray_t, WORLD_CACHE_CELL_LIFETIME, rng);
 }
 @if(!(GLASS_GRIME_SPREAD)) {
-    return query_world_cache(position, normal, view.world_position, ray_t, WORLD_CACHE_CELL_LIFETIME, rng);
+    return query_world_cache(position, normal, view_position, ray_t, WORLD_CACHE_CELL_LIFETIME, rng);
 }
 }
 
@@ -451,7 +556,7 @@ fn grime_irradiance(position: vec3f, normal: vec3f, ray_t: f32, rng: ptr<functio
 // once the grime's texture was filtered (near_pane_grime), the boil being
 // the texture's. GLASS_NEAR_GRIME_OFF, a diagnostic: none)
 const NEAR_GRIME_CELL_DISTANCE: f32 = 105.0;
-fn near_grime_irradiance(position: vec3f, normal: vec3f, ray_t: f32, rng: ptr<function, u32>) -> vec3f {
+fn near_grime_irradiance(position: vec3f, normal: vec3f, ray_t: f32, motion: vec3f, rng: ptr<function, u32>) -> vec3f {
 @if(GLASS_NEAR_GRIME_OFF) {
     return vec3(0.0);
 }
@@ -463,7 +568,7 @@ fn near_grime_irradiance(position: vec3f, normal: vec3f, ray_t: f32, rng: ptr<fu
     return query_world_cache_spread(anchor, normal, anchor + normal * NEAR_GRIME_CELL_DISTANCE, max(ray_t, NEAR_GRIME_CELL_DISTANCE), WORLD_CACHE_CELL_LIFETIME, &fixed);
 }
 @if(!(GLASS_NEAR_GRIME_ANCHORED || GLASS_NEAR_GRIME_OFF)) {
-    return grime_irradiance(position, normal, ray_t, rng);
+    return grime_irradiance(position, normal, ray_t, motion, rng);
 }
 }
 

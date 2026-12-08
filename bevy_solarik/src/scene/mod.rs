@@ -1,7 +1,7 @@
 mod assembly;
 mod input_roots;
 mod instance_rows;
-pub use assembly::{RaytracingAssembly3d, RaytracingAssemblyPart};
+pub use assembly::{RAY_STEP_HOLD, RayHeldStep, RaytracingAssembly3d, RaytracingAssemblyPart};
 mod binder;
 mod blas;
 pub mod collimated;
@@ -91,6 +91,10 @@ impl Plugin for RaytracingScenePlugin {
         // The sky is optional; the resource exists so the binder can read it
         // (no image = no sky, upstream behaviour).
         app.add_systems(bevy_app::First, assembly::previous_transforms);
+        app.add_systems(
+            bevy_app::PostUpdate,
+            assembly::held_steps.after(bevy_transform::TransformSystems::Propagate),
+        );
         app.init_resource::<bevy_render::scene_readiness::SceneGeometryReadiness>();
         app.init_resource::<SolarikSkyLight>();
         app.init_resource::<SolarikNearRays>();

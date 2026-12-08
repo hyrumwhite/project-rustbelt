@@ -394,8 +394,24 @@ pub(super) struct RayInstanceInput {
     pub(super) material: AssetId<StandardMaterial>,
     pub(super) transform: Affine3A,
     pub(super) previous: Affine3A,
+    /// Its held last step ([`super::RayHeldStep`]), carried in the previous
+    /// transform's bottom row ([`Self::previous_row`]).
+    pub(super) step: Vec3,
     /// Its instance mask ([`super::RaytracingMask`]).
     pub(super) mask: u8,
+}
+impl RayInstanceInput {
+    /// The previous-frame transform as the GPU holds it: the affine
+    /// transform, with the held step ([`super::RayHeldStep`]) in its bottom
+    /// row, the w of its first three columns (no ray reads past a
+    /// transformed point's xyz; `primary_glass.wesl` reads it back).
+    pub(super) fn previous_row(&self) -> Mat4 {
+        let mut row = Mat4::from(self.previous);
+        row.x_axis.w = self.step.x;
+        row.y_axis.w = self.step.y;
+        row.z_axis.w = self.step.z;
+        row
+    }
 }
 impl PartialEq for RayInstanceInput {
     fn eq(&self, other: &Self) -> bool {
@@ -407,6 +423,7 @@ impl PartialEq for RayInstanceInput {
                 == other.transform.to_cols_array().map(f32::to_bits)
             && self.previous.to_cols_array().map(f32::to_bits)
                 == other.previous.to_cols_array().map(f32::to_bits)
+            && self.step.to_array().map(f32::to_bits) == other.step.to_array().map(f32::to_bits)
     }
 }
 #[derive(PartialEq)]
@@ -2465,6 +2482,7 @@ mod tests {
             material: material.id(),
             transform: Affine3A::from_translation(Vec3::X * 1000.0),
             previous: Affine3A::IDENTITY,
+            step: Vec3::ZERO,
             mask: 0xFF,
         };
         let mut blas = BlasManager::default();

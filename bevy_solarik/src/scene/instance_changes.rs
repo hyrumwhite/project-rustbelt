@@ -1,5 +1,5 @@
 //! Detect renderer input mutations before walking persistent ray scene slots.
-use super::{RaytracingAssembly3d, RaytracingMask, RaytracingMesh3d};
+use super::{RayHeldStep, RaytracingAssembly3d, RaytracingMask, RaytracingMesh3d};
 use bevy_ecs::{
     entity::Entity,
     lifecycle::RemovedComponents,
@@ -17,6 +17,7 @@ type ChangedInputs = Or<(
     Changed<GlobalTransform>,
     Changed<PreviousGlobalTransform>,
     Changed<RaytracingMask>,
+    Changed<RayHeldStep>,
 )>;
 
 #[derive(SystemParam)]
@@ -42,6 +43,7 @@ pub(super) struct RayInstanceChanges<'w, 's> {
                 Changed<RaytracingAssembly3d>,
                 Changed<GlobalTransform>,
                 Changed<PreviousGlobalTransform>,
+                Changed<RayHeldStep>,
             )>,
         ),
     >,

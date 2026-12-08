@@ -24,7 +24,7 @@ pub(super) fn write(
 ) -> Changes {
     if transform_changed {
         transforms[index] = Mat4::from(input.transform);
-        previous[index] = Mat4::from(input.previous);
+        previous[index] = input.previous_row();
     }
     let changed = Changes {
         geometry: geometries[index] != *geometry,

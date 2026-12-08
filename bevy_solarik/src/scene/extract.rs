@@ -23,6 +23,7 @@ pub fn extract_raytracing_scene(
             Option<&PreviousGlobalTransform>,
             Option<&InheritedVisibility>,
             Option<&RaytracingMask>,
+            Option<&super::RayHeldStep>,
         )>,
     >,
     mut removed_raytracing_meshes: Extract<RemovedComponents<RaytracingMesh3d>>,
@@ -34,6 +35,7 @@ pub fn extract_raytracing_scene(
         &GlobalTransform,
         Option<&PreviousGlobalTransform>,
         Option<&RaytracingMask>,
+        Option<&super::RayHeldStep>,
     )>,
 ) {
     let _cpu_profile = bevy_render::diagnostic::profile_scope("scene.extract");
@@ -43,7 +45,7 @@ pub fn extract_raytracing_scene(
         }
     }
 
-    for (render_entity, mesh, material, override_material, transform, previous_frame_transform, visibility, mask) in
+    for (render_entity, mesh, material, override_material, transform, previous_frame_transform, visibility, mask, held) in
         &instances
     {
         // A hidden entity (or one under a hidden parent) is out of the rays'
@@ -61,13 +63,14 @@ pub fn extract_raytracing_scene(
             commands.entity(render_entity).remove::<RaytracingMesh3d>();
             continue;
         };
-        if let Ok((old_mesh, old_material, old_transform, old_previous, old_mask)) =
+        if let Ok((old_mesh, old_material, old_transform, old_previous, old_mask, old_held)) =
             existing.get(render_entity)
             && old_mesh.id() == mesh.id()
             && old_material.id() == material.id()
             && old_transform.affine() == transform.affine()
             && old_previous.map(|t| t.0) == previous_frame_transform.map(|t| t.0)
             && old_mask == mask
+            && old_held == held
         {
             continue;
         }
@@ -78,6 +81,10 @@ pub fn extract_raytracing_scene(
         match mask {
             Some(mask) => commands.insert(*mask),
             None => commands.remove::<RaytracingMask>(),
+        };
+        match held {
+            Some(held) => commands.insert(*held),
+            None => commands.remove::<super::RayHeldStep>(),
         };
 
         match previous_frame_transform.cloned() {

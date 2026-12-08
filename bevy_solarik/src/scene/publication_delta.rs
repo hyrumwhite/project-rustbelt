@@ -93,7 +93,7 @@ fn preflight(
                 material,
                 geometry: cache.prepared.meshes.get(&input.mesh)?.clone(),
                 transform: Mat4::from(input.transform),
-                previous: Mat4::from(input.previous),
+                previous: input.previous_row(),
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -337,6 +337,7 @@ mod tests {
                     material: Handle::<StandardMaterial>::default().id(),
                     transform: Affine3A::from_translation(Vec3::X * id as f32),
                     previous: Affine3A::IDENTITY,
+                    step: Vec3::ZERO,
                     mask: 0xFF,
                 },
                 false,
@@ -399,7 +400,7 @@ mod tests {
                     .as_ref()
                     .unwrap();
                 assert_eq!(row.transform, Mat4::from(full.transform));
-                assert_eq!(row.previous, Mat4::from(full.previous));
+                assert_eq!(row.previous, full.previous_row());
                 assert_eq!(row.material, cache.prepared.materials[&full.material]);
                 assert!(row.geometry == cache.prepared.meshes[&full.mesh]);
                 assert_eq!(row.slot, cache.slots.get_part(full.entity).unwrap());

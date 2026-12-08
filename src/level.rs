@@ -5262,9 +5262,9 @@ fn sharp_coat(shader: &str) -> bool {
 /// test is the colour's, per object ([`gold_change_colour`]), on an Elite
 /// armour shader ([`elite_armour`]), in `LevelBuilder::coloured_surface`.
 /// The plates (the multipurpose map's change-colour mask) turn a bare metal
-/// of [`GOLD_MIRROR_ROUGHNESS`], under Solarik's sharp rule
-/// (`SOLARIK_SPECULAR_SHARP_ROUGHNESS`) as Chief's visor so it mirrors the
-/// room rather than one light sample's dull noise, their colour
+/// of [`GOLD_MIRROR_ROUGHNESS`], a polished metal just over Solarik's sharp
+/// rule (`SOLARIK_SPECULAR_SHARP_ROUGHNESS`), so their glossy path is any
+/// polished surface's rather than the visor's hard mirror, their colour
 /// [`GOLD_MIRROR_COLOUR`] over the base map's grey (`Bake::MirrorColor`:
 /// its grime and edges kept); their skin, undersuit and lights as they were. `HALO_RT_GOLD_ELITE_MIRROR=0` the old (the
 /// coated armour in the gold change colour);
@@ -5286,10 +5286,15 @@ struct GoldMirror {
     colour: Option<[u8; 3]>,
 }
 
-/// The gold plates' perceptual roughness: polished, a little over Chief's
-/// visor's 0.05, under Solarik's sharp rule (its linear roughness, this
-/// squared, under `SOLARIK_SPECULAR_SHARP_ROUGHNESS`'s 0.025).
-const GOLD_MIRROR_ROUGHNESS: f32 = 0.06;
+/// The gold plates' perceptual roughness: polished metal, the user's choice
+/// of 8 December 2026 ("Let's go with .18.") from a series of 0.06, 0.12,
+/// 0.18, 0.25 and 0.35 on a50's gravity-pad hall and c40's e30_a at night:
+/// at 0.06 and 0.12 the plates were a hard mirror, showing black panels
+/// where they reflected c40's night sky; at 0.18 they read as solid
+/// polished metal. Its linear roughness (this squared, 0.0324) is over
+/// `SOLARIK_SPECULAR_SHARP_ROUGHNESS`'s 0.025, so the plates are no longer
+/// under Solarik's sharp rule (0.06, 0.0036 linear, the old, was).
+const GOLD_MIRROR_ROUGHNESS: f32 = 0.18;
 
 /// The gold plates' mean colour (8-bit sRGB), by eye on a50's gravity pad
 /// (8 December 2026): the commanders' change colour (75,61,14, hue 46

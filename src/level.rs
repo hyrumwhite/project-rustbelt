@@ -3994,6 +3994,15 @@ impl LevelBuilder {
         if let Some(surface) = self.coloured_surfaces.get(&(shader, color)) {
             return surface.clone();
         }
+        // (a gold Elite's armour a gold mirror: see gold_elite_mirror)
+        if let Some(info) = info.as_ref().filter(|i| elite_armour(&i.name) && gold_change_colour(color))
+            && let Some(mirror) = gold_elite_mirror()
+            && let Some(surface) = self.gold_mirror_surface(solid, shader, info, multipurpose, mirror, assets)
+        {
+            debug!("gold mirror {color:?} on {}", info.name);
+            self.coloured_surfaces.insert((shader, color), surface.clone());
+            return surface;
+        }
         let bake = crate::textures::Bake::ChangeColor {
             base: info.as_ref().and_then(|i| i.base_map).and_then(|b| b.datum),
             multipurpose,
@@ -4022,6 +4031,47 @@ impl LevelBuilder {
         debug!("change colour {color:?} on {}", info.as_ref().map_or("", |i| i.name.as_str()));
         self.coloured_surfaces.insert((shader, color), surface.clone());
         surface
+    }
+
+    /// A gold Elite's armour (see [`gold_elite_mirror`]): its plates (the
+    /// multipurpose map's change-colour mask) a bare gold metal of the
+    /// mirror's roughness, [`GOLD_MIRROR_COLOUR`] (or the switch's colour)
+    /// over the base map's grey; no coat, nor its sharp mark; the rest (the
+    /// undersuit, the mandibles, the lights) as it was. None where its maps
+    /// can't be had (the shader's coloured surface as before).
+    fn gold_mirror_surface(
+        &mut self,
+        solid: &SolidSurface,
+        shader: ShaderUse,
+        info: &ShaderInfo,
+        multipurpose: u32,
+        mirror: GoldMirror,
+        assets: &mut LevelAssets,
+    ) -> Option<Surface> {
+        let base = info.base_map.and_then(|b| b.datum)?;
+        let bake = crate::textures::Bake::MirrorColor { base, multipurpose, color: mirror.colour.unwrap_or(GOLD_MIRROR_COLOUR) };
+        let texture = self.textures.baked(&self.cache, bake, shader.permutation, assets.images)?;
+        // (shininess bakes at self.permutation: the shader's here)
+        let permutation = std::mem::replace(&mut self.permutation, shader.permutation);
+        let shine = self.shininess_mirrored(info, Some(mirror.roughness), assets);
+        self.permutation = permutation;
+        let metallic_roughness = shine.texture?;
+        let mut material = assets.materials.get(&solid.standard)?.clone();
+        material.base_color_texture = Some(texture.clone());
+        material.metallic_roughness_texture = Some(metallic_roughness);
+        material.metallic = 1.0;
+        material.perceptual_roughness = 1.0;
+        material.clearcoat = 0.0;
+        material.clearcoat_perceptual_roughness = 0.0;
+        material.clearcoat_texture = None;
+        let raster = solid.raster.as_ref().and_then(|raster| assets.environment_materials.get(raster).cloned()).map(|mut raster| {
+            raster.base = material.clone();
+            raster.extension.base_map = texture;
+            raster.extension.params.modes.w &= !crate::material::SHARP_COAT;
+            assets.environment_materials.add(raster)
+        });
+        let standard = assets.materials.add(material);
+        Some(Surface::Solid(SolidSurface { standard, raster: raster.or(solid.raster.clone()), ..solid.clone() }))
     }
 
     /// Whether a BSP's shader is terrain, whose sun Solarik softens
@@ -4280,7 +4330,7 @@ impl LevelBuilder {
             if (CHIEF_ARMOUR.iter().any(|name| info.name.eq_ignore_ascii_case(name)) || hunter_worms(&info.name))
                 && let Some(multipurpose) = info.multipurpose_map.and_then(|m| m.datum)
             {
-                let bake = crate::textures::Bake::MetallicRoughness { mask: multipurpose, channel: 2, unmasked: 0, roughness: 0, metallic: 0, cloth: None, curve: None };
+                let bake = crate::textures::Bake::MetallicRoughness { mask: multipurpose, channel: 2, unmasked: 0, roughness: 0, metallic: 0, cloth: None, curve: None, mirror: None };
                 material.clearcoat_texture = self.textures.baked(&self.cache, bake, self.permutation, assets.images);
             }
         }
@@ -4865,6 +4915,15 @@ impl LevelBuilder {
     /// a specular mask. Brighter reflections become smoother and more metallic
     /// surfaces; the mask (when the shader has one) becomes a texture.
     fn shininess(&mut self, info: &ShaderInfo, assets: &mut LevelAssets) -> Shininess {
+        self.shininess_mirrored(info, None, assets)
+    }
+
+    /// [`Self::shininess`], with `mirror` (a perceptual roughness) the
+    /// multipurpose map's change-colour mask (its blue) made a bare metal of
+    /// that roughness in the texture: a gold Elite's plates
+    /// ([`gold_elite_mirror`]). Only through a mask's texture: None of it
+    /// where the shader's reflection has no mask.
+    fn shininess_mirrored(&mut self, info: &ShaderInfo, mirror: Option<f32>, assets: &mut LevelAssets) -> Shininess {
         use crate::textures::{Bake, MATTE_ROUGHNESS};
         use shader::SpecularMask;
         let matte = Shininess { roughness: MATTE_ROUGHNESS, metallic: 0.0, reflectance: MATTE_REFLECTANCE, texture: None, base_color_texture: None, paint: 1.0 };
@@ -4967,6 +5026,9 @@ impl LevelBuilder {
                 // blue, the change colour's mask): cloth, not his armour's
                 // gloss (his belt, joints and gloves)
                 cloth: (channel == 0 && CHIEF_ARMOUR.iter().any(|name| info.name.eq_ignore_ascii_case(name))).then_some((2, CHIEF_SUIT_ROUGHNESS.to_bits())),
+                // a gold Elite's plates (the change colour's mask) a bare
+                // mirror metal (gold_elite_mirror)
+                mirror: mirror.map(|roughness| (2, roughness.to_bits())),
             };
             self.textures.baked(&self.cache, bake, self.permutation, assets.images)
         });
@@ -5187,6 +5249,86 @@ fn pearl_coat(shader: &str) -> bool {
 fn sharp_coat(shader: &str) -> bool {
     static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HALO_RT_ELITE_SHARP_COAT").is_ok_and(|v| v.trim() == "0"));
     !*OFF && elite_armour(shader) && clear_coat(shader).is_some()
+}
+
+/// The gold Elites' armour: a gold mirror, no coat. The user on 8 December
+/// 2026: "gold elites are special enemies, I'd like to remove their coating
+/// and leave just a mirror finish gold texture for their armor, without
+/// affecting other elite appearances." Halo gives every Elite the same
+/// armour shaders, the rank by the object's change colour (the actor
+/// variant's: minor 80,77,136 blue, major 64,21,22 red, the commanders'
+/// 75,61,14 gold, on the `elite special` biped which the stealth Elites
+/// (white, the biped's own) and d20/d40's spec-ops (black) share), so the
+/// test is the colour's, per object ([`gold_change_colour`]), on an Elite
+/// armour shader ([`elite_armour`]), in `LevelBuilder::coloured_surface`.
+/// The plates (the multipurpose map's change-colour mask) turn a bare metal
+/// of [`GOLD_MIRROR_ROUGHNESS`], under Solarik's sharp rule
+/// (`SOLARIK_SPECULAR_SHARP_ROUGHNESS`) as Chief's visor so it mirrors the
+/// room rather than one light sample's dull noise, their colour
+/// [`GOLD_MIRROR_COLOUR`] over the base map's grey (`Bake::MirrorColor`:
+/// its grime and edges kept); their skin, undersuit and lights as they were. `HALO_RT_GOLD_ELITE_MIRROR=0` the old (the
+/// coated armour in the gold change colour);
+/// `=<perceptual roughness>[,r,g,b]` a roughness (and an sRGB colour, 0 to 1
+/// each, in place of the change colour's) for a run. Read once.
+fn gold_elite_mirror() -> Option<GoldMirror> {
+    static MIRROR: std::sync::LazyLock<Option<GoldMirror>> =
+        std::sync::LazyLock::new(|| parse_gold_elite_mirror(std::env::var("HALO_RT_GOLD_ELITE_MIRROR").ok().as_deref()));
+    *MIRROR
+}
+
+/// See [`gold_elite_mirror`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GoldMirror {
+    /// The plates' perceptual roughness.
+    roughness: f32,
+    /// The plates' mean colour (8-bit sRGB) in place of
+    /// [`GOLD_MIRROR_COLOUR`].
+    colour: Option<[u8; 3]>,
+}
+
+/// The gold plates' perceptual roughness: polished, a little over Chief's
+/// visor's 0.05, under Solarik's sharp rule (its linear roughness, this
+/// squared, under `SOLARIK_SPECULAR_SHARP_ROUGHNESS`'s 0.025).
+const GOLD_MIRROR_ROUGHNESS: f32 = 0.06;
+
+/// The gold plates' mean colour (8-bit sRGB), by eye on a50's gravity pad
+/// (8 December 2026): the commanders' change colour (75,61,14, hue 46
+/// degrees) is a dark tint for a base map, and as a metal's colour it
+/// reflected next to nothing; brought to full brightness (255,207,48) it
+/// read as a yellow-green brass against the ship's cyan, and a third of the
+/// way to white (255,224,120) still green; this warmer and paler gold (hue
+/// 36) reads as polished gold.
+const GOLD_MIRROR_COLOUR: [u8; 3] = [255, 199, 115];
+
+/// [`gold_elite_mirror`]'s variable: unset the default, `0` none (also
+/// anything that isn't a roughness), `<roughness>` or `<roughness>,r,g,b`.
+/// A roughness is clamped to 0.01 to 1, a colour's channels to 0 to 1.
+fn parse_gold_elite_mirror(text: Option<&str>) -> Option<GoldMirror> {
+    let Some(text) = text else { return Some(GoldMirror { roughness: GOLD_MIRROR_ROUGHNESS, colour: None }) };
+    let values: Vec<f32> = text.split(',').map(|v| v.trim().parse::<f32>().ok().filter(|v| v.is_finite())).collect::<Option<_>>()?;
+    match values[..] {
+        [roughness, ..] if roughness <= 0.0 => None,
+        [roughness] => Some(GoldMirror { roughness: roughness.clamp(0.01, 1.0), colour: None }),
+        [roughness, r, g, b] => Some(GoldMirror {
+            roughness: roughness.clamp(0.01, 1.0),
+            colour: Some([r, g, b].map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)),
+        }),
+        _ => None,
+    }
+}
+
+/// Whether an object's change colour (8-bit sRGB) is a gold Elite's: a
+/// yellow to orange hue (30 to 70 degrees), well saturated, not near black
+/// (the commanders' 75,61,14 is 46 degrees; the minors' blue, the majors'
+/// red, the stealth Elites' white and the spec-ops' black are none).
+fn gold_change_colour(color: [u8; 3]) -> bool {
+    let [r, g, b] = color.map(|c| c as f32);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max < 32.0 || (max - min) / max < 0.5 || max != r && max != g {
+        return false;
+    }
+    let hue = if max == r { 60.0 * (g - b) / (max - min) } else { 60.0 * (2.0 + (b - r) / (max - min)) };
+    (30.0..=70.0).contains(&hue)
 }
 
 /// A tuning colour for the Elites' or Chief's armour, in place of an
@@ -6388,6 +6530,36 @@ mod tests {
             assert!(sharp_coat("characters\\elite\\shaders\\elite torso"));
             assert!(sharp_coat("CHARACTERS\\elite\\elite_special\\shaders\\elite special body"));
         }
+    }
+
+    #[test]
+    fn gold_elite_mirror_parses_its_variable() {
+        let default = GoldMirror { roughness: GOLD_MIRROR_ROUGHNESS, colour: None };
+        assert_eq!(parse_gold_elite_mirror(None), Some(default));
+        assert_eq!(parse_gold_elite_mirror(Some("0")), None);
+        assert_eq!(parse_gold_elite_mirror(Some(" 0.0 ")), None);
+        assert_eq!(parse_gold_elite_mirror(Some("off")), None);
+        assert_eq!(parse_gold_elite_mirror(Some("0.1,1")), None);
+        assert_eq!(parse_gold_elite_mirror(Some("0.12")), Some(GoldMirror { roughness: 0.12, colour: None }));
+        assert_eq!(parse_gold_elite_mirror(Some("0.001")), Some(GoldMirror { roughness: 0.01, colour: None }));
+        assert_eq!(parse_gold_elite_mirror(Some("3")), Some(GoldMirror { roughness: 1.0, colour: None }));
+        assert_eq!(
+            parse_gold_elite_mirror(Some("0.05, 1, 0.5, 2")),
+            Some(GoldMirror { roughness: 0.05, colour: Some([255, 128, 255]) })
+        );
+    }
+
+    #[test]
+    fn gold_change_colour_is_the_commanders_alone() {
+        // (the actor variants' change colours, as the bridge's 8 bits: the
+        // commanders' gold; the minors' blue, the majors' red, the stealth
+        // Elites' white (the biped's own), the spec-ops' black)
+        assert!(gold_change_colour([75, 61, 14]));
+        for other in [[80, 77, 136], [64, 21, 22], [255, 255, 255], [0, 0, 0], [128, 128, 128], [20, 16, 4], [40, 120, 30]] {
+            assert!(!gold_change_colour(other), "{other:?}");
+        }
+        // (and the mirror's own colour is a gold too)
+        assert!(gold_change_colour(GOLD_MIRROR_COLOUR));
     }
 
     #[test]

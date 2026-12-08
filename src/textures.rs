@@ -114,12 +114,24 @@ pub enum Bake {
     /// the result and its zero is a matte dielectric of that roughness
     /// (Chief's plates, the change colour's mask, over his cloth suit).
     /// `curve` (a power's and a gain's bits, or None) reshapes the mask
-    /// first: `min(mask^power * gain, 1)`.
-    MetallicRoughness { mask: u32, channel: u8, unmasked: u32, roughness: u32, metallic: u32, cloth: Option<(u8, u32)>, curve: Option<[u32; 2]> },
+    /// first: `min(mask^power * gain, 1)`. With `mirror` (a channel of the
+    /// same map and a roughness's bits), that channel turns the result into
+    /// a bare metal of that roughness (a gold Elite's plates, the change
+    /// colour's mask: crate::level's `gold_elite_mirror`), and the coat's
+    /// mask (red) out with it.
+    MetallicRoughness { mask: u32, channel: u8, unmasked: u32, roughness: u32, metallic: u32, cloth: Option<(u8, u32)>, curve: Option<[u32; 2]>, mirror: Option<(u8, u32)> },
     /// A model base map tinted by an object's change colour where the
     /// multipurpose map's alpha says, as the Xbox model shader does:
     /// `base * lerp(1, color, multipurpose.a)` (8-bit, display-encoded).
     ChangeColor { base: Option<u32>, multipurpose: u32, color: [u8; 3] },
+    /// A metal's colour where the multipurpose map's change-colour mask (its
+    /// blue, as [`Bake::ChangeColor`] reads it) says, the base map as it is
+    /// elsewhere: the base map's grey over the mask, divided by its mean
+    /// there, times `color` (sRGB), so the plates average `color` and keep
+    /// their texture's grime and edges (a gold Elite's mirror plates, whose
+    /// base map is a silver grey: crate::level's `gold_elite_mirror`).
+    /// Display-encoded, the base map's alpha kept.
+    MirrorColor { base: u32, multipurpose: u32, color: [u8; 3] },
     /// A human weapon's metal finish from its base map and its reflection
     /// mask (the multipurpose map's red), at the base map's resolution: its
     /// colour (`color`, sRGB, the base map's alpha kept) or its
@@ -532,6 +544,7 @@ fn metallic_roughness(
     roughness: f32,
     metallic: f32,
     cloth: Option<(usize, f32)>,
+    mirror: Option<(usize, f32)>,
 ) -> (u32, u32, Vec<u8>, bool) {
     let mut out = Vec::with_capacity(mask.data.len());
     for texel in mask.data.chunks_exact(4) {
@@ -542,10 +555,48 @@ fn metallic_roughness(
             r = cloth + (r - cloth) * k;
             m *= k;
         }
+        let mut metal = metallic * m;
+        if let Some((plate, mirror)) = mirror {
+            let k = texel[plate] as f32 / 255.0;
+            r += (mirror - r) * k;
+            metal += (1.0 - metal) * k;
+            m *= 1.0 - k;
+        }
         // red: the mask itself (a clear coat's, where a shader has one)
-        out.extend([(m * 255.0).round() as u8, (r * 255.0).round() as u8, (metallic * m * 255.0).round() as u8, 255]);
+        out.extend([(m * 255.0).round() as u8, (r * 255.0).round() as u8, (metal * 255.0).round() as u8, 255]);
     }
     (mask.width, mask.height, out, false)
+}
+
+/// See [`Bake::MirrorColor`]: at the base map's resolution.
+fn mirror_color(mask: &bitmap::Decoded, base: &bitmap::Decoded, color: [u8; 3]) -> (u32, u32, Vec<u8>, bool) {
+    let (w, h) = (base.width, base.height);
+    let n = (w * h) as usize;
+    let amount = |i: usize| {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        let (mx, my) = (x * mask.width / w, y * mask.height / h);
+        mask.data[((my * mask.width + mx) * 4 + 2) as usize] as f32 / 255.0
+    };
+    let grey = |t: &[u8]| (t[0] as f32 + t[1] as f32 + t[2] as f32) / 3.0;
+    // (the plates' mean grey, weighed by the mask)
+    let (mut sum, mut weight) = (0.0f64, 0.0f64);
+    for (i, texel) in base.data.chunks_exact(4).take(n).enumerate() {
+        let a = amount(i) as f64;
+        sum += a * grey(texel) as f64;
+        weight += a;
+    }
+    let mean = if weight > 0.0 { (sum / weight).max(1.0) as f32 } else { 255.0 };
+    let mut out = Vec::with_capacity(n * 4);
+    for (i, texel) in base.data.chunks_exact(4).take(n).enumerate() {
+        let a = amount(i);
+        let g = grey(texel) / mean;
+        for c in 0..3 {
+            let metal = (g * color[c] as f32).min(255.0);
+            out.push((texel[c] as f32 + (metal - texel[c] as f32) * a).round() as u8);
+        }
+        out.push(texel[3]);
+    }
+    (w, h, out, true)
 }
 
 /// At the mask's resolution: the base map's nearest texel (sRGB) times the
@@ -877,7 +928,12 @@ fn bake_rgba(cache: &CacheFile, bake: Bake, permutation: u16) -> halo_map::Resul
             let mask = rgba8(cache, mask, permutation)?;
             Ok(gunmetal(&base, &mask, color, GunmetalFinish::from_bits(finish)))
         }
-        Bake::MetallicRoughness { mask, channel, unmasked, roughness, metallic, cloth, curve } => {
+        Bake::MirrorColor { base, multipurpose, color } => {
+            let mask = rgba8(cache, multipurpose, permutation)?;
+            let base = rgba8(cache, base, permutation)?;
+            Ok(mirror_color(&mask, &base, color))
+        }
+        Bake::MetallicRoughness { mask, channel, unmasked, roughness, metallic, cloth, curve, mirror } => {
             let mut mask = rgba8(cache, mask, permutation)?;
             if let Some([power, gain]) = curve.map(|c| c.map(f32::from_bits)) {
                 for texel in mask.data.chunks_exact_mut(4) {
@@ -886,7 +942,8 @@ fn bake_rgba(cache: &CacheFile, bake: Bake, permutation: u16) -> halo_map::Resul
                 }
             }
             let cloth = cloth.map(|(channel, roughness)| (channel as usize, f32::from_bits(roughness)));
-            Ok(metallic_roughness(&mask, channel as usize, f32::from_bits(unmasked), f32::from_bits(roughness), f32::from_bits(metallic), cloth))
+            let mirror = mirror.map(|(channel, roughness)| (channel as usize, f32::from_bits(roughness)));
+            Ok(metallic_roughness(&mask, channel as usize, f32::from_bits(unmasked), f32::from_bits(roughness), f32::from_bits(metallic), cloth, mirror))
         }
         Bake::EnvironmentSelfIllumination { base, map, colors } => {
             let map = rgba8(cache, map, permutation)?;

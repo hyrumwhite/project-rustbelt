@@ -584,6 +584,7 @@ frame's steps start: port/linux/game/delta_time.h):
 	throw@<tick>                   a grenade thrown (the left trigger held 3 ticks)
 	grenade@<tick>                 the other grenades taken (the black button held 3 ticks)
 	action@<from>:<to>             the action button held (X: entering a vehicle, picking up)
+	melee@<tick>                   a melee (the B button held 3 ticks)
 (<to> excluded). */
 #define TEST_MOVE_ITEMS 32
 enum
@@ -595,7 +596,8 @@ enum
 	_test_move_fire,
 	_test_move_throw,
 	_test_move_grenade,
-	_test_move_action
+	_test_move_action,
+	_test_move_melee
 };
 static struct
 {
@@ -648,6 +650,11 @@ static void test_move_parse(const char *text)
 		}
 		else if (sscanf(item, "action@%lf:%lf", &from, &to) == 2)
 			kind = _test_move_action;
+		else if (sscanf(item, "melee@%lf", &from) == 1)
+		{
+			kind = _test_move_melee;
+			to = from + 3;
+		}
 		else if (sscanf(item, "yaw@%lf:%lf=%lf,%lf,%lf", &from, &to, &a, &b, &pitch) >= 4)
 			kind = _test_move_yaw;
 		else if (sscanf(item, "%lf:%lf=%lf,%lf", &from, &to, &a, &b) == 4)
@@ -750,6 +757,9 @@ static void test_move_gamepad(XINPUT_GAMEPAD *pad)
 			break;
 		case _test_move_action:
 			pad->bAnalogButtons[XINPUT_GAMEPAD_X] = 255;
+			break;
+		case _test_move_melee:
+			pad->bAnalogButtons[XINPUT_GAMEPAD_B] = 255;
 			break;
 		}
 	}

@@ -1196,6 +1196,12 @@ void delta_time_trace_frame(
 			/* (its mouth's aperture as the datum stands: the sound manager's,
 			each frame, and the tick's decay) */
 			fprintf(delta_time_globals.trace, " m=%.4f", unit->unit.mouth_aperture);
+			/* (its seat's acceleration as shown, and as last wanted: the
+			seated sway, units.c's unit_seat_update) */
+			fprintf(delta_time_globals.trace, " sa=%.4f,%.4f,%.4f sd=%.4f,%.4f,%.4f",
+				unit->unit.seat_acceleration.i, unit->unit.seat_acceleration.j, unit->unit.seat_acceleration.k,
+				unit->unit.seat_desired_acceleration.i, unit->unit.seat_desired_acceleration.j,
+				unit->unit.seat_desired_acceleration.k);
 		}
 		delta_time_trace_nodes(&drawn[0], drawn, node_count);
 	}
@@ -1243,6 +1249,18 @@ void delta_time_trace_camera(
 		branch, position->x, position->y, position->z, forward->i, forward->j, forward->k);
 }
 
+/* the first-person weapon's tick state and its ahead copy's for the next fp
+line (first_person_weapons.c): state, animation, frame, interpolation frame
+and count, whether the ahead copy is this tick's, its state, animation and
+frame, the moving animation */
+static long delta_time_trace_first_person_values[10];
+
+void delta_time_trace_first_person_state(
+	long const values[10])
+{
+	memcpy(delta_time_trace_first_person_values, values, sizeof(delta_time_trace_first_person_values));
+}
+
 void delta_time_trace_first_person(
 	real_matrix4x3 const *node_matrices,
 	short node_count,
@@ -1258,8 +1276,13 @@ void delta_time_trace_first_person(
 	if (!read || !delta_time_trace_enabled())
 		return;
 	matrix4x3_from_point_and_vectors(&camera, camera_position, camera_forward, camera_up);
-	fprintf(delta_time_globals.trace, "  fp frame=%ld tick=%ld phase=%.6f", delta_time_trace_frame_index, game_time_get(),
-		render_interpolation_fraction());
+	{
+		long const *v = delta_time_trace_first_person_values;
+
+		fprintf(delta_time_globals.trace, "  fp frame=%ld tick=%ld phase=%.6f st=%ld:%ld:%ld ip=%ld:%ld ah=%ld:%ld:%ld:%ld mv=%ld",
+			delta_time_trace_frame_index, game_time_get(), render_interpolation_fraction(),
+			v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9]);
+	}
 	delta_time_trace_nodes(&camera, node_matrices, node_count);
 	fflush(delta_time_globals.trace);
 }

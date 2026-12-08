@@ -219,7 +219,7 @@ also compared with the old path's, which must match exactly.
 | `bipeds`: other bipeds on foot (AI, bodies): since 4 December the tick kept whole (state noted at its end, put back at the next start), the steps between drawn, a drawn-only correction spreading the difference | continuous in pose, 30 Hz in state | 2 | the same |
 | `devices`: machines' positions, lift riders (the tick's note keyed by object and tick, put back before the tick's scripts, taken at its end; group values put back after each step; the ahead copy at the next tick's position) | continuous | 2 | the same |
 | `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase) | continuous in pose, 30 Hz in physics | 2 | the same |
-| `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick; since 6 December a speaking unit's mouth drawn a tick behind (`HALO_DELTA_TIME_MOUTH_BLEND=0` the old) and an AI turning on the spot turned in its ahead pose (`HALO_DELTA_TIME_TURN_AHEAD=0` the old) | continuous in pose | 3 | the same |
+| `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick; since 6 December a speaking unit's mouth drawn a tick behind (`HALO_DELTA_TIME_MOUTH_BLEND=0` the old) and an AI turning on the spot turned in its ahead pose (`HALO_DELTA_TIME_TURN_AHEAD=0` the old); since 7 December a shotgun's next shell in the first-person ahead copy (`HALO_DELTA_TIME_SHELL_AHEAD=0` the old) and a first-person state the ahead copy did not foresee eased in from the pose drawn (`HALO_DELTA_TIME_FP_CORRECTION=0` the old) | continuous in pose | 3 | the same |
 | `aim`: the local player's aim and look in the drawn pose from the frame's input | drawn only | 4 | the same |
 | `functions`: object function values, change colours, wheels and suspension as drawn | drawn only | 4 | the same |
 | `lights`: the lights the viewer is sent, from the drawn values; fades by the phase | drawn only | 4 | the same |
@@ -1078,3 +1078,176 @@ touched, `HALO_SIM_VERSION` unchanged), the viewer, play.
 Trace additions: `HALO_DELTA_TIME_TRACE_AXES=1`, `m=` on unit pose lines,
 `HALO_DELTA_TIME_TRACE_POSES_FROM` and `_POSES_DEF`; `HALO_SIM_SEQUENCE`
 takes `<tick>:skip` (the cinematic skipped).
+
+### The sixth session's reports: the shotgun reload and the Warthog's start (7 December 2026)
+
+The user, at about 115 to 130 game frames a second at 2560x1440 (the captures'
+notes say 81 frames a second on c40 and about 60 on b40): "The shotgun reload
+animation is jumpy" (c40, ticks 39588 to 39601), and "The warthog jumps a
+frame or two when you first start moving forward or backward" (b40, three
+starts, a gunner and a passenger aboard).
+
+**The shotgun: reproduced, a delta fault, fixed.** `scripts/delta/shotgun.sh`
+(bloodgulch, the shotgun given at 30, four shots, a reload of three shells, a
+one-shell reload, a melee and a grenade) with the first-person weapon traced a
+frame; `fp` lines now carry the tick's state, animation and frame, the
+interpolation, and the ahead copy's guess. `scripts/delta/fpstates.py`
+measures each crossing frame's move against its neighbours' and, per change of
+state, the peak: the largest node move a frame from the crossing through the
+tick after it, against the mean move a frame over the tick before
+(thousandths of a unit, in the camera's frame).
+
+A shotgun reloads one shell at a time. Each shell after the first is started
+by the weapon's message (weapons.c's `weapon_magazine_start_reload` sends
+`_first_person_weapon_message_reload_while_*`) on the tick the last shell's
+animation ends; the first-person weapon's own update alone goes to idle there
+(first_person_weapons.c's `first_person_weapon_next_state`, a shell type of
+NONE). The ahead copy (`first_person_weapon_ahead_pose`) runs the update, not
+the messages, so for the last tick of every shell it drew the weapon towards
+idle (about 12 thousandths a frame against 1 while a shell is steady), and the
+next tick's pose, the shell restarting, was drawn at once: 46 to 49 in one
+frame. The reload's start has a smaller form of it: the first shell's message
+comes before the enter animation ends, and the frames had gone on towards the
+enter's next frame (28 to 30 in one frame).
+
+Two changes, both drawing only:
+
+1. **The next shell in the ahead copy** (`HALO_DELTA_TIME_SHELL_AHEAD=0` the
+   old). After its update, the ahead copy of a shotgun leaving a shell of type
+   NONE for idle starts the next shell as the message will after the tick's
+   update (`reload_while_empty`, frame 0, the interpolation from the tick's
+   pose). The last shell is `reload_while_full` when rounds are loaded, the
+   same animation; the guess check below then finds the state differs and
+   changes nothing visible.
+2. **A state the ahead copy did not foresee eases in from the pose drawn**
+   (`HALO_DELTA_TIME_FP_CORRECTION=0` the old). When the tick's state,
+   animation or frame is not the one the last ahead copy guessed, and the
+   tick started an interpolation (the game eases the state in itself), the
+   frames of that tick go from the pose last drawn to the new ahead pose by
+   the phase rather than from the tick's pose, so the difference is spread
+   over the tick as the old blend spread every change. Left out: a melee's
+   start and a ready (the game snaps to them, no interpolation; the old path
+   snaps too), and shots (the kick stays on its tick with its flash and
+   projectile, as decided on 2 December). Only when the last frame was drawn
+   between ticks with this weapon: a run stepped a whole tick at a time draws
+   none, so it is the old game's there.
+
+Shotgun, peak (thousandths, the tick before in brackets):
+
+| Arm | Reload's start (enter to the first shell) | Second shell | Last shell |
+|---|---|---|---|
+| Old drawing (`SYSTEMS=none`), 144 | 6.3 (1.1) | 6.2 (1.0) | 6.2 (1.0) |
+| 144, before | 30.4 (1.0) | 46.4 (11.6) | 48.5 (9.9) |
+| 144, now | 9.5 (1.0) | 6.2 (5.9) | 4.8 (5.1) |
+| 120, before | 28.0 (1.2) | 44.3 (11.3) | 44.3 (11.3) |
+| 120, now | 11.5 (1.2) | 7.4 (5.9) | 6.4 (5.9) |
+| Clock capped at 125, before | 29.0 (1.2) | 50.2 (12.6) | 52.2 (13.1) |
+| Clock capped at 125, now | 11.1 (1.2) | 6.0 (6.4) | 5.2 (6.6) |
+
+"Before" is the same build with both switches at 0, its `fp` lines identical
+to the build before the change. Now the tick before a shell moves as the old
+drawing's tick does (about 6 a frame, the drawn pose current rather than a
+tick behind) and the shell starts with no step. The reload's start keeps a
+spread correction (9.5 to 11.5 over the tick against 30 in one frame): the
+first shell's message comes before the enter animation's end, which no guess
+foresees. The reload's exit, the one-shell reload, the shots, the melee and the
+grenade are unchanged (the melee's start is a snap of 0.40 in one frame on the
+old drawing too).
+
+Other weapons, the same scenario (`WEAPON=...`), at 144, crossing frames with a
+peak over 3 thousandths:
+
+| Weapon | Before | Now |
+|---|---|---|
+| Pistol (magazine) | shots 5.6 spread; melee 0.23 snap | the same |
+| Assault rifle | melee 0.15 snap | the same |
+| Sniper rifle | shots 32.8 in one frame; reload's start after a shot 6.5; melee 0.35 snap | shots the same (left on the tick); reload's start 3.0 |
+| Rocket launcher | reload's start after a shot 18.3; grenade throw out of a melee 6.5 | both under 3.2 |
+| Needler | shots 24 to 27 in one frame; melee 0.36 snap | the same (shots left on the tick) |
+| Plasma rifle, plasma pistol | shots 3.2; melee 0.15, 0.17 snap | the same |
+
+Only the shotgun's shells were large among reloads. The sniper rifle's and the
+needler's shots step 25 to 33 in one frame at the tick, which is the 30 Hz
+game's own one-tick move (a correction tried for them spread it to 9 to 11
+over the tick, and was left out as it puts the kick behind the shot); not
+reported. Ready, melee and throw animations were run for every weapon above:
+none changed.
+
+**The Warthog: reproduced, the riders, not fixed.** `scripts/delta/hogstart.sh`
+starts a driven Warthog from rest forward, in reverse and forward again;
+`MAP=b30` uses b30's `jeep` at `beach_lz_banshee_flag` with two of
+`beach_lz_marine` seated by `vehicle_load_magic` (the user's case: gunner and
+passenger). `scripts/delta/hogstart.py` measures, per drawn frame and by game
+time, how far each frame's move is off its neighbours' velocities, for the
+vehicle, the camera, the camera in the vehicle's frame, and each rider's root
+in the vehicle's frame.
+
+Jump in thousandths of a unit, the largest in each start's window (start - 5
+to start + 20 ticks), steady driving's 99th percentile first:
+
+| Run (144) | Series | Steady p99 | Start 1 (forward) | Start 2 (reverse) | Start 3 (forward) |
+|---|---|---|---|---|---|
+| bloodgulch, delta | vehicle / camera / camera in vehicle | 0.29 / 1.50 / 1.50 | 0.16 / 0.17 / 0.14 | 0.16 / 0.18 / 0.09 | 0.17 / 0.17 / 0.11 |
+| bloodgulch, delta | the driver (the player) in vehicle | 1.54 | 1.05 | 1.50 | 0.31 |
+| bloodgulch, old drawing | the driver in vehicle | 0.14 | 0.09 | 0.13 | 0.03 |
+| b30, old drawing | vehicle / camera / camera in vehicle | 0.38 / 0.41 / 0.84 | 0.20 / 0.22 / 0.40 | 0.12 / 0.13 / 0.92 | 0.20 / 0.18 / 0.08 |
+| b30, old drawing | driver / marine / marine in vehicle | 0.95 / 1.56 / 1.79 | 1.48 / 3.78 / 4.74 | 0.59 / 0.97 / 1.09 | 0.09 / 0.53 / 0.39 |
+| b30, delta | vehicle / camera / camera in vehicle | 0.37 / 0.40 / 0.83 | 0.25 / 0.26 / 0.48 | 0.21 / 0.20 / 0.72 | 0.21 / 0.19 / 0.09 |
+| b30, delta | driver / marine / marine in vehicle | 8.77 / 15.34 / 18.83 | 48.3 / 95.6 / 70.2 | 14.1 / 9.6 / 13.5 | 14.0 / 6.1 / 4.2 |
+
+What was measured:
+
+- **The vehicle and the camera do not jump** at any start, on bloodgulch or
+  b30, at 144 (0.2 to 0.3 thousandths, steady driving 0.3 to 0.4); the chase
+  camera relative to the vehicle neither (0.5 to 0.9). At fixed 60 on
+  bloodgulch the camera alone stepped once after the first start (36.7 in a
+  frame at tick 134), the observer's own (camera only, the vehicle smooth; in
+  fixed-rate runs the observer goes by the wall clock), not seen at 144.
+- **The riders jump against the vehicle**: the player's own cyborg and both
+  marines, 48 to 96 thousandths in a frame at the first start in delta mode
+  against 1.5 to 4.7 on the old drawing (`SYSTEMS=none`), and 9 to 19 at the
+  99th percentile of steady driving against 1 to 2.
+- **Bisect:** without `vehicles` the riders are near the old drawing (1.6 to
+  8.7 at the start, steady 1.4 to 2.8); without `functions`, `aim` or
+  `animation`, or with `HALO_DELTA_TIME_STILL_STEPPED=0` and
+  `HALO_DELTA_TIME_WOKEN_PART=1`, as before (35 to 96).
+- **The riders' tick state loses whole ticks.** With the vehicles system on,
+  at some ticks while the Warthog accelerates, every unit seated in it skips
+  its update: the seated animation's frame and the seat's sway
+  (`seat_acceleration`, `seat_desired_acceleration`, now traced as `sa=` and
+  `sd=`) stay as the tick before. On the b30 run: ticks 1404, 1416, 1417,
+  1491, 1524, 1528 and 1549, the same ticks for all three riders; none on the
+  old drawing's run. The tick after, the seat measures two ticks of the
+  vehicle's motion in one (units.c's `unit_seat_update`: the seat's velocity
+  from the vehicle's origin a tick apart), the wanted sway spikes to its
+  limits (0.93 against 0.56, then 0.35; 1.0 and 0.0 at 1418 and 1419) and the
+  seated body lurches and swings back. The vehicle itself updates on every
+  one of those ticks (its velocity changes each tick).
+
+Inferred, not verified: seated units are children of the vehicle and are
+updated only by its update's walk over its children (objects.c's
+`object_update`), which stops at the first child carrying
+`_object_header_do_not_update_bit` and skips the children after it; the
+skipped ticks look like that walk being cut, and the only place the bit is set
+is attaching a child (objects.c's `object_attach_to_node`). Which child is
+attached on those ticks with the vehicles system on, and why, was not found
+(a trace of every object type on those ticks is the next step). No change made
+for the Warthog.
+
+**Checks.**
+
+| Check | Result |
+|---|---|
+| shotgun.sh, fixed 30 against the old path, tick state | 600 ticks identical |
+| shotgun.sh, fixed 30 with and without both switches, drawn `fp` nodes | identical (only the trace's `ah=` guess field differs at the two shell ends) |
+| shotgun.sh at 144, tick state with and without both switches | 560 ticks identical (drawing only) |
+| shotgun.sh at 144 with both switches at 0 against the build before | `fp` lines identical |
+| vehicle.sh, fixed 30 against the old path | 900 ticks identical |
+| b30 flee (ai.sh, POSES=1) at 144 with and without both switches | 1100 ticks identical; `pops.py` output identical |
+
+Not run: check mode and Rust alone (nothing simulated changed and no Rust was
+touched: the first-person weapon's pose is the interface's; `HALO_SIM_VERSION`
+unchanged), the viewer, play; the reload of the user's own spot on c40.
+
+Trace additions: `fp` lines' `st=`, `ip=`, `ah=`, `mv=`; unit `pose` lines'
+`sa=`, `sd=`; `HALO_TEST_INPUT=move:` takes `melee@<tick>`.

@@ -214,6 +214,21 @@ run's trace small. `HALO_SIM_SEQUENCE` takes `<tick>:skip` (halo_sim.c: the cine
 as the accept button does, when the script allows it). "Old drawing" is delta mode with `SYSTEMS=none` (everything blended a tick
 behind, as the old path draws; the old path writes no `pose` lines).
 
+The sixth session's reports of 7 December 2026 (the shotgun reload; the Warthog's start):
+
+    scripts/delta/shotgun.sh <rate> <label>   # bloodgulch: WEAPON (the shotgun) given at 30; four shots (60-150), a reload (200: enter, three shells, exit), a shot (330), a one-shell reload (360), a melee (450), a grenade (500), to 560; the first-person weapon traced a frame (HALO_DELTA_TIME_TRACE_FP=1); INPUT replaces the input
+    python scripts/delta/fpstates.py <trace> [--from T --to T] [--events] [--worst N]  # the first-person weapon's crossing frames by state and by change of state: the excess of the crossing frame's move over its neighbours', whether the ahead copy guessed the new state; --events: each change with its peak (largest move a frame through the tick after it) against the tick before
+    scripts/delta/hogstart.sh <rate> <label>  # a Warthog the player drives started from rest, forward and in reverse; MAP=bloodgulch (no riders, starts 130,300,460) or MAP=b30 (b30's jeep at beach_lz_banshee_flag with two marines seated by vehicle_load_magic, starts 1400,1560,1720); poses of bipeds and vehicles and the camera traced a frame
+    python scripts/delta/hogstart.py <trace> [--index <hex>] [--starts a,b,c] [--window -5,20] [--frames]  # the jump (a frame's move off its neighbours' velocities, by game time) of the vehicle, the camera, the camera in the vehicle's frame and each rider in the vehicle's frame, per start window against steady driving
+
+`fp` lines now carry `st=` (the tick's state:animation:frame), `ip=` (its interpolation
+frame:count), `ah=` (the ahead copy's valid:state:animation:frame) and `mv=` (the moving
+animation); unit `pose` lines carry `sa=` and `sd=` (the seat's acceleration as shown and as last
+wanted: the seated sway, units.c's unit_seat_update). `HALO_TEST_INPUT=move:` takes
+`melee@<tick>` (B held 3 ticks). Weapon tags for `WEAPON` with spaces are passed whole, as
+`WEAPON='weapons\sniper rifle\sniper rifle'`. b30 runs part run to run (object indices differ),
+so hogstart.py picks the vehicle the player's cyborg sits in.
+
 `lift.sh` takes `BSP` (default 11): b40's shaft lift of the playtest is `BSP=4 TICKS=1700
 TELEPORT=22.7,-103.88,49,180 LIFT_COMMAND="(device_group_set lift_a_position 1)"` (b40_lift4800,
 its platform the root node, 34 units down).

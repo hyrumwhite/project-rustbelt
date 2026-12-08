@@ -370,6 +370,32 @@ static void first_person_weapon_ahead_pose_end(
 out ahead on a copy (first_person_weapon_ahead_pose): its sounds and texture
 predictions left out */
 static boolean first_person_weapon_working_ahead= FALSE;
+
+/* A shotgun's shells in the ahead copy (the sixth session's shotgun reload, 7
+December 2026). Each shell of a shotgun's reload past the first is started by
+the weapon's message (first_person_weapon_message) on the tick its last
+shell's animation ends, a shell type of NONE saying more are to come; the
+weapon's update alone would go to idle there (first_person_weapon_next_state),
+and the ahead copy, which sends no messages, drew the weapon towards idle for
+a tick and went back (about 55 thousandths of a unit over the tick, then a
+jump of 46 at 144). The ahead copy now starts the next shell after its update
+as the message will after the tick's (first_person_weapon_ahead_pose; the
+state reload_while_empty, as the message sets for a shell of type NONE; the last shell is reload_while_full when rounds are loaded, the
+same animation, which the guess check of first_person_weapon_ahead_pose then
+finds harmlessly). The tick's own update is unchanged.
+HALO_DELTA_TIME_SHELL_AHEAD=0 is the old (idle guessed). */
+static boolean first_person_weapon_shell_ahead_enabled(void)
+{
+	static int enabled= -1;
+
+	if (enabled<0)
+	{
+		char const *text= getenv("HALO_DELTA_TIME_SHELL_AHEAD");
+
+		enabled= !(text && strcmp(text, "0")==0);
+	}
+	return enabled!=0;
+}
 static boolean first_person_weapon_animation_fits(
 	struct animation_graph const *animation_graph,
 	struct animation const *animation);
@@ -1479,6 +1505,7 @@ static short first_person_weapon_blended_player= NONE;
 int game_time_system_continuous(short system);
 void delta_time_trace_first_person(struct real_matrix4x3 const *node_matrices, short node_count,
 	real_point3d const *camera_position, real_vector3d const *camera_forward, real_vector3d const *camera_up);
+void delta_time_trace_first_person_state(long const values[10]);
 real render_interpolation_fraction(void);
 void pal_tags_first_person_hold(int hold);
 #define FIRST_PERSON_WEAPON_ANIMATION_SYSTEM 6 /* delta_time.h's _game_time_system_animation */
@@ -1488,6 +1515,47 @@ turning sway's, first_person_weapon_build_node_matrices): the turn the tick
 just took is from there to the last facing (delta time's aim system) */
 static real_euler_angles2d first_person_weapon_tick_turn_from[MAXIMUM_LOCAL_PLAYERS];
 
+/* A state the ahead copy did not foresee (the sixth session's shotgun
+reload, 7 December 2026). The ahead copy knows what the weapon's own update
+does, not the messages the next tick sends it (a shot, a reload's start, each
+shell of a shotgun's reload): the frames between ticks drew towards its guess
+and the next tick's pose was drawn at once, a step back or aside in one frame.
+A shotgun's shells were the worst: each starts as the last one's animation
+ends, which the ahead copy took for the reload's end and drew towards idle
+(22 to 41 thousandths of a unit in one frame at 144, other crossings 0.2).
+When the tick's state, animation or frame is not the one the last ahead copy
+guessed, the frames of this tick go from the pose last drawn to the new ahead
+pose by the phase (rather than from the tick's), so the difference is spread
+over the tick as the old blend spread every change. Only for a state the game
+eases in itself (an interpolation the tick started: a melee's start, which the
+game snaps to, stays a snap, as on the old path, even while an earlier
+interpolation runs on), not a shot's (its kick stays on its tick with its
+flash and projectile, as decided on 2 December: a sniper rifle's and a
+needler's first frame 33 and 26 thousandths in one frame, as the 30 Hz game
+moves it in one tick), and only when the last frame
+was drawn between ticks (a phase above 0) with this weapon: a run stepped a
+whole tick at a time draws none, so it is the old game's there. Drawing only.
+HALO_DELTA_TIME_FP_CORRECTION=0 is the old (the tick's pose at once). */
+static real_orientation first_person_weapon_drawn_orientations[MAXIMUM_LOCAL_PLAYERS][MAXIMUM_NODES_PER_ANIMATION];
+static long first_person_weapon_drawn_ticks[MAXIMUM_LOCAL_PLAYERS]= { NONE, NONE, NONE, NONE };
+static long first_person_weapon_drawn_weapons[MAXIMUM_LOCAL_PLAYERS]= { NONE, NONE, NONE, NONE };
+/* (the tick whose frames start from the pose drawn, and that pose) */
+static real_orientation first_person_weapon_correction_orientations[MAXIMUM_LOCAL_PLAYERS][MAXIMUM_NODES_PER_ANIMATION];
+static long first_person_weapon_correction_ticks[MAXIMUM_LOCAL_PLAYERS]= { NONE, NONE, NONE, NONE };
+
+static boolean first_person_weapon_correction_enabled(void)
+{
+	static int enabled= -1;
+
+	if (enabled<0)
+	{
+		char const *text= getenv("HALO_DELTA_TIME_FP_CORRECTION");
+
+		enabled= !(text && strcmp(text, "0")==0);
+	}
+	return enabled!=0;
+}
+
 static void first_person_weapon_ahead_pose(
 	short local_player_index)
 {
@@ -1496,16 +1564,40 @@ static void first_person_weapon_ahead_pose(
 	static real_orientation ahead_orientations[MAXIMUM_NODES_PER_ANIMATION];
 	real fraction;
 	short node_index;
+	boolean correcting;
 
 	if (!game_time_system_continuous(FIRST_PERSON_WEAPON_ANIMATION_SYSTEM) ||
 		!halo_interpolation_enabled())
 	{
+		first_person_weapon_drawn_ticks[local_player_index]= NONE;
 		return;
 	}
 	if (first_person_weapon_ahead_ticks[local_player_index]!=game_time_get())
 	{
 		unsigned long local_seed= *get_global_local_random_seed_address();
+		struct first_person_weapon const *guess= &first_person_weapon_ahead_states[local_player_index];
 
+		/* (the last ahead copy's guess against the tick it was for) */
+		if (first_person_weapon_correction_enabled() &&
+			first_person_weapon_ahead_ticks[local_player_index]!=NONE &&
+			first_person_weapon_ahead_ticks[local_player_index]+1==game_time_get() &&
+			first_person_weapon_drawn_ticks[local_player_index]+1==game_time_get() &&
+			first_person_weapon_drawn_weapons[local_player_index]==first_person_weapon->weapon_index &&
+			guess->weapon_index==first_person_weapon->weapon_index &&
+			first_person_weapon->interpolation_frame_count>0 && first_person_weapon->interpolation_frame_index==0 &&
+			first_person_weapon->state!=_first_person_weapon_state_primary_fire &&
+			first_person_weapon->state!=_first_person_weapon_state_secondary_fire &&
+			first_person_weapon->state!=_first_person_weapon_state_primary_misfire &&
+			first_person_weapon->state!=_first_person_weapon_state_secondary_misfire &&
+			(guess->state!=first_person_weapon->state ||
+				guess->state_animation.index!=first_person_weapon->state_animation.index ||
+				guess->state_animation.frame_index!=first_person_weapon->state_animation.frame_index))
+		{
+			memcpy(first_person_weapon_correction_orientations[local_player_index],
+				first_person_weapon_drawn_orientations[local_player_index],
+				sizeof(first_person_weapon_correction_orientations[local_player_index]));
+			first_person_weapon_correction_ticks[local_player_index]= game_time_get();
+		}
 		saved= *first_person_weapon;
 		/* (delta time's aim system: the next tick's turning sway from the
 		turn the tick just took, as the turn goes on at its rate; the frame
@@ -1519,6 +1611,19 @@ static void first_person_weapon_ahead_pose(
 		pal_tags_first_person_hold(TRUE);
 		first_person_weapon_working_ahead= TRUE;
 		first_person_weapon_update(local_player_index);
+		/* (a shotgun's next shell, as the weapon's message will start it after
+		the update: first_person_weapon_shell_ahead_enabled) */
+		if (first_person_weapon_shell_ahead_enabled() &&
+			(saved.state==_first_person_weapon_state_reload_while_empty ||
+				saved.state==_first_person_weapon_state_reload_while_full) &&
+			saved.shotgun_reload_type==NONE &&
+			first_person_weapon->state==_first_person_weapon_state_idle &&
+			first_person_weapon->weapon_index!=NONE &&
+			weapon_definition_get(weapon_get(first_person_weapon->weapon_index)->definition_index)->weapon.weapon_type==
+				_weapon_type_shotgun)
+		{
+			first_person_weapon_set_state(local_player_index, _first_person_weapon_state_reload_while_empty, TRUE);
+		}
 		first_person_weapon_working_ahead= FALSE;
 		pal_tags_first_person_hold(FALSE);
 		first_person_weapon_ahead_states[local_player_index]= *first_person_weapon;
@@ -1530,11 +1635,18 @@ static void first_person_weapon_ahead_pose(
 	if (first_person_weapon_ahead_states[local_player_index].weapon_index!=first_person_weapon->weapon_index ||
 		first_person_weapon_ahead_states[local_player_index].unit_index!=first_person_weapon->unit_index)
 	{
+		first_person_weapon_drawn_ticks[local_player_index]= NONE;
 		return;
 	}
+	correcting= first_person_weapon_correction_ticks[local_player_index]==game_time_get();
 	fraction= render_interpolation_fraction();
-	if (!(fraction>0.0f))
+	if (!(fraction>0.0f) && !correcting)
+	{
+		first_person_weapon_drawn_ticks[local_player_index]= NONE;
 		return;
+	}
+	if (!(fraction>0.0f))
+		fraction= 0.0f;
 	saved= *first_person_weapon;
 	*first_person_weapon= first_person_weapon_ahead_states[local_player_index];
 	first_person_weapon_build_orientations(local_player_index);
@@ -1543,6 +1655,12 @@ static void first_person_weapon_ahead_pose(
 	memcpy(first_person_weapon_tick_orientations, first_person_weapon->node_orientations,
 		sizeof(first_person_weapon_tick_orientations));
 	first_person_weapon_blended_player= local_player_index;
+	/* (a state not foreseen: from the pose last drawn, above) */
+	if (correcting)
+	{
+		memcpy(first_person_weapon->node_orientations, first_person_weapon_correction_orientations[local_player_index],
+			sizeof(first_person_weapon->node_orientations));
+	}
 	for (node_index= 0; node_index<MAXIMUM_NODES_PER_ANIMATION; node_index++)
 	{
 		orientations_interpolate(
@@ -1551,6 +1669,11 @@ static void first_person_weapon_ahead_pose(
 			fraction,
 			&first_person_weapon->node_orientations[node_index]);
 	}
+	/* (the pose drawn, for a state the next tick's ahead copy did not foresee) */
+	memcpy(first_person_weapon_drawn_orientations[local_player_index], first_person_weapon->node_orientations,
+		sizeof(first_person_weapon_drawn_orientations[local_player_index]));
+	first_person_weapon_drawn_ticks[local_player_index]= game_time_get();
+	first_person_weapon_drawn_weapons[local_player_index]= first_person_weapon->weapon_index;
 
 	return;
 }
@@ -1636,7 +1759,24 @@ static void first_person_weapon_build_node_matrices(
 			first_person_weapon->node_matrices,
 			(short)MIN(animation_graph->nodes.count, MAXIMUM_NODES_PER_ANIMATION),
 			&render.camera);
-		/* port: (the delta time trace's drawn first-person pose, delta_time.c) */
+		/* port: (the delta time trace's drawn first-person pose, delta_time.c,
+		with the tick's state and the ahead copy's) */
+		{
+			struct first_person_weapon const *ahead= &first_person_weapon_ahead_states[local_player_index];
+			long values[10];
+
+			values[0]= first_person_weapon->state;
+			values[1]= first_person_weapon->state_animation.index;
+			values[2]= first_person_weapon->state_animation.frame_index;
+			values[3]= first_person_weapon->interpolation_frame_index;
+			values[4]= first_person_weapon->interpolation_frame_count;
+			values[5]= first_person_weapon_ahead_ticks[local_player_index]==game_time_get();
+			values[6]= ahead->state;
+			values[7]= ahead->state_animation.index;
+			values[8]= ahead->state_animation.frame_index;
+			values[9]= first_person_weapon->moving_animation.index;
+			delta_time_trace_first_person_state(values);
+		}
 		delta_time_trace_first_person(first_person_weapon->node_matrices,
 			(short)MIN(animation_graph->nodes.count, MAXIMUM_NODES_PER_ANIMATION),
 			&render.camera.position, &render.camera.forward, &render.camera.up);

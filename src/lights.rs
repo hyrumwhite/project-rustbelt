@@ -919,13 +919,31 @@ impl TestLightBlink {
 /// (metres), raised by the given height (metres, the world's up). Set for a
 /// run, or added to, with [`static_light`]'s `HALO_RT_STATIC_LIGHTS`;
 /// `HALO_RT_STATIC_LIGHTS=0` none (the old).
-const STATIC_OBJECT_LIGHTS: [(&str, StaticLight); 1] = [
+const STATIC_OBJECT_LIGHTS: [(&str, StaticLight); 3] = [
     // (the Covenant torches standing in b40's and c40's snow, a teal flame
     // on a pole, its light a point at the flame reaching 1 world unit; play
     // feedback of 23 November 2026, c40: "these kinds of lights don't
     // actually seem to cast light, can we update them to do so?")
     ("levels\\b40\\scenery\\b40_ctorch\\ctorch", StaticLight { share: STATIC_TORCH_SHARE, source_radius: 0.1, raise: 0.0 }),
+    // (the landing beacons, a small lamp on a post, pulsing once a second
+    // by the object's function A: red in c10's swamp, b40 and c40, blue on
+    // a30's beach; reaching half a world unit; play feedback of 7 December
+    // 2026, c10: "Can we make this light emit actual light into the
+    // scene", see static_light_functions)
+    ("scenery\\landing beacon\\landing beacon", StaticLight { share: STATIC_BEACON_SHARE, source_radius: STATIC_BEACON_SOURCE, raise: STATIC_BEACON_RAISE }),
+    ("scenery\\blue landing beacon\\blue landing beacon", StaticLight { share: STATIC_BEACON_SHARE, source_radius: STATIC_BEACON_SOURCE, raise: STATIC_BEACON_RAISE }),
 ];
+/// The landing beacons' share, source sphere (metres) and raise (metres;
+/// see [`STATIC_OBJECT_LIGHTS`]). The share from the user's camera in c10's
+/// swamp (level viewer, 8 December 2026): at 0.1 the pool at the pulse's
+/// height was a floodlit red disc some 4 m across, eight times the ground's
+/// own light; at 0.06 it reads as the lamp's glow on the mud, and c40's
+/// beacons in the snow stay small pink pools. Raised 0.3 m, over the
+/// beacon's dome: at its marker, inside the dome and the pot, the light
+/// came out through the gaps alone, two lopsided pools beside it.
+const STATIC_BEACON_SHARE: f32 = 0.06;
+const STATIC_BEACON_SOURCE: f32 = 0.05;
+const STATIC_BEACON_RAISE: f32 = 0.3;
 /// The torch's share (see [`STATIC_OBJECT_LIGHTS`]): chosen from a series
 /// at the user's camera (c40 at night, exposure EV 9.7; 0.5, 0.1, 0.05, 0.02,
 /// 0.01): at 0.1 and up the cup glared white and the snow round the next
@@ -1037,12 +1055,107 @@ struct StaticLightDef {
     local: halo_map::model::Matrix4x3,
     /// The marker in the object's space at rest (the node's rest pose).
     rest: halo_map::model::Matrix4x3,
-    color: [f32; 3],
+    /// The tag's colour bounds (argb), their interpolation flags, its
+    /// radius and its radius modifiers' bounds.
+    lower: [f32; 4],
+    upper: [f32; 4],
+    interpolation: u32,
     radius: f32,
+    modifiers: [f32; 2],
+    /// The object function that scales it (A-D) and the change colour
+    /// that tints it, from the attachment (none: full and white).
+    function: Option<usize>,
+    change_color: Option<usize>,
     cutoff: f32,
     falloff: f32,
     flags: u32,
     treatment: StaticLight,
+}
+
+impl StaticLightDef {
+    /// Its colour and reach at a function value and a change colour
+    /// (`object_lights.c`'s: the colour between the tag's bounds by the
+    /// value, `rgb_colors_interpolate_and_scale`, the reach its radius times
+    /// its modifiers' bounds between by the value), by
+    /// [`static_light_functions`]' setting: followed, the old (the upper
+    /// colour and the upper modifier, as for no function), or a fixed value.
+    fn reading(&self, setting: StaticLightFunctions, value: f32, change_color: [f32; 3]) -> ([f32; 3], f32) {
+        let old_modifier = if self.modifiers[1] > 0.0 { self.modifiers[1] } else { 1.0 };
+        let value = match (setting, self.function) {
+            // (the old, and a light no function scales as the old read it:
+            // the torches as they were)
+            (StaticLightFunctions::Old, _) | (_, None) => return ([self.upper[1], self.upper[2], self.upper[3]], self.radius * old_modifier),
+            (StaticLightFunctions::Follow, Some(_)) => value.clamp(0.0, 1.0),
+            (StaticLightFunctions::Fixed(fixed), Some(_)) => fixed,
+        };
+        let change_color = if self.change_color.is_some() { change_color } else { [1.0; 3] };
+        let mut color = [0.0; 3];
+        halo_map::object_functions::rgb_colors_interpolate(
+            &mut color,
+            self.interpolation,
+            [self.lower[1], self.lower[2], self.lower[3]],
+            [self.upper[1], self.upper[2], self.upper[3]],
+            value,
+        );
+        if self.lower[0] > 0.0001 || self.upper[0] > 0.0001 {
+            let alpha = (1.0 - value) * self.lower[0] + value * self.upper[0];
+            for (c, scale) in color.iter_mut().zip(change_color) {
+                *c = alpha * *c + (1.0 - alpha) * scale;
+            }
+        } else {
+            for (c, scale) in color.iter_mut().zip(change_color) {
+                *c *= scale;
+            }
+        }
+        // (a tag whose modifiers are both none at its radius, as the old)
+        let modifier = if self.modifiers == [0.0; 2] { 1.0 } else { self.modifiers[0] * (1.0 - value) + self.modifiers[1] * value };
+        (color.map(|c| c.clamp(0.0, 1.0)), self.radius * modifier)
+    }
+}
+
+/// How a static light takes the object function its attachment names
+/// ([`static_light_functions`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StaticLightFunctions {
+    /// The function's value as the game has it (the level viewer's own).
+    Follow,
+    /// None: the upper colour and modifier, as before.
+    Old,
+    /// A fixed value for each light a function scales.
+    Fixed(f32),
+}
+
+/// `HALO_RT_STATIC_LIGHT_FUNCTIONS`'s setting from its text: unset or `1`
+/// followed, `0` the old, `fixed=<value 0..1>` fixed (anything else
+/// followed, with a warning).
+fn parse_static_light_functions(text: Option<&str>) -> StaticLightFunctions {
+    let Some(text) = text.map(str::trim) else { return StaticLightFunctions::Follow };
+    match text {
+        "1" => StaticLightFunctions::Follow,
+        "0" => StaticLightFunctions::Old,
+        _ => match text.strip_prefix("fixed=").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()) {
+            Some(value) => StaticLightFunctions::Fixed(value.clamp(0.0, 1.0)),
+            None => {
+                warn!("HALO_RT_STATIC_LIGHT_FUNCTIONS: {text:?} is not 0, 1 or fixed=<value>; followed");
+                StaticLightFunctions::Follow
+            }
+        },
+    }
+}
+
+/// Whether a static light follows the object function its attachment
+/// names, as the game's attached lights do: the landing beacons (c10, b40,
+/// c40's red, a30's blue) pulse once a second, their light the lower colour
+/// at the function's 0 and none at its 1; play feedback of 7 December 2026,
+/// c10's swamp: "Can we make this light emit actual light into the scene".
+/// The old table read the upper colour alone (the beacons' is black: they
+/// lit nothing). `HALO_RT_STATIC_LIGHT_FUNCTIONS=0` the old, `=fixed=<v>` a
+/// fixed value for each such light (the torches have no function and are
+/// the same either way). Read once.
+fn static_light_functions() -> StaticLightFunctions {
+    static SETTING: std::sync::LazyLock<StaticLightFunctions> =
+        std::sync::LazyLock::new(|| parse_static_light_functions(std::env::var("HALO_RT_STATIC_LIGHT_FUNCTIONS").ok().as_deref()));
+    *SETTING
 }
 
 /// Each object definition's static lights in a map (by the definition's
@@ -1051,7 +1164,9 @@ struct StaticLightDef {
 /// those itself), at the attachment's marker (its first instance; the
 /// object's origin if the model has no such marker), coloured by the tag's
 /// upper colour (the game's colour for an attached light with no function
-/// to drive it) and reaching its radius times its upper radius modifier.
+/// to drive it) and reaching its radius times its upper radius modifier, or
+/// with a function driving it between its bounds by the function's value
+/// ([`StaticLightDef::reading`]).
 fn static_light_defs(cache: &halo_map::CacheFile) -> (HashMap<u32, Vec<StaticLightDef>>, HashMap<u32, String>) {
     use halo_map::{collision::matrix_inverse, markers, pose::matrix_multiply};
     let mut defs: HashMap<u32, Vec<StaticLightDef>> = HashMap::new();
@@ -1077,9 +1192,25 @@ fn static_light_defs(cache: &halo_map::CacheFile) -> (HashMap<u32, Vec<StaticLig
             if flags & 1 != 0 {
                 continue;
             }
-            let modifier = if f(0xc) > 0.0 { f(0xc) } else { 1.0 };
-            let radius = f(0x4) * modifier;
-            if radius <= 0.0 {
+            // (the attachment's function and change colour, from 1; 0 none)
+            let source = |offset: usize| attachment.i16(offset).ok().filter(|&s| (1..=4).contains(&s)).map(|s| s as usize - 1);
+            let functions = static_light_functions();
+            let (function, change_color) = (source(0x30), source(0x34));
+            let modifiers = [f(0x8), f(0xc)];
+            let modifier = match functions {
+                // (the reach it can have, a function's between its bounds)
+                StaticLightFunctions::Follow | StaticLightFunctions::Fixed(_) if function.is_some() => {
+                    if modifiers == [0.0; 2] {
+                        1.0
+                    } else {
+                        modifiers[0].max(modifiers[1])
+                    }
+                }
+                // (else the old: the upper modifier, or none)
+                _ if modifiers[1] > 0.0 => modifiers[1],
+                _ => 1.0,
+            };
+            if f(0x4) * modifier <= 0.0 {
                 continue;
             }
             let (model_markers, nodes) = model.get_or_insert_with(|| {
@@ -1111,8 +1242,13 @@ fn static_light_defs(cache: &halo_map::CacheFile) -> (HashMap<u32, Vec<StaticLig
                 node,
                 local,
                 rest,
-                color: [f(0x4c), f(0x50), f(0x54)],
-                radius,
+                lower: [f(0x38), f(0x3c), f(0x40), f(0x44)],
+                upper: [f(0x48), f(0x4c), f(0x50), f(0x54)],
+                interpolation: definition.u32(0x34).unwrap_or(0),
+                radius: f(0x4),
+                modifiers,
+                function,
+                change_color,
                 cutoff: f(0x14),
                 falloff: f(0x10),
                 flags,
@@ -1124,14 +1260,19 @@ fn static_light_defs(cache: &halo_map::CacheFile) -> (HashMap<u32, Vec<StaticLig
 }
 
 /// A static light as a game light would be, at a marker's place and facing
-/// in the world (`matrix`, Halo's units), on the object `object_index`.
-fn static_light_at(def: &StaticLightDef, matrix: &halo_map::model::Matrix4x3, object_index: u32) -> Light {
+/// in the world (`matrix`, Halo's units), on the object `object_index`,
+/// whose function values and change colours are `functions` (none: the
+/// function at its full value, white).
+fn static_light_at(def: &StaticLightDef, matrix: &halo_map::model::Matrix4x3, object_index: u32, functions: Option<([f32; 4], [[f32; 3]; 4])>) -> Light {
+    let value = def.function.and_then(|f| functions.map(|(values, _)| values[f])).unwrap_or(1.0);
+    let change = def.change_color.and_then(|c| functions.map(|(_, colors)| colors[c])).unwrap_or([1.0; 3]);
+    let (color, radius) = def.reading(static_light_functions(), value, change);
     Light {
         position: matrix.position,
         forward: matrix.forward,
         up: matrix.up,
-        color: def.color,
-        radius: def.radius,
+        color,
+        radius,
         cutoff_angle: def.cutoff,
         falloff_angle: def.falloff,
         definition_index: def.light,
@@ -1155,7 +1296,12 @@ const STATIC_LIGHT_OBJECT: u32 = 0xFFFE_0000;
 pub struct StaticLights {
     defs: HashMap<u32, Vec<StaticLightDef>>,
     names: HashMap<u32, String>,
-    placed: Vec<(Light, StaticLight)>,
+    /// The level viewer's: each light's definition, its marker in the
+    /// world, its placement's number and its object definition's datum.
+    placed: Vec<(StaticLightDef, halo_map::model::Matrix4x3, u32, u32)>,
+    /// The functions of the placed objects' definitions whose lights a
+    /// function drives, by datum: the level viewer evaluates them itself.
+    functions: HashMap<u32, halo_map::object_functions::ObjectFunctionsDefinition>,
 }
 
 impl StaticLights {
@@ -1164,19 +1310,63 @@ impl StaticLights {
     pub fn from_map(cache: &halo_map::CacheFile, placements: Option<&[halo_map::objects::Placement]>) -> Self {
         let (defs, names) = static_light_defs(cache);
         let mut placed = Vec::new();
+        let mut functions = HashMap::new();
         for (index, placement) in placements.unwrap_or(&[]).iter().enumerate() {
-            let Some(carried) = placement.definition.datum.and_then(|datum| defs.get(&datum)) else { continue };
+            let Some(datum) = placement.definition.datum else { continue };
+            let Some(carried) = defs.get(&datum) else { continue };
             let [forward, left, up] = placement.axes();
             let object = halo_map::model::Matrix4x3 { scale: 1.0, forward, left, up, position: placement.position };
             for def in carried {
                 let matrix = halo_map::pose::matrix_multiply(&object, &def.rest);
-                placed.push((static_light_at(def, &matrix, STATIC_LIGHT_OBJECT + index as u32), def.treatment));
+                placed.push((*def, matrix, index as u32, datum));
+                if def.function.is_some()
+                    && !functions.contains_key(&datum)
+                    && let Ok(definition) = halo_map::object_functions::ObjectFunctionsDefinition::load(cache, datum)
+                {
+                    functions.insert(datum, definition);
+                }
             }
         }
+        let statics = Self { defs, names, placed, functions };
         if placements.is_some() {
-            static_lights_log(&cache.header.name, &names, placed.iter().map(|(light, _)| light));
+            let lights = statics.placed_at(0.0);
+            static_lights_log(&cache.header.name, &statics.names, lights.iter().map(|(light, _)| light));
         }
-        Self { defs, names, placed }
+        statics
+    }
+
+    /// The level viewer's static lights at `seconds` into the run: their
+    /// objects' functions evaluated as the game would at that tick (each
+    /// object's phase by its placement's number, not the game's datum; the
+    /// transition functions taken as linear, their tables being the game's
+    /// alone; white change colours).
+    fn placed_at(&self, seconds: f32) -> Vec<(Light, StaticLight)> {
+        static TABLES: std::sync::LazyLock<[[u8; 1024]; 12]> = std::sync::LazyLock::new(halo_map::object_functions::periodic_function_tables);
+        let tables = halo_map::object_functions::FunctionTables {
+            periodic: std::array::from_fn(|index| Some(&TABLES[index])),
+            transition: std::array::from_fn(|_| Some(&TABLES[0])),
+        };
+        // (between the ticks before and after, as the game's drawn values
+        // are: at a tick's steps a beacon's pool stepped down in pairs of
+        // frames at 60 frames a second)
+        let ticks = seconds.max(0.0) * 30.0;
+        let (tick, between) = (ticks.floor() as i32, ticks.fract());
+        self.placed
+            .iter()
+            .map(|(def, matrix, index, datum)| {
+                let functions = self.functions.get(datum).map(|definition| {
+                    let at = |tick: i32| {
+                        let mut state =
+                            halo_map::object_functions::ObjectFunctionsState { object_index: *index, definition_index: *datum, ..Default::default() };
+                        halo_map::object_functions::object_compute_function_values(definition, &tables, tick, &mut state);
+                        state.outgoing_function_values
+                    };
+                    let (before, after) = (at(tick), at(tick + 1));
+                    (std::array::from_fn(|f| before[f] + (after[f] - before[f]) * between), [[1.0; 3]; 4])
+                });
+                (static_light_at(def, matrix, STATIC_LIGHT_OBJECT + index, functions), def.treatment)
+            })
+            .collect()
     }
 
     /// A static light's tag's name, by its datum.
@@ -1202,7 +1392,7 @@ impl StaticLights {
                 let Some(node) = node else { continue };
                 let node = halo_map::model::Matrix4x3 { scale: node.scale, forward: node.forward, left: node.left, up: node.up, position: node.position };
                 let matrix = halo_map::pose::matrix_multiply(&node, &def.local);
-                lights.push((static_light_at(def, &matrix, object.object_index), def.treatment));
+                lights.push((static_light_at(def, &matrix, object.object_index, Some((object.function_values, object.change_colors))), def.treatment));
             }
         }
         lights
@@ -1426,8 +1616,9 @@ impl ShownLight {
 fn sync_lights(
     mut commands: Commands,
     link: Option<Res<BridgeLink>>,
-    // (the frame, for the test lights' blink: TestLightBlink)
-    (test, frames): (Option<Res<TestLights>>, Res<crate::CaptureFrames>),
+    // (the frame, for the test lights' blink: TestLightBlink; the time, for
+    // the level viewer's static lights' functions)
+    (test, frames, time): (Option<Res<TestLights>>, Res<crate::CaptureFrames>, Res<Time>),
     settings: Res<LightingSettings>,
     mut pools: ResMut<DynamicLights>,
     mut points: PointLights,
@@ -1462,8 +1653,11 @@ fn sync_lights(
         light_tags.clear();
         *holders = None;
     }
-    // (the level viewer's static lights, placed once at the level's load)
-    let placed_statics = statics.as_deref().filter(|_| snapshot.is_none()).map_or(&[][..], |statics| statics.placed.as_slice());
+    // (the level viewer's static lights, placed once at the level's load,
+    // their functions at this time; HALO_RT_FREEZE_ANIMATION as at the
+    // start, as the glows)
+    let seconds = if std::env::var_os("HALO_RT_FREEZE_ANIMATION").is_some() { 0.0 } else { time.elapsed_secs() };
+    let placed_statics = statics.as_deref().filter(|_| snapshot.is_none()).map_or_else(Vec::new, |statics| statics.placed_at(seconds));
     // (not on a blink's off frame: the lights of the frame before go dark)
     if snapshot.is_none() && all_test_lights.is_empty() && placed_statics.is_empty() {
         return;
@@ -1568,7 +1762,7 @@ fn sync_lights(
             }
             lights
         }
-        _ => placed_statics.to_vec(),
+        _ => placed_statics,
     };
     // (but those in the drawn BSP's solid, another BSP's: crate::bridge)
     let lights = snapshot.into_iter().flat_map(|snapshot| snapshot.lights.iter()).filter(|light| {
@@ -2071,5 +2265,53 @@ mod tests {
         assert_eq!(static_light_in(&set, r"levels\x\lit"), Some(StaticLight { share: 1.0, source_radius: 0.3, raise: 0.1 }));
         assert_eq!(static_light_in(&parse_static_lights(Some("lamp=1")), torch), Some(tabled));
         assert_eq!(static_light_in(&parse_static_lights(Some("ctorch=0")), torch), None);
+        // (the beacons by their tags)
+        assert!(static_light_in(&Table, r"scenery\landing beacon\landing beacon").is_some());
+        assert!(static_light_in(&Table, r"SCENERY\blue landing beacon\blue landing beacon").is_some());
+    }
+
+    #[test]
+    fn static_light_functions_parse_and_read() {
+        use StaticLightFunctions::*;
+        assert_eq!(parse_static_light_functions(None), Follow);
+        assert_eq!(parse_static_light_functions(Some(" 1 ")), Follow);
+        assert_eq!(parse_static_light_functions(Some("0")), Old);
+        assert_eq!(parse_static_light_functions(Some("fixed=0.5")), Fixed(0.5));
+        assert_eq!(parse_static_light_functions(Some("fixed=7")), Fixed(1.0));
+        assert_eq!(parse_static_light_functions(Some("fixed=x")), Follow);
+        assert_eq!(parse_static_light_functions(Some("2")), Follow);
+        let identity = halo_map::model::Matrix4x3 { scale: 1.0, forward: [1.0, 0.0, 0.0], left: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0], position: [0.0; 3] };
+        // (a beacon: red at the function's 0, black at its 1, its modifiers
+        // none)
+        let beacon = StaticLightDef {
+            light: 0,
+            node: 0,
+            local: identity,
+            rest: identity,
+            lower: [0.0, 1.0, 0.2, 0.2],
+            upper: [0.0; 4],
+            interpolation: 0,
+            radius: 0.5,
+            modifiers: [0.0; 2],
+            function: Some(0),
+            change_color: None,
+            cutoff: 0.0,
+            falloff: 0.0,
+            flags: 0,
+            treatment: StaticLight { share: 1.0, source_radius: 0.1, raise: 0.0 },
+        };
+        assert_eq!(beacon.reading(Follow, 0.0, [1.0; 3]), ([1.0, 0.2, 0.2], 0.5));
+        assert_eq!(beacon.reading(Follow, 1.0, [1.0; 3]), ([0.0; 3], 0.5));
+        assert_eq!(beacon.reading(Follow, 0.5, [0.0; 3]), ([0.5, 0.1, 0.1], 0.5));
+        assert_eq!(beacon.reading(Fixed(0.5), 0.0, [1.0; 3]), ([0.5, 0.1, 0.1], 0.5));
+        assert_eq!(beacon.reading(Old, 0.0, [1.0; 3]), ([0.0; 3], 0.5));
+        // (with modifiers between their bounds; a change colour tints)
+        let modified = StaticLightDef { modifiers: [0.5, 1.0], change_color: Some(1), ..beacon };
+        assert_eq!(modified.reading(Follow, 0.0, [0.5, 1.0, 1.0]), ([0.5, 0.2, 0.2], 0.25));
+        assert_eq!(modified.reading(Old, 0.0, [0.5, 1.0, 1.0]), ([0.0; 3], 0.5));
+        // (no function: the old reading, the upper colour and modifier)
+        let torch = StaticLightDef { upper: [0.0, 0.5, 0.9, 0.8], function: None, modifiers: [0.0, 2.0], ..beacon };
+        assert_eq!(torch.reading(Follow, 0.0, [0.0; 3]), ([0.5, 0.9, 0.8], 1.0));
+        assert_eq!(torch.reading(Fixed(0.2), 0.0, [0.0; 3]), ([0.5, 0.9, 0.8], 1.0));
     }
 }

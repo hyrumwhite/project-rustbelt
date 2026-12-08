@@ -137,6 +137,12 @@ pub enum Bake {
     /// camouflaged first-person surface's glass, cut out as the camera sees
     /// the surface: crate::level's `camouflage_glass_for`).
     AlphaTest { base: u32 },
+    /// A map's alpha turned over as grey (`1 - a` in each colour channel,
+    /// opaque; display-encoded): where a transparent shader's combiner
+    /// weighs its colour by one less a mask's alpha, the picture it draws
+    /// (the Jackal's shield mask: its rim bright, its body half, clear
+    /// outside; crate::level's `REFLECTED_GLOWS`).
+    InverseAlphaGrey { map: u32 },
 }
 
 /// A human weapon's finish (see [`Bake::Gunmetal`]). The base map's light
@@ -600,6 +606,13 @@ fn change_color(mask: &bitmap::Decoded, base: Option<&bitmap::Decoded>, color: [
     (w, h, out, true)
 }
 
+/// See [`Bake::InverseAlphaGrey`]: sRGB, as the game's combiner adds it in
+/// display space.
+fn inverse_alpha_grey(map: &bitmap::Decoded) -> (u32, u32, Vec<u8>, bool) {
+    let data = map.data.chunks_exact(4).take((map.width * map.height) as usize).flat_map(|texel| [255 - texel[3], 255 - texel[3], 255 - texel[3], 255]).collect();
+    (map.width, map.height, data, true)
+}
+
 /// See [`Bake::CutOut`].
 fn cut_out(base: &bitmap::Decoded, bump: &bitmap::Decoded, scale: [f32; 2]) -> (u32, u32, Vec<u8>, bool) {
     let finer = |base: u32, bump: u32, scale: f32| (base as f32).max(bump as f32 * scale.abs()).clamp(1.0, 2048.0) as u32;
@@ -844,6 +857,10 @@ fn bake_rgba(cache: &CacheFile, bake: Bake, permutation: u16) -> halo_map::Resul
             let base = rgba8(cache, base, permutation)?;
             let data = base.data.chunks_exact(4).flat_map(|texel| [255, 255, 255, if texel[3] > 0x7f { 255 } else { 0 }]).collect();
             Ok((base.width, base.height, data, false))
+        }
+        Bake::InverseAlphaGrey { map } => {
+            let map = rgba8(cache, map, permutation)?;
+            Ok(inverse_alpha_grey(&map))
         }
         Bake::CutOut { base, bump, scale } => {
             let base = rgba8(cache, base, permutation)?;

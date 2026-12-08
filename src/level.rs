@@ -544,9 +544,68 @@ const MARKER_GLOW: f32 = 60.0;
 /// times [`REFLECTED_GLOW_SCALE`]. It goes with her: her nodes, her skin as
 /// the rays' copy is posed, her visibility and her surface's fade
 /// ([`follow_reflected_glows`]). (A rule
-/// for every character's glow would take in the Jackals' shields and the
-/// armoured marines' visor displays too: untried.)
-const REFLECTED_GLOWS: [&str; 1] = ["characters\\cortana\\"];
+/// for every character's glow would take in the armoured marines' visor
+/// displays too: untried.) The Jackals' energy shields too, by their
+/// shader: in b40's lift room glass the Jackals stood reflected without them
+/// (play feedback of 7 December 2026: "Can we make jackal shields reflect
+/// in glass"); their picture is the shield mask's alpha turned over (map 3,
+/// [`ReflectedPicture::InverseAlpha`]: the combiner weighs the shield's
+/// colour by one less it, a bright rim and a half-bright body), and each
+/// shield's copy is its own, coloured as its light is (its change colour C
+/// mixed toward red by function A when hit, [`colour_following_stage`]),
+/// at [`REFLECTED_SHIELD_SCALE`] (`HALO_RT_REFLECTED_SHIELDS`). Cortana's is
+/// as it was.
+const REFLECTED_GLOWS: [ReflectedGlowRow; 2] = [
+    ReflectedGlowRow { prefix: "characters\\cortana\\", picture: ReflectedPicture::Largest, shield: false },
+    ReflectedGlowRow { prefix: "characters\\jackal\\shaders\\jackal shield", picture: ReflectedPicture::InverseAlpha(3), shield: true },
+];
+
+/// A row of [`REFLECTED_GLOWS`]: the shader tag path (a prefix), its
+/// picture, and whether it is a shield's (scaled by
+/// [`reflected_shield_scale`], its colour following its object), else
+/// scaled by [`reflected_glow_scale`] and still.
+#[derive(Clone, Copy)]
+struct ReflectedGlowRow {
+    prefix: &'static str,
+    picture: ReflectedPicture,
+    shield: bool,
+}
+
+/// Where a reflected glow's picture comes from (see [`REFLECTED_GLOWS`]).
+#[derive(Clone, Copy)]
+enum ReflectedPicture {
+    /// The shader's largest map at the model's own texture coordinates
+    /// (the first map's mean colour where it has none).
+    Largest,
+    /// The map of this index, its alpha turned over as grey
+    /// (`textures::Bake::InverseAlphaGrey`).
+    InverseAlpha(usize),
+}
+
+/// How much brighter than [`REFLECTED_GLOW_RADIANCE`] a Jackal's shield's
+/// reflection is (see [`REFLECTED_GLOWS`]): in b40's lift room glass, the
+/// Jackals reflected beside the player's spot of the report (frozen, 8
+/// December 2026): at 1 a clear see-through shield over the reflected
+/// Jackal, as the shield shows when seen directly; at 4 and 8 the shields
+/// went near opaque, flat blue and yellow, the Jackal hidden behind them.
+/// Unlike Cortana in the visor, the glass is flat and sharp: nothing
+/// spreads the picture, so self-illumination's radiance itself.
+const REFLECTED_SHIELD_SCALE: f32 = 1.0;
+
+/// The scale of [`REFLECTED_GLOW_RADIANCE`] for the Jackals' shields
+/// (`HALO_RT_REFLECTED_SHIELDS=<scale>`, [`REFLECTED_SHIELD_SCALE`] by
+/// default; 0 none, as before). Read once.
+fn reflected_shield_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| parse_reflected_scale(std::env::var("HALO_RT_REFLECTED_SHIELDS").ok().as_deref(), REFLECTED_SHIELD_SCALE))
+}
+
+/// A reflected glow's scale from its switch's text: unset or not a finite
+/// number the default, else that number (none at 0 or under).
+fn parse_reflected_scale(text: Option<&str>, default: f32) -> f32 {
+    text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(default, |v| v.max(0.0))
+}
+
 /// A reflected glow's radiance where its picture is full (see
 /// [`REFLECTED_GLOWS`]): self-illumination's, about display white, as Halo
 /// adds her picture to the screen; raised by [`REFLECTED_GLOW_SCALE`].
@@ -1706,7 +1765,7 @@ pub struct LevelBuilder {
     camouflage_cut_outs: HashMap<ShaderUse, Handle<StandardMaterial>>,
     /// Glows reflections alone see, by shader (see [`REFLECTED_GLOWS`]):
     /// their material and radiance, None for a shader that has none.
-    reflected_glows: HashMap<ShaderUse, Option<(Handle<StandardMaterial>, Vec3)>>,
+    reflected_glows: HashMap<ShaderUse, Option<(Handle<StandardMaterial>, Vec3, Option<IlluminationAnimation>)>>,
     /// Materials made since for Solarik to mark
     /// (`bevy_solarik::material_marks::RayMaterialMarks`), which
     /// crate::bridge hands it: panes the camera sees the nearest layer of
@@ -3300,6 +3359,9 @@ impl LevelBuilder {
         let mut animated: Vec<(Handle<StandardMaterial>, Option<Handle<HaloEnvironmentMaterial>>, IlluminationAnimation)> = Vec::new();
         let mut animated_shaders: Vec<ShaderUse> = Vec::new();
         let mut animated_by_shader: HashMap<ShaderUse, Surface> = HashMap::new();
+        // (the reflected shields' copies, coloured as their object: see
+        // REFLECTED_GLOWS; put with the rest at the end)
+        let mut reflected_following: Vec<(Handle<StandardMaterial>, Option<Handle<HaloEnvironmentMaterial>>, IlluminationAnimation)> = Vec::new();
         let mut animate = |builder: &mut Self, surface: Surface, shader: Option<ShaderUse>, assets: &mut LevelAssets| -> Surface {
             // a glowing surface's picture, as a transparent surface's below
             // (its light, the rays', keeps still, but one that follows its
@@ -3474,9 +3536,20 @@ impl LevelBuilder {
             self.recolour = Some((root, piece.surface.clone(), piece.shader));
             let traced = self.spawn_mesh_as(commands, nodes[piece.node], model.name.clone(), piece.mesh.clone(), &surface, mode);
             self.recolour = None;
-            // (Cortana's glow, for reflections: see REFLECTED_GLOWS)
+            // (Cortana's glow and the Jackals' shields, for reflections:
+            // see REFLECTED_GLOWS)
             if let Some(traced) = traced {
-                self.spawn_reflected_glow(commands, nodes[piece.node], &model.name, traced, piece.mesh.clone(), &surface, piece.shader, assets);
+                self.spawn_reflected_glow(
+                    commands,
+                    nodes[piece.node],
+                    &model.name,
+                    traced,
+                    piece.mesh.clone(),
+                    &surface,
+                    piece.shader,
+                    &mut reflected_following,
+                    assets,
+                );
             }
             // (a crystal's shadow: see ShadowPane)
             if let Some(source) = piece.pane.as_ref().filter(|_| !self.first_person) {
@@ -3512,7 +3585,7 @@ impl LevelBuilder {
                 skins.push(traced);
                 // (Cortana's glow, for reflections, posed as this copy is:
                 // see REFLECTED_GLOWS)
-                self.spawn_reflected_glow(commands, skin_parent, &model.name, traced, mesh, &surface, skin.shader, assets);
+                self.spawn_reflected_glow(commands, skin_parent, &model.name, traced, mesh, &surface, skin.shader, &mut reflected_following, assets);
             }
             self.recolour = None;
         }
@@ -3556,6 +3629,12 @@ impl LevelBuilder {
             }
         }
         self.modifier_shader = None;
+        // (the reflected shields' copies after the rest, under a shader no
+        // piece has: recolour finds a piece's own material by its shader)
+        for (material, raster, animation) in reflected_following {
+            animated.push((material, raster, animation));
+            animated_shaders.push(ShaderUse { datum: u32::MAX, permutation: u16::MAX });
+        }
         if !animated.is_empty() {
             commands.entity(root).insert(AnimatedSelfIllumination {
                 materials: animated,
@@ -3688,6 +3767,7 @@ impl LevelBuilder {
         mesh: Handle<Mesh>,
         surface: &Surface,
         shader: Option<ShaderUse>,
+        following: &mut Vec<(Handle<StandardMaterial>, Option<Handle<HaloEnvironmentMaterial>>, IlluminationAnimation)>,
         assets: &mut LevelAssets,
     ) {
         let (Surface::Solid(SolidSurface { unseen: true, radiance: Some(_), seen_as: Some(seen_as), .. }), Some(shader)) = (surface, shader) else {
@@ -3696,7 +3776,19 @@ impl LevelBuilder {
         if self.first_person {
             return;
         }
-        let Some((material, radiance)) = self.reflected_glow(shader, assets) else { return };
+        let Some((material, radiance, follows)) = self.reflected_glow(shader, assets) else { return };
+        // (a shield's: its own copy, coloured as its object has it, by
+        // animate_self_illumination; marked for Solarik as the shared one)
+        let material = match follows {
+            Some(animation) => {
+                let Some(copy) = assets.materials.get(&material).cloned() else { return };
+                let copy = assets.materials.add(copy);
+                self.reflected_glow_materials.push(copy.id());
+                following.push((copy.clone(), None, animation));
+                copy
+            }
+            None => material,
+        };
         commands.spawn((
             Name::new(format!("{name} (reflected glow)")),
             RaytracingMesh3d(mesh.clone()),
@@ -3715,8 +3807,11 @@ impl LevelBuilder {
 
     /// A glow's material for reflections and its radiance (see
     /// [`REFLECTED_GLOWS`]), made once per shader: None for a shader not
-    /// listed, or with the copies off (`HALO_RT_REFLECTED_GLOW=0`).
-    fn reflected_glow(&mut self, shader: ShaderUse, assets: &mut LevelAssets) -> Option<(Handle<StandardMaterial>, Vec3)> {
+    /// listed, or with the copies off (`HALO_RT_REFLECTED_GLOW=0`, and
+    /// `HALO_RT_REFLECTED_SHIELDS=0` for the shields'); with the colour
+    /// animation of one that follows its object (a shield's: each object's
+    /// copy its own).
+    fn reflected_glow(&mut self, shader: ShaderUse, assets: &mut LevelAssets) -> Option<(Handle<StandardMaterial>, Vec3, Option<IlluminationAnimation>)> {
         if let Some(made) = self.reflected_glows.get(&shader) {
             return made.clone();
         }
@@ -3725,31 +3820,36 @@ impl LevelBuilder {
         made
     }
 
-    fn make_reflected_glow(&mut self, shader: ShaderUse, assets: &mut LevelAssets) -> Option<(Handle<StandardMaterial>, Vec3)> {
-        let scale = reflected_glow_scale();
+    fn make_reflected_glow(&mut self, shader: ShaderUse, assets: &mut LevelAssets) -> Option<(Handle<StandardMaterial>, Vec3, Option<IlluminationAnimation>)> {
+        let info = shader::shader_info(&self.cache, TagRef { group: 0, datum: Some(shader.datum) }).ok().flatten()?;
+        let name = info.name.to_ascii_lowercase();
+        let row = REFLECTED_GLOWS.iter().find(|row| name.starts_with(row.prefix))?;
+        let scale = if row.shield { reflected_shield_scale() } else { reflected_glow_scale() };
         if scale <= 0.0 {
             return None;
         }
-        let info = shader::shader_info(&self.cache, TagRef { group: 0, datum: Some(shader.datum) }).ok().flatten()?;
-        let name = info.name.to_ascii_lowercase();
-        if !REFLECTED_GLOWS.iter().any(|prefix| name.starts_with(prefix)) {
-            return None;
-        }
         let transparent = info.transparent.as_ref()?;
-        // (her picture: the largest map at the model's own texture
-        // coordinates; the smaller ones, the noise and streams scrolled over
-        // it, left out)
-        let picture = transparent
-            .maps
-            .iter()
-            .flatten()
-            .filter(|map| map.uv_scale == [1.0, 1.0] && map.uv_offset == [0.0, 0.0])
-            .filter_map(|map| {
-                let datum = map.bitmap.datum?;
-                Some((datum, bitmap_size(&self.cache, datum)?))
-            })
-            .max_by(|(_, a), (_, b)| (a.x * a.y).total_cmp(&(b.x * b.y)))
-            .and_then(|(datum, _)| self.textures.permuted(&self.cache, datum, shader.permutation, true, assets.images));
+        let picture = match row.picture {
+            // (her picture: the largest map at the model's own texture
+            // coordinates; the smaller ones, the noise and streams scrolled
+            // over it, left out)
+            ReflectedPicture::Largest => transparent
+                .maps
+                .iter()
+                .flatten()
+                .filter(|map| map.uv_scale == [1.0, 1.0] && map.uv_offset == [0.0, 0.0])
+                .filter_map(|map| {
+                    let datum = map.bitmap.datum?;
+                    Some((datum, bitmap_size(&self.cache, datum)?))
+                })
+                .max_by(|(_, a), (_, b)| (a.x * a.y).total_cmp(&(b.x * b.y)))
+                .and_then(|(datum, _)| self.textures.permuted(&self.cache, datum, shader.permutation, true, assets.images)),
+            // (a mask's alpha turned over, the shield's)
+            ReflectedPicture::InverseAlpha(index) => {
+                let map = transparent.maps.get(index)?.as_ref()?.bitmap.datum?;
+                Some(self.textures.baked(&self.cache, crate::textures::Bake::InverseAlphaGrey { map }, shader.permutation, assets.images)?)
+            }
+        };
         // (or, with none, its first map's mean colour all over, as its
         // light's)
         let mean = match picture {
@@ -3776,7 +3876,15 @@ impl LevelBuilder {
             ..default()
         });
         self.reflected_glow_materials.push(material.id());
-        Some((material, mean * tint * REFLECTED_GLOW_RADIANCE * scale))
+        // (a shield's colour as its light's, its object's: see
+        // colour_following_stage; with HALO_RT_GLOW_FOLLOWS_COLOR=0 still,
+        // tinted as its light)
+        let follows = row
+            .shield
+            .then(|| self.colour_following(&info))
+            .flatten()
+            .map(|(stage, mix)| IlluminationAnimation::Glow { stage, radiance: mean * REFLECTED_GLOW_RADIANCE * scale, mix: Some(mix) });
+        Some((material, mean * tint * REFLECTED_GLOW_RADIANCE * scale, follows))
     }
 
     /// A camouflaged piece's glass, by its shader: [`LevelBuilder::camouflage_glass`],
@@ -6349,6 +6457,23 @@ mod tests {
         program.rgb_outputs[..7].copy_from_slice(&[0xc00, 0xc00, 0xc00, 0x500, 0, 0xd0, 0xc00]);
         program.constant1[3] = [1.0, 0.0, 0.0, 0.0];
         (stages, program)
+    }
+
+    #[test]
+    fn reflected_scales_parse_and_rows_match() {
+        assert_eq!(parse_reflected_scale(None, 4.0), 4.0);
+        assert_eq!(parse_reflected_scale(Some(" 8 "), 4.0), 8.0);
+        assert_eq!(parse_reflected_scale(Some("0"), 4.0), 0.0);
+        assert_eq!(parse_reflected_scale(Some("-2"), 4.0), 0.0);
+        assert_eq!(parse_reflected_scale(Some("x"), 4.0), 4.0);
+        assert_eq!(parse_reflected_scale(Some("inf"), 4.0), 4.0);
+        // (Cortana's still, by her folder; the Jackal's shield a shield's,
+        // its mask's alpha turned over)
+        let row = |name: &str| REFLECTED_GLOWS.iter().find(|row| name.starts_with(row.prefix)).copied();
+        assert!(row("characters\\cortana\\shaders\\cortana").is_some_and(|row| !row.shield && matches!(row.picture, ReflectedPicture::Largest)));
+        assert!(row("characters\\jackal\\shaders\\jackal shield").is_some_and(|row| row.shield && matches!(row.picture, ReflectedPicture::InverseAlpha(3))));
+        assert!(row("characters\\jackal\\shaders\\jackal").is_none());
+        assert!(row("scenery\\c_field_generator\\shaders\\generator shield").is_none());
     }
 
     #[test]

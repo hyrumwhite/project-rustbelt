@@ -11226,6 +11226,74 @@ short animation_frame_ahead(
 }
 
 void biped_turning_ahead(long biped_index); /* bipeds.c */
+boolean vehicle_animation_ahead_origin(long vehicle_index, real_point3d *origin); /* vehicles.c */
+
+/* port: delta time's aim system: the acceleration a seated unit's seat will
+want at the next tick (unit_seat_update's, from its vehicle's origin a tick
+on), on the datum worked out ahead. The sway below was eased towards the
+acceleration the seat wanted at the tick, while the next tick eases it towards
+the one the seat wants then: when a vehicle's motion changed (a Warthog
+starting, braking, turning) the riders' ahead pose leant less than the tick
+then did, and each tick drew the difference at once (the sixth session's
+report, 7 December 2026: b30's Warthog with a gunner and a passenger, the
+seat's wanted lean in 0.5 to 0.38 at the first tick of the start). Known once
+a step between ticks has worked the vehicle's next tick out
+(vehicles.c's vehicle_animation_ahead_origin; render_interpolation.c's
+vehicles' refresh poses the riders again with it); before that, and for a
+unit not seated in a vehicle, the tick's. The seat's marker is taken as it
+stands. HALO_DELTA_TIME_SEAT_AHEAD=0: the tick's (the old). */
+static boolean unit_seat_ahead_enabled(
+	void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_SEAT_AHEAD");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
+}
+
+static void unit_seat_ahead(
+	long unit_index)
+{
+	struct unit_datum *unit = unit_get(unit_index);
+	struct unit_definition *parent_unit_definition;
+	struct unit_seat *seat;
+	struct object_marker seat_marker;
+	real_point3d origin;
+	real_vector3d last_velocity;
+	real_vector3d new_velocity;
+	real_vector3d vp;
+
+	if (!unit_seat_ahead_enabled() || unit->object.parent_object_index==NONE || unit->unit.parent_seat_index==NONE ||
+		object_get(unit->object.parent_object_index)->object.type!=_object_type_vehicle ||
+		!vehicle_animation_ahead_origin(unit->object.parent_object_index, &origin))
+	{
+		return;
+	}
+	parent_unit_definition = unit_definition_get(unit_get(unit->object.parent_object_index)->definition_index);
+	if (!VALID_INDEX(unit->unit.parent_seat_index, parent_unit_definition->unit.seats.count))
+		return;
+	seat = TAG_BLOCK_GET_ELEMENT(&parent_unit_definition->unit.seats, unit->unit.parent_seat_index, struct unit_seat);
+	if (!object_get_marker_by_name(unit->object.parent_object_index, seat->marker_name, &seat_marker, 1))
+		return;
+	last_velocity.i = origin.x-unit->unit.seat_last_position.x;
+	last_velocity.j = origin.y-unit->unit.seat_last_position.y;
+	last_velocity.k = origin.z-unit->unit.seat_last_position.z;
+	new_velocity.i = last_velocity.i - unit->unit.seat_last_velocity.i;
+	new_velocity.j = last_velocity.j - unit->unit.seat_last_velocity.j;
+	new_velocity.k = last_velocity.k - unit->unit.seat_last_velocity.k;
+	cross_product3d(&seat_marker.matrix.up, &seat_marker.matrix.forward, &vp);
+	unit->unit.seat_desired_acceleration.i = PIN(
+		(dot_product3d(&new_velocity, &seat_marker.matrix.forward) * seat->acceleration_scale.i) + 0.5f, 0.f, 1.f);
+	unit->unit.seat_desired_acceleration.j = PIN(
+		(dot_product3d(&new_velocity, &vp) * seat->acceleration_scale.j) + 0.5f, 0.f, 1.f);
+	unit->unit.seat_desired_acceleration.k = PIN(
+		(dot_product3d(&new_velocity, &seat_marker.matrix.up) * seat->acceleration_scale.k) + 0.5f, 0.f, 1.f);
+}
 
 /* port: delta time's animation system: the unit as its next tick will pose
 it, as far as that can be known without the tick (objects.c's
@@ -11325,6 +11393,8 @@ void unit_animation_ahead(
 	if (TEST_FLAG(unit->unit.animation.flags, _unit_animation_showing_acceleration_bit) &&
 		game_time_system_continuous(_game_time_system_aim))
 	{
+		/* (the seat's wanted acceleration a tick on: above) */
+		unit_seat_ahead(unit_index);
 		unit->unit.seat_acceleration.i = unit->unit.seat_desired_acceleration.i*0.3f + unit->unit.seat_acceleration.i*0.7f;
 		unit->unit.seat_acceleration.j = unit->unit.seat_desired_acceleration.j*0.3f + unit->unit.seat_acceleration.j*0.7f;
 		unit->unit.seat_acceleration.k = unit->unit.seat_desired_acceleration.k*0.3f + unit->unit.seat_acceleration.k*0.7f;

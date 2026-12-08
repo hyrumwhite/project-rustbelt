@@ -3797,6 +3797,67 @@ long object_new(
 }
 
 
+/* port: delta time (port/linux/game/delta_time.h). A child attached is not
+updated in the tick it was attached in (_object_header_do_not_update_bit,
+cleared at the end of objects_update), and object_update's walk over a
+parent's children stops at it: the siblings after it in the list, the
+children attached before it, miss that tick's update too. In the old game a
+projectile sticks during its own update in the tick's loop, mostly after its
+parent's update, and the bit is cleared at the loop's end, so nothing is
+missed; in delta mode a projectile flying every step (the projectiles
+system) sticks in a step between ticks, the bit stands into the next tick,
+and the new child at the head of the list cut its parent's whole walk: the
+units seated in b30's Warthog lost a tick each time a needle stuck in it, and
+their seats measured two ticks of the vehicle's motion at the next (the
+sixth session's report, 7 December 2026: the Warthog's start). A child
+attached between ticks goes to the end of its parent's list instead, where
+it is still not updated that tick and cuts nothing. Never at s == 1 or with
+delta time off (no step between ticks). HALO_DELTA_TIME_ATTACHED_LAST=0: left
+at the head (the old). */
+static boolean object_attached_last_enabled(
+	void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_ATTACHED_LAST");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
+}
+
+static void object_attached_between_ticks(
+	long parent_object_index,
+	long child_object_index)
+{
+	long *reference;
+	boolean listed = FALSE;
+
+	if (!delta_time_enabled() || game_time_step_whole() || !object_attached_last_enabled())
+		return;
+	/* (a child is listed only when it was connected to the map:
+	object_reconnect_to_map) */
+	for (reference = &object_get(parent_object_index)->object.first_child_object_index;
+		*reference!=NONE;
+		reference = &object_get(*reference)->object.next_object_index)
+	{
+		if (*reference==child_object_index)
+			listed = TRUE;
+	}
+	if (!listed || object_get(child_object_index)->object.next_object_index==NONE)
+		return;
+	object_remove_from_list(&object_get(parent_object_index)->object.first_child_object_index, child_object_index);
+	for (reference = &object_get(parent_object_index)->object.first_child_object_index;
+		*reference!=NONE;
+		reference = &object_get(*reference)->object.next_object_index)
+	{
+	}
+	*reference = child_object_index;
+	object_get(child_object_index)->object.next_object_index = NONE;
+}
+
 void object_attach_to_node(
 	long parent_object_index,
 	long child_object_index,
@@ -3882,6 +3943,8 @@ void object_attach_to_node(
 			struct object_header_datum *header = object_header_get(child_object_index);
 			SET_FLAG(header->flags, _object_header_do_not_update_bit, TRUE);
 		}
+		/* port: (between ticks: delta time, above) */
+		object_attached_between_ticks(parent_object_index, child_object_index);
 
 		object_compute_node_matrices(child_object_index);
 	}

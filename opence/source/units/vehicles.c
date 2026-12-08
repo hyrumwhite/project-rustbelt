@@ -2516,6 +2516,8 @@ static struct
 	unsigned long serial;
 	struct _vehicle_datum vehicle;
 	real_vector3d translational_velocity;
+	/* (where the next tick leaves it: units.c's unit_seat_ahead) */
+	real_point3d position;
 } vehicle_ahead_values[MAXIMUM_OBJECTS_PER_MAP];
 
 static void vehicle_ahead_values_note(
@@ -2526,6 +2528,7 @@ static void vehicle_ahead_values_note(
 
 	if (absolute_index<0 || absolute_index>=MAXIMUM_OBJECTS_PER_MAP)
 		return;
+	vehicle_ahead_values[absolute_index].position = ahead->object.position;
 	if (vehicle_ahead_values[absolute_index].object_index==vehicle_index &&
 		vehicle_ahead_values[absolute_index].time==game_time_get() &&
 		!memcmp(&vehicle_ahead_values[absolute_index].vehicle, &ahead->vehicle, sizeof(ahead->vehicle)) &&
@@ -2555,6 +2558,19 @@ unsigned long vehicle_animation_ahead_serial(
 		return 0;
 	}
 	return vehicle_ahead_values[absolute_index].serial;
+}
+
+/* where the vehicle's next tick, worked out ahead since the last tick, leaves
+its origin (a vehicle is a root: its position), FALSE when there is none
+(units.c's unit_seat_ahead) */
+boolean vehicle_animation_ahead_origin(
+	long vehicle_index,
+	real_point3d *origin)
+{
+	if (!vehicle_animation_ahead_serial(vehicle_index))
+		return FALSE;
+	*origin = vehicle_ahead_values[DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index)].position;
+	return TRUE;
 }
 
 /* on a datum the caller puts back (objects.c's object_animation_ahead_frame):

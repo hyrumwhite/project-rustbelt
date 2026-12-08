@@ -1251,3 +1251,57 @@ unchanged), the viewer, play; the reload of the user's own spot on c40.
 
 Trace additions: `fp` lines' `st=`, `ip=`, `ah=`, `mv=`; unit `pose` lines'
 `sa=`, `sd=`; `HALO_TEST_INPUT=move:` takes `melee@<tick>`.
+
+### The Warthog's start, closed (8 December 2026)
+
+The riders' missed ticks were needles. A projectile flying every step sticks
+to the Warthog in a step between ticks; `object_attach_to_node` sets
+`_object_header_do_not_update_bit` on it and `object_reconnect_to_map` puts it
+at the head of the parent's child list; `object_update`'s early return on the
+bit also skips the sibling walk, so every child behind it (both marines, the
+jeep's weapon, the player) missed that tick (b30 at 144: needles at ticks
+1403, 1415, 1416; also five marines in the opening's vehicle at 910, and
+marines' weapons at 973 and 990). On the old path the needle sticks inside the
+tick's loop after the parent's update and the bit is cleared at the loop's
+end, so nothing is missed.
+
+Two changes, each behind a switch:
+
+- `HALO_DELTA_TIME_ATTACHED_LAST` (=0 the old; objects.c
+  `object_attached_between_ticks`): a child attached between ticks goes to the
+  end of its parent's list. Changes tick state at rates other than 30 (on
+  purpose); never runs at s == 1.
+- `HALO_DELTA_TIME_SEAT_AHEAD` (=0 the old; units.c `unit_seat_ahead`,
+  vehicles.c `vehicle_animation_ahead_origin`): the ahead pose eased the seat
+  lean toward the lean wanted at the last tick; it now works out the next
+  tick's as `unit_seat_update` will, from the vehicle's ahead position.
+  Drawing only (bloodgulch 144, 640 ticks identical with and without).
+
+Drawn rider motion relative to the jeep, thousandths of a world unit in one
+frame, player / marine / marine (b30 at 144, `hogstart.py --starts
+1400,1560,1720`):
+
+| Run | Steady p99 | Start 1 (forward) | Start 2 (reverse) | Start 3 (forward) |
+|---|---|---|---|---|
+| Old drawing | 0.89 / 1.38 / 1.60 | 1.48 / 3.78 / 4.68 | 0.59 / 0.97 / 1.08 | 1.48 / 0.53 / 0.36 |
+| Delta before | 8.77 / 15.34 / 18.83 | 48.33 / 95.57 / 70.19 | 14.09 / 9.58 / 13.45 | 13.90 / 6.12 / 4.48 |
+| Attached last only | 6.22 / 10.10 / 13.01 | 13.93 / 13.74 / 3.59 | 5.58 / 9.58 / 11.94 | 1.03 / 6.12 / 4.74 |
+| Delta after (both) | 4.58 / 1.32 / 3.09 | 0.91 / 1.50 / 3.30 | 0.82 / 1.44 / 2.66 | 0.11 / 0.66 / 4.83 |
+
+Bloodgulch (driver alone, no needles), steady / three starts: old 0.14 / 0.09,
+0.13, 0.03; before 1.54 / 1.05, 1.50, 0.31; after 0.19 / 0.12, 0.15, 0.04.
+
+Checks: `vehicle.sh` old against fixed 30, 900 ticks identical; bloodgulch
+`hogstart.sh` old against 30, 640 identical; b30 identical to its usual parting
+at 1171; `MAP=b30 SIM=check hogstart.sh 144`, all 75 systems agree, 0 left out.
+
+Open, found on the way (both in the delta drawing before these changes too):
+
+- The driver's remaining steady 4.58: an overlay/action animation starting
+  (trace `u=` -1:8 to 105:1), which the ahead copy cannot foresee; 13.9 to 17.2
+  in one frame at those ticks.
+- Seat entry and exit (`scripts/delta/hogseat.sh`, `hogseat.py`): in the
+  world's frame a unit moves 330 to 760 in one frame at an exit and 94 to 142
+  at an entry, against 3 to 35 on the old drawing. Not looked into.
+
+Not verified: a Ghost or tank, AI-driven vehicles with riders, a play session.

@@ -1415,7 +1415,8 @@ const LEVEL_DIMMING: [(&str, f32); 1] = [
 /// - The Maw's interior lights are down a fifth (play feedback of 13
 ///   November); The Pillar of Autumn, whose shaders and lights it shares,
 ///   keeps its own as they are.
-const LEVEL_LIGHTING: [(&str, Option<usize>, f32, f32); 8] = [
+/// - Keyes's Covenant ship (d20's ship BSPs; see [`D20_SHIP_LAMPS`]).
+const LEVEL_LIGHTING: [(&str, Option<usize>, f32, f32); 12] = [
     ("a50", Some(0), 0.12, 0.2),
     ("a30", None, 1.0, FORERUNNER_LAMPS),
     ("b30", None, 1.0, FORERUNNER_LAMPS),
@@ -1424,9 +1425,23 @@ const LEVEL_LIGHTING: [(&str, Option<usize>, f32, f32); 8] = [
     ("c20", None, 1.0, FORERUNNER_LAMPS),
     ("c40", None, 1.0, FORERUNNER_LAMPS),
     ("d40", None, 1.0, D40_LAMPS),
+    // (d20's ship: d20_start, d20_muster, d20_hangar, d20_control; BSP 1,
+    // d20_exterior, keeps its light)
+    ("d20", Some(0), 1.0, D20_SHIP_LAMPS),
+    ("d20", Some(2), 1.0, D20_SHIP_LAMPS),
+    ("d20", Some(3), 1.0, D20_SHIP_LAMPS),
+    ("d20", Some(4), 1.0, D20_SHIP_LAMPS),
 ];
 /// The Forerunner levels' lamps' share (see [`LEVEL_LIGHTING`]).
 const FORERUNNER_LAMPS: f32 = 0.4;
+/// Keyes's Covenant ship's lamps' share (d20's ship BSPs in
+/// [`LEVEL_LIGHTING`]): the user's report of 7 December 2026 ("Can we
+/// reduce the general light brightness on the covenant ship in this level
+/// by 40%", d20_1796703493954.png). The lamps' share scales the structure's
+/// and glowing surfaces' light, the fixtures' lights and their bounce; not
+/// the game's dynamic lights, the flashlight or weapon glows.
+/// `HALO_RT_LAMPS=d20:1` the old (it beats the table's per-BSP rows).
+const D20_SHIP_LAMPS: f32 = 0.6;
 /// The Maw's lamps' share (see [`LEVEL_LIGHTING`]; `HALO_RT_LAMPS=d40:1`
 /// the old).
 const D40_LAMPS: f32 = 0.8;
@@ -1470,13 +1485,19 @@ fn level_lighting(map: &str, bsp: Option<usize>) -> (f32, f32) {
             .collect()
     });
     TUNED.unwrap_or_else(|| {
-        let (ambient, lamps) = LEVEL_LIGHTING
-            .iter()
-            .find(|(name, only, _, _)| map.eq_ignore_ascii_case(name) && only.is_none_or(|only| bsp == Some(only)))
-            .map_or((1.0, 1.0), |&(_, _, ambient, lamps)| (ambient, lamps));
+        let (ambient, lamps) = table_lighting(map, bsp);
         let lamps = LAMPS_TUNED.iter().find(|(name, _)| map.eq_ignore_ascii_case(name)).map_or(lamps, |&(_, share)| share);
         (ambient, lamps)
     })
+}
+
+/// A level's (ambient, lamps) light in a BSP as [`LEVEL_LIGHTING`] has it
+/// (no tuning switches).
+fn table_lighting(map: &str, bsp: Option<usize>) -> (f32, f32) {
+    LEVEL_LIGHTING
+        .iter()
+        .find(|(name, only, _, _)| map.eq_ignore_ascii_case(name) && only.is_none_or(|only| bsp == Some(only)))
+        .map_or((1.0, 1.0), |&(_, _, ambient, lamps)| (ambient, lamps))
 }
 
 /// The BSP the level is seen in: the one asked for (`--bsp`), or the
@@ -2474,5 +2495,18 @@ mod tests {
         assert!(sky_backdrop_from(Some(" 1 ")));
         assert!(!sky_backdrop_from(Some("0")));
         assert!(!sky_backdrop_from(Some("yes")));
+    }
+
+    #[test]
+    fn d20_ship_lamps_by_bsp() {
+        // (the ship's BSPs dimmed, the exterior not)
+        for bsp in [0, 2, 3, 4] {
+            assert_eq!(table_lighting("d20", Some(bsp)), (1.0, D20_SHIP_LAMPS));
+        }
+        assert_eq!(table_lighting("d20", Some(1)), (1.0, 1.0));
+        assert_eq!(table_lighting("d20", None), (1.0, 1.0));
+        // (a50 as it was)
+        assert_eq!(table_lighting("a50", Some(0)), (0.12, 0.2));
+        assert_eq!(table_lighting("a50", Some(1)), (1.0, 1.0));
     }
 }

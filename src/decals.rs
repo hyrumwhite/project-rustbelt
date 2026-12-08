@@ -23,7 +23,7 @@ use bevy::{
     platform::collections::HashMap,
     prelude::*,
     render::render_resource::{
-        AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, DepthBiasState, RenderPipelineDescriptor,
+        AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, RenderPipelineDescriptor,
         ShaderType, SpecializedMeshPipelineError,
     },
     shader::ShaderRef,
@@ -115,7 +115,9 @@ impl Material for DecalMaterial {
         // drawn on the surface, in front of it (the game's z bias)
         if let Some(depth) = descriptor.depth_stencil.as_mut() {
             depth.depth_write_enabled = Some(false);
-            depth.bias = DepthBiasState { constant: 8, slope_scale: 2.0, clamp: 0.0 };
+            // (held to crate::material::depth_bias_clamp: the user's report
+            // of 7 December 2026; HALO_RT_STRUCTURE_DEPTH_BIAS_CLAMP=0 the old)
+            depth.bias = crate::material::decal_depth_bias();
             // (HALO_RT_DECAL_DEBUG=2: seen through everything)
             if std::env::var("HALO_RT_DECAL_DEBUG").is_ok_and(|v| v == "2") {
                 depth.depth_compare = Some(bevy::render::render_resource::CompareFunction::Always);

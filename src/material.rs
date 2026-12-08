@@ -543,9 +543,48 @@ impl From<&HaloTransparentMaterial> for HaloTransparentKey {
 }
 
 /// A decal's depth bias (Bevy's reversed depth: toward the camera): the
-/// game's z bias of 8 is 8 depth units plus 2 times the polygon's slope.
+/// game's z bias of 8 is 8 depth units plus 2 times the polygon's slope,
+/// the whole held to [`depth_bias_clamp`].
 const DECAL_DEPTH_BIAS: bevy::render::render_resource::DepthBiasState =
     bevy::render::render_resource::DepthBiasState { constant: 8, slope_scale: 2.0, clamp: 0.0 };
+
+/// The most the decals' and the structure's transparent surfaces' depth
+/// bias moves a fragment toward the camera, in depth units (Bevy's reversed
+/// depth, `near / distance`, the near plane 0.1 m: about 1 mm at 1 m, 2.5 cm
+/// at 5 m, 10 cm at 10 m). The user's report of 7 December 2026: thin white
+/// horizontal lines above, beside and across c10's walls and in a floor's
+/// corner on c40 (c10_1796699527563.png, c10_1796699528484.png,
+/// c10_1796699543754.png, c40_1796702327799.png) were the structure's hidden
+/// light strips (`c10light dim white`, `dim blue`, `b40_light_25green`) half
+/// a metre to a metre behind the walls, at the camera's height and so seen
+/// edge-on, where the slope-scaled bias, unclamped, has no bound and drew
+/// them through the wall. A coplanar surface (the b40 strip in its wall's
+/// plane) needs far less than this.
+/// `HALO_RT_STRUCTURE_DEPTH_BIAS_CLAMP=<depth units>`, `0` unclamped, as
+/// before (decals too).
+const DEPTH_BIAS_CLAMP: f32 = 1e-4;
+
+/// [`DEPTH_BIAS_CLAMP`], or the switch's value; read once.
+pub fn depth_bias_clamp() -> f32 {
+    static CLAMP: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+        depth_bias_clamp_from(std::env::var("HALO_RT_STRUCTURE_DEPTH_BIAS_CLAMP").ok().as_deref())
+    });
+    *CLAMP
+}
+
+/// The clamp a switch's text asks for: a finite number not below 0 (0 no
+/// clamp), else the default.
+fn depth_bias_clamp_from(text: Option<&str>) -> f32 {
+    text.and_then(|text| text.trim().parse::<f32>().ok())
+        .filter(|clamp| clamp.is_finite() && *clamp >= 0.0)
+        .unwrap_or(DEPTH_BIAS_CLAMP)
+}
+
+/// The decals' and the structure's transparent surfaces' depth bias:
+/// [`DECAL_DEPTH_BIAS`] held to [`depth_bias_clamp`].
+pub fn decal_depth_bias() -> bevy::render::render_resource::DepthBiasState {
+    bevy::render::render_resource::DepthBiasState { clamp: depth_bias_clamp(), ..DECAL_DEPTH_BIAS }
+}
 
 /// The level structure's transparent surfaces' depth bias, toward the
 /// camera as a decal's (reversed depth, the same sign): a surface in the
@@ -596,11 +635,12 @@ impl Material for HaloTransparentMaterial {
         if key.bind_group_data.decal
             && let Some(depth_stencil) = descriptor.depth_stencil.as_mut()
         {
-            depth_stencil.bias = DECAL_DEPTH_BIAS;
+            depth_stencil.bias = decal_depth_bias();
         } else if key.bind_group_data.structure
             && let Some(depth_stencil) = descriptor.depth_stencil.as_mut()
         {
             depth_stencil.bias = STRUCTURE_DEPTH_BIAS;
+            depth_stencil.bias.clamp = depth_bias_clamp();
         }
         // (a meter's blend takes a constant colour, its tint, which the
         // shader applies: tint mode 1, src times the tint's alpha plus what's
@@ -874,5 +914,20 @@ impl Material for GlassSkyMask {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_bias_clamp_switch() {
+        assert_eq!(depth_bias_clamp_from(None), DEPTH_BIAS_CLAMP);
+        assert_eq!(depth_bias_clamp_from(Some("0")), 0.0);
+        assert_eq!(depth_bias_clamp_from(Some(" 2e-4 ")), 2e-4);
+        assert_eq!(depth_bias_clamp_from(Some("-1")), DEPTH_BIAS_CLAMP);
+        assert_eq!(depth_bias_clamp_from(Some("inf")), DEPTH_BIAS_CLAMP);
+        assert_eq!(depth_bias_clamp_from(Some("yes")), DEPTH_BIAS_CLAMP);
     }
 }

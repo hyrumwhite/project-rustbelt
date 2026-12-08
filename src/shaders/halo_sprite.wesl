@@ -41,7 +41,7 @@ struct HaloSprite {
 // follows the camera on some levels) rewrite no material
 // (src/fog.rs HaloFog::layers: the camera's planar density left out, found
 // here from the view. Every copy of this struct the same:
-// halo_transparent.wesl, halo_sprite.wesl)
+// halo_transparent.wesl, halo_sprite.wesl, halo_decal.wesl)
 struct HaloFogLayers {
     atmospheric_color: vec4<f32>,
     atmospheric: vec4<f32>,

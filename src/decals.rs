@@ -4,9 +4,10 @@
 //! ([`halo_bridge::Decal`]: quads, bitmap, blend, colour, intensity). Each
 //! becomes a mesh of its own, kept from frame to frame by its datum index,
 //! drawn unlit over the lit, traced picture (the transparent pass, before
-//! DLSS and the fog) with its framebuffer blend: bullet holes and blood
-//! multiply the light on the surface as they would its colour; burns' glows
-//! add radiance (`shaders/halo_decal.wesl`). Decals are not in the
+//! DLSS, after the environment fog) with its framebuffer blend: bullet holes
+//! and blood multiply the light on the surface as they would its colour;
+//! burns' glows add radiance; each faded by the fog at its depth
+//! ([`decal_fog`], `shaders/halo_decal.wesl`). Decals are not in the
 //! ray-traced scene, so reflections don't show them.
 //!
 //! The level's own decals (permanent: c10's blood) the game makes as their
@@ -52,6 +53,9 @@ struct DecalParams {
     /// framebuffer blend function, what a displayed 1 is written as, 1 to cut away
     /// below half the bitmap's alpha
     mode: Vec4,
+    /// x: 1 to fade by the environment fog at the decal's depth (see
+    /// [`decal_fog`])
+    fog: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
@@ -66,7 +70,32 @@ pub struct DecalMaterial {
     #[texture(1)]
     #[sampler(2)]
     map: Handle<Image>,
+    /// the game's environment fog ([`crate::fog::fog_layers`], shared): the
+    /// decal fades by its own (see [`decal_fog`])
+    #[storage(3, read_only)]
+    fog: Handle<bevy::render::storage::ShaderBuffer>,
     blend: u8,
+}
+
+/// Whether decals fade by the environment fog at their own depth. The
+/// user's report of 7 December 2026, "Decals are rendered before fog"
+/// (c10_1796700066662.png, c10_1796700149797.png: c10's swamp, a blood
+/// decal in the mist at its full strength): the environment fog is laid on
+/// the picture before the transparent pass (src/fog.rs draw_fog_before,
+/// since 24 November), and decals, drawn in that pass, multiplied and added
+/// over the fogged picture. Now each fades toward its blend's neutral by
+/// the fog's coverage at its depth, as the level's transparent surfaces and
+/// the effects' sprites do (`shaders/halo_decal.wesl`); the water layer's
+/// (layer 4, which the game draws after its fog) as before.
+/// `HALO_RT_DECAL_FOG=0`: none, as before. Read once.
+fn decal_fog() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| decal_fog_from(std::env::var("HALO_RT_DECAL_FOG").ok().as_deref()));
+    *ON
+}
+
+/// The switch's text: off for `0`, else on.
+fn decal_fog_from(text: Option<&str>) -> bool {
+    text.is_none_or(|text| text.trim() != "0")
 }
 
 /// The pipeline a decal needs: its blend.
@@ -199,9 +228,12 @@ fn decal_params(decal: &Decal, radiance_scale: f32) -> DecalParams {
             decal.blend_function as f32,
             radiance_scale,
             if decal.layer == 3 { 1.0 } else { 0.0 },
-            // (HALO_RT_DECAL_DEBUG: each decal in magenta, to find them)
+            // (HALO_RT_DECAL_DEBUG: each decal in magenta, to find them,
+            // faded by the fog as the decal is)
             if std::env::var_os("HALO_RT_DECAL_DEBUG").is_some() { 1.0 } else { 0.0 },
         ),
+        // (the water layer's drawn after the game's fog)
+        fog: Vec4::new(if decal_fog() && decal.layer != 4 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0),
     }
 }
 
@@ -341,7 +373,7 @@ fn follow_decals(
                 decal.decal_index, decal.bitmap_index, decal.blend_function, decal.layer, decal.color, decal.intensity, decal.quad_count
             );
         }
-        let material = materials.add(DecalMaterial { params, map, blend: decal.blend_function });
+        let material = materials.add(DecalMaterial { params, map, fog: crate::fog::fog_layers(), blend: decal.blend_function });
         let entity = commands
             .spawn((
                 Name::new("Game decal"),
@@ -385,5 +417,18 @@ fn follow_decals(
                 material.params.mode.y = radiance_scale;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decal_fog_switch() {
+        assert!(decal_fog_from(None));
+        assert!(decal_fog_from(Some("1")));
+        assert!(!decal_fog_from(Some("0")));
+        assert!(!decal_fog_from(Some(" 0 ")));
     }
 }

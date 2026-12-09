@@ -530,6 +530,64 @@ void delta_time_objects_step(
 	*get_global_random_seed_address() = seed;
 }
 
+/* The Warthog's frame jumps (8 December 2026): a frame whose step crosses a
+tick with less than GAME_TIME_STEP_MINIMUM of the tick before it is not split
+(game_time.c: the tick's part would be too short a step for the continuous
+movers, which the tick's update moves by the whole step instead), and runs
+the tick alone; the vehicles and devices, which only a step between ticks
+places by the phase, stood at the tick's pose for that frame although its
+phase was a step on (at 144 frames a second on bloodgulch's drive, 56
+thousandths of a unit off the neighbours' motion in a frame, then caught up
+the next: the vehicle, its riders and the chase camera following it stood
+still for a frame; at 60 frames a second about once a tick in 500 while
+driving). Here they are placed by the phase as the step after a split tick
+places them. Drawing only: the next tick puts them back (vehicle_tick_begin,
+the devices' notes). */
+int delta_time_objects_place_after_tick(
+	void)
+{
+	static int enabled = -1;
+	short index;
+	unsigned long seed;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_PLACE_AFTER_TICK");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	if (!enabled || !game_time_systems_continuous())
+		return FALSE;
+	seed = *get_global_random_seed_address();
+	for (index = 0; index < object_header_data->count; index++)
+	{
+		struct object_header_datum *header = (struct object_header_datum *)object_header_data->data + index;
+		long object_index;
+		short system;
+
+		if (!header->identifier ||
+			!TEST_FLAG(header->flags, _object_header_active_bit) ||
+			TEST_FLAG(header->flags, _object_header_being_created_bit) ||
+			TEST_FLAG(header->flags, _object_header_being_deleted_bit))
+		{
+			continue;
+		}
+		object_index = DATUM_INDEX_NEW(index, header->identifier);
+		system = object_continuous_system(object_index);
+		if ((system != _game_time_system_vehicles && system != _game_time_system_devices) ||
+			!game_time_system_continuous(system) || object_get(object_index)->object.parent_object_index != NONE)
+		{
+			continue;
+		}
+		if (system == _game_time_system_vehicles)
+			vehicle_movement_step(object_index);
+		else
+			device_movement_step(object_index);
+	}
+	*get_global_random_seed_address() = seed;
+	return TRUE;
+}
+
 /* the continuous vehicles (delta_time.h), each by `f` */
 static void delta_time_vehicles_each(
 	void (*f)(long vehicle_index))
@@ -1226,6 +1284,10 @@ void delta_time_trace_frame(
 	fflush(delta_time_globals.trace);
 }
 
+/* observer.c's (its parameters' timers: five) */
+void observer_get_trace(short local_player_index, real *checked_focus_distance, real *focus_distance, real *timer,
+	real parameter_timers[], real *raw_focus_distance);
+
 /* HALO_DELTA_TIME_TRACE_CAMERA=1: the camera drawn each frame
 (render_interpolation.c's render_interpolation_camera), with the way it went */
 void delta_time_trace_camera(
@@ -1244,9 +1306,19 @@ void delta_time_trace_camera(
 	}
 	if (!enabled || !delta_time_trace_enabled())
 		return;
-	fprintf(delta_time_globals.trace, "  camera frame=%ld tick=%ld phase=%.6f player=%d way=%s position=%.5f,%.5f,%.5f forward=%.5f,%.5f,%.5f\n",
+	fprintf(delta_time_globals.trace, "  camera frame=%ld tick=%ld phase=%.6f player=%d way=%s position=%.5f,%.5f,%.5f forward=%.5f,%.5f,%.5f",
 		delta_time_trace_frame_index, game_time_get(), render_interpolation_fraction(), (int)local_player_index,
 		branch, position->x, position->y, position->z, forward->i, forward->j, forward->k);
+	/* (the observer's focus distances: placed, its own, the penetration
+		check's; observer.c's observer_get_trace) */
+	{
+		real checked, own, timer, raw;
+		real timers[8];
+
+		observer_get_trace(local_player_index, &checked, &own, &timer, timers, &raw);
+		fprintf(delta_time_globals.trace, " focus=%.5f,%.5f,%.5f", checked, own, raw);
+	}
+	fprintf(delta_time_globals.trace, "\n");
 }
 
 /* the first-person weapon's tick state and its ahead copy's for the next fp

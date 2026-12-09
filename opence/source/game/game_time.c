@@ -149,6 +149,27 @@ is carried into the next, and a crossing step is split at its tick only
 when both parts are longer) */
 #define GAME_TIME_STEP_MINIMUM 1e-3
 
+/* port: the shortest part of a crossing step split at its tick
+(GAME_TIME_STEP_MINIMUM; HALO_DELTA_TIME_TEST_SPLIT_MINIMUM=<ticks> a longer
+one, for the harness: a crossing step's part before its tick shorter than it
+runs unsplit, as GAME_TIME_STEP_MINIMUM's do in play only now and then;
+scripts/delta/hogdrive.sh) */
+static double game_time_step_split_minimum(
+	void)
+{
+	static double minimum = -1.0;
+
+	if (minimum < 0.0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_TEST_SPLIT_MINIMUM");
+
+		minimum = GAME_TIME_STEP_MINIMUM;
+		if (text && atof(text) > GAME_TIME_STEP_MINIMUM && atof(text) < 0.5)
+			minimum = atof(text);
+	}
+	return minimum;
+}
+
 /* port: the speed the Rust port's game_speed sets (hs_runtime_port_game_fields) */
 void game_time_port_game_fields(
 	unsigned long *fields)
@@ -537,7 +558,7 @@ static real game_time_update_steps(
 		decisions are made there), the rest a step after it, which moves on
 		from what the tick decided. With no system continuous, or a step that
 		ends on the tick (30 Hz, 60 Hz), one step: Phase 0's. */
-		boolean split = whole && phase_after >= GAME_TIME_STEP_MINIMUM && 1.0 - phase_before >= GAME_TIME_STEP_MINIMUM &&
+		boolean split = whole && phase_after >= GAME_TIME_STEP_MINIMUM && 1.0 - phase_before >= game_time_step_split_minimum() &&
 			game_time_systems_continuous() != 0;
 		short part;
 
@@ -568,6 +589,11 @@ static real game_time_update_steps(
 				game_time_globals->local_time++;
 				/* the distributed netcode's per-tick state */
 				network_distributed_tick();
+				/* (a crossing step not split, run on past the tick: what only a
+				step between ticks places, placed by the phase it left;
+				delta_time.c) */
+				if (!split && game_time_steps.phase >= GAME_TIME_STEP_MINIMUM)
+					delta_time_objects_place_after_tick();
 			}
 			if (delta_time_trace_enabled())
 			{
@@ -758,6 +784,9 @@ void game_time_update(
 		(port/linux/game/render_interpolation.c). The frames of one tick share
 		the fraction, so what they hang off is drawn where they put it. */
 		render_interpolation_frame_begin();
+		/* port: (the drawn poses traced, as delta mode's above: the old
+		drawing measured against it; nothing when not traced) */
+		delta_time_trace_frame();
 		game_frame(game_time_get_speed()*time_delta_sec);
 		render_interpolation_frame_end();
 	}

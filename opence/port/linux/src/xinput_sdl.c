@@ -585,7 +585,12 @@ frame's steps start: port/linux/game/delta_time.h):
 	grenade@<tick>                 the other grenades taken (the black button held 3 ticks)
 	action@<from>:<to>             the action button held (X: entering a vehicle, picking up)
 	melee@<tick>                   a melee (the B button held 3 ticks)
-(<to> excluded). */
+	look@<from>:<to>=<x>,<y>       the right stick (-1 to 1; x to the right, y up): a
+	                               turn as a player's, by the frame's time
+(<to> excluded). HALO_TEST_INPUT_FACING_FREE=1: a yaw item holds the facing
+only from its <from> to a tick after its <to> (the vehicle camera's pitch
+autolevel and limits as a player has them otherwise; by default from its
+<from> on). */
 #define TEST_MOVE_ITEMS 32
 enum
 {
@@ -597,7 +602,8 @@ enum
 	_test_move_throw,
 	_test_move_grenade,
 	_test_move_action,
-	_test_move_melee
+	_test_move_melee,
+	_test_move_look
 };
 static struct
 {
@@ -657,6 +663,8 @@ static void test_move_parse(const char *text)
 		}
 		else if (sscanf(item, "yaw@%lf:%lf=%lf,%lf,%lf", &from, &to, &a, &b, &pitch) >= 4)
 			kind = _test_move_yaw;
+		else if (sscanf(item, "look@%lf:%lf=%lf,%lf", &from, &to, &a, &b) == 4)
+			kind = _test_move_look;
 		else if (sscanf(item, "%lf:%lf=%lf,%lf", &from, &to, &a, &b) == 4)
 			kind = _test_move_stick;
 		if (kind < 0)
@@ -680,13 +688,17 @@ time, so a run repeated differently by the frames' timing) */
 int test_input_facing_scripted(void)
 {
 	int index;
+	int free = getenv("HALO_TEST_INPUT_FACING_FREE") && getenv("HALO_TEST_INPUT_FACING_FREE")[0] == '1';
 
 	if (!game_time_initialized() || !game_in_progress())
 		return 0;
 	for (index = 0; index < test_move_item_count; index++)
 	{
-		if (test_move_items[index].kind == _test_move_yaw && (double)game_time_get() >= test_move_items[index].from)
+		if (test_move_items[index].kind == _test_move_yaw && (double)game_time_get() >= test_move_items[index].from &&
+			(!free || (double)game_time_get() < test_move_items[index].to + 1.0))
+		{
 			return 1;
+		}
 	}
 	return 0;
 }
@@ -711,7 +723,9 @@ static void test_move_gamepad(XINPUT_GAMEPAD *pad)
 
 		if (test_move_items[index].kind == _test_move_yaw)
 		{
-			if (t >= from)
+			/* (HALO_TEST_INPUT_FACING_FREE=1: let go a tick after its end) */
+			if (t >= from && !(getenv("HALO_TEST_INPUT_FACING_FREE") && getenv("HALO_TEST_INPUT_FACING_FREE")[0] == '1' &&
+				t >= to + 1.0))
 			{
 				double f = to > from ? (t - from) / (to - from) : 1.0;
 				double yaw;
@@ -760,6 +774,10 @@ static void test_move_gamepad(XINPUT_GAMEPAD *pad)
 			break;
 		case _test_move_melee:
 			pad->bAnalogButtons[XINPUT_GAMEPAD_B] = 255;
+			break;
+		case _test_move_look:
+			pad->sThumbRX = (SHORT)(test_move_items[index].a * 32767.0);
+			pad->sThumbRY = (SHORT)(test_move_items[index].b * 32767.0);
 			break;
 		}
 	}

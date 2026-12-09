@@ -194,6 +194,12 @@ int delta_time_note_bsp_stale(short noted_bsp_index);
 /* game.c's game_step, a step between ticks: every continuous object's
 movement alone (the player's bipeds are moved before it) */
 void delta_time_objects_step(void);
+/* game_time.c's: after a step that crossed a tick and ran on past it
+unsplit (the part before the tick too short to be a step of its own), the
+continuous vehicles and devices placed by the phase it left, as a step after
+the tick places them; FALSE when nothing was to be done
+(HALO_DELTA_TIME_PLACE_AFTER_TICK=0: left at the tick's pose, the old) */
+int delta_time_objects_place_after_tick(void);
 /* game.c's game_step, around the tick of a step that crosses one: each
 continuous object that a step placed between ticks is put back where the
 last tick left it (before), and where the tick leaves it is noted (after):

@@ -183,6 +183,24 @@ struct interpolated_object
 	snapshot and at the one before (render_interpolation_mouths) */
 	real mouth_aperture;
 	real previous_mouth_aperture;
+	/* delta time's vehicles (render_interpolation_vehicle_guesses): the tick
+	whose ahead pose a frame drew between ticks; whether that ahead was kept
+	at the snapshot after it (nodes' seventh place); the tick whose frames
+	start from it, moved onto the root's latest place (nodes' sixth place,
+	its rotations in rotations' fifth; NONE: none) */
+	long ahead_drawn_tick;
+	boolean snapshot_ahead_kept;
+	long guess_tick;
+	boolean guess_rotations_valid;
+	/* (its parent at the latest snapshot, and the tick whose snapshot found
+	it changed after a frame drawn between ticks: render_interpolation_seat_spread) */
+	long snapshot_parent_index;
+	long parent_changed_tick;
+	/* (the phase the pose last drawn was drawn at, and with a seat changed the
+	phase that pose stands at a tick before: render_interpolation_seat_spread;
+	the pose itself in nodes' sixth place) */
+	real drawn_fraction;
+	real seat_from_phase;
 };
 
 struct interpolated_camera
@@ -492,6 +510,124 @@ static void render_interpolation_store_values(
 	record->values_tick = interpolation_tick;
 }
 
+/* Delta time's vehicles (the Warthog's frame jumps, 8 December 2026): a
+vehicle and what it carries are drawn between the tick's pose and the next
+tick's worked out ahead with the input as it stands (vehicles.c's
+vehicle_movement_step; render_interpolation_vehicle_aheads, the local
+facing). When the input changes between the last frame before a tick and the
+tick (a throttle pressed, let go or reversed), or the tick does what the
+ahead copy did not (a rider's action or overlay animation starting), the
+tick's pose is not the last ahead drawn, and the drawn pose jumped the
+difference in one frame: on bloodgulch at the reverse a wheel's node 13 to 16
+thousandths of a unit off its neighbours in a frame, the driver's 10 to 15,
+against 2 to 4 on the old drawing, which spreads every change over a tick. So
+at each snapshot, for an object whose root is a continuous vehicle and whose
+last ahead a frame drew between ticks, that ahead (nodes' seventh place) is
+kept, moved with its root from the root's last snapshot to its latest
+(nodes' sixth place, its rotations in rotations' fifth); when it is not the
+tick's pose, the frames of the tick go from it to the new ahead by the phase
+in place of from the tick's pose: the difference spread over the tick. A
+change of input in the middle of a tick is still drawn by the phase (the
+ahead worked out again). Only after a frame drawn between ticks: a run
+stepped a whole tick at a time draws none, and is drawn as before.
+HALO_DELTA_TIME_VEHICLE_GUESS=0: from the tick's pose (the old). */
+static boolean render_interpolation_vehicle_guess_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_VEHICLE_GUESS");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
+}
+
+static boolean render_interpolation_vehicle_guess_wanted(
+	long object_index)
+{
+	long root_index;
+
+	if (!render_interpolation_vehicle_guess_enabled() ||
+		!game_time_system_continuous(_game_time_system_animation) ||
+		!game_time_system_continuous(_game_time_system_vehicles))
+	{
+		return FALSE;
+	}
+	root_index = object_get_ultimate_parent(object_index);
+	return root_index != NONE && object_continuous_system(root_index) == _game_time_system_vehicles &&
+		object_moves_continuously(root_index);
+}
+
+/* (at a snapshot: each kept ahead moved onto its root's latest place, and
+those the tick did not bear out marked: above) */
+static void render_interpolation_vehicle_guesses(void)
+{
+	struct object_iterator iterator;
+	struct object_datum *object;
+
+	object_iterator_new(&iterator, _object_mask_all, 0);
+	while ((object = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.index);
+		long root_index, root_absolute_index;
+		struct interpolated_object *record;
+		struct interpolated_object const *root_record;
+		real_matrix4x3 const *kept;
+		real_matrix4x3 const *latest;
+		real_matrix4x3 *guess;
+		real_matrix4x3 inverse, map;
+		boolean differs = FALSE;
+		short node_index;
+
+		if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+			continue;
+		record = &interpolated_objects[absolute_index];
+		if (record->object_index != iterator.index || record->tick != interpolation_tick || !record->snapshot_ahead_kept)
+			continue;
+		root_index = object_get_ultimate_parent(iterator.index);
+		root_absolute_index = root_index == NONE ? NONE : DATUM_INDEX_TO_ABSOLUTE_INDEX(root_index);
+		if (root_absolute_index < 0 || root_absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)
+			continue;
+		root_record = &interpolated_objects[root_absolute_index];
+		if (root_record->object_index != root_index || root_record->tick != interpolation_tick ||
+			!root_record->snapshot_ahead_kept)
+		{
+			continue;
+		}
+		/* (the kept ahead was posed where its root stood at the last tick, the
+		root's snapshot before: render_interpolation_ahead_pose) */
+		matrix4x3_inverse(&root_record->nodes[(root_record->latest ^ 1) * root_record->node_capacity], &inverse);
+		matrix4x3_multiply(&root_record->nodes[root_record->latest * root_record->node_capacity], &inverse, &map);
+		kept = record->nodes + 6 * record->node_capacity;
+		latest = record->nodes + record->latest * record->node_capacity;
+		guess = record->nodes + 5 * record->node_capacity;
+		for (node_index = 0; node_index < record->node_count; node_index++)
+		{
+			matrix4x3_multiply(&map, &kept[node_index], &guess[node_index]);
+			/* (so written that a guess not a number differs) */
+			if (!(distance_squared(&guess[node_index].position, &latest[node_index].position) <= 1e-10f) ||
+				!(fabs(guess[node_index].forward.i - latest[node_index].forward.i) +
+				fabs(guess[node_index].forward.j - latest[node_index].forward.j) +
+				fabs(guess[node_index].forward.k - latest[node_index].forward.k) +
+				fabs(guess[node_index].up.i - latest[node_index].up.i) +
+				fabs(guess[node_index].up.j - latest[node_index].up.j) +
+				fabs(guess[node_index].up.k - latest[node_index].up.k) <= 1e-5f))
+			{
+				differs = TRUE;
+			}
+		}
+		/* (a guess not a number, or another pose altogether, is not drawn
+		from) */
+		if (differs && distance_squared(&guess[0].position, &latest[0].position) <= NODE_SNAP_DISTANCE * NODE_SNAP_DISTANCE)
+		{
+			record->guess_tick = interpolation_tick;
+			record->guess_rotations_valid = FALSE;
+		}
+	}
+}
+
 /* an object's next pose, worked out ahead (object_animation_ahead): kept
 with its latest snapshot, of as many nodes */
 static void render_interpolation_store_ahead(
@@ -511,6 +647,36 @@ static void render_interpolation_store_ahead(
 	record->ahead_tick = interpolation_tick;
 	record->ahead_rotations_valid = FALSE;
 	render_interpolation_store_values(object_index);
+}
+
+/* Delta time (the Warthog's frame jumps, 8 December 2026; scripts/delta/
+hogseat.sh): a unit getting into or out of a seat moves on that tick from the
+seat to where its new animation starts (b30's jeep: the player 0.40 world
+units, a marine 0.33), and drawn current it jumped there in one frame (419
+and 332 thousandths of a unit off its neighbours' motion at 144 frames a
+second, 86 to 142 at an entry, against 28 to 39 and 9 to 13 on the old
+drawing, which blends from the snapshot before and so spreads it over the
+tick). So for the tick after a snapshot that finds an object's parent
+changed, after a frame drawn between ticks, its frames go from the pose last
+drawn (kept at the snapshot in nodes' sixth place, moved back by what moves
+the drawn pose since the tick) to its ahead, from the phase that pose was
+drawn at a tick before to the end of the tick: the move spread over the tick,
+as the old drawing spreads it, and current again by its end. (From the
+snapshot before, the drawing went a tick back first: the pose last drawn was
+current.) Not when the two are different poses (nodes further apart in the
+root's frame than a tick allows). HALO_DELTA_TIME_SEAT_SPREAD=0: from the
+tick's pose (the old). */
+static boolean render_interpolation_seat_spread_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_SEAT_SPREAD");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
 }
 
 void render_interpolation_tick(void)
@@ -562,8 +728,9 @@ void render_interpolation_tick(void)
 		}
 		if (record->node_capacity < node_count)
 		{
-			/* (the two snapshots, the drawn, the ahead, the now) */
-			real_matrix4x3 *nodes = realloc(record->nodes, 5 * node_count * sizeof(real_matrix4x3));
+			/* (the two snapshots, the drawn, the ahead, the now, the guess or a
+			seat's pose last drawn, the ahead kept) */
+			real_matrix4x3 *nodes = realloc(record->nodes, 7 * node_count * sizeof(real_matrix4x3));
 			struct interpolation_rotation *rotations;
 
 			if (!nodes)
@@ -572,7 +739,7 @@ void render_interpolation_tick(void)
 				continue;
 			}
 			record->nodes = nodes;
-			rotations = realloc(record->rotations, 4 * node_count * sizeof(struct interpolation_rotation));
+			rotations = realloc(record->rotations, 5 * node_count * sizeof(struct interpolation_rotation));
 			if (!rotations)
 			{
 				record->object_index = NONE;
@@ -585,6 +752,30 @@ void render_interpolation_tick(void)
 		continuing = record->object_index == iterator.index &&
 			record->node_count == node_count &&
 			record->tick == previous_tick;
+		/* (delta time's vehicles: the last ahead a frame drew kept, before
+		the next is made: render_interpolation_vehicle_guesses) */
+		record->snapshot_ahead_kept = FALSE;
+		record->guess_tick = NONE;
+		/* (delta time: a seat taken or left, render_interpolation_seat_spread) */
+		record->parent_changed_tick = NONE;
+		if (continuing && record->snapshot_parent_index != object->object.parent_object_index &&
+			record->ahead_drawn_tick == previous_tick && render_interpolation_seat_spread_enabled())
+		{
+			/* (the pose last drawn, the frame's: kept, and the vehicles' guess
+			left out for this tick) */
+			memcpy(record->nodes + 5 * record->node_capacity, record->nodes + 2 * record->node_capacity,
+				node_count * sizeof(real_matrix4x3));
+			record->seat_from_phase = record->drawn_fraction - 1.0f;
+			record->parent_changed_tick = interpolation_tick;
+		}
+		record->snapshot_parent_index = object->object.parent_object_index;
+		if (continuing && record->ahead_tick == previous_tick && record->ahead_drawn_tick == previous_tick &&
+			record->parent_changed_tick != interpolation_tick && render_interpolation_vehicle_guess_wanted(iterator.index))
+		{
+			memcpy(record->nodes + 6 * record->node_capacity, record->nodes + 3 * record->node_capacity,
+				node_count * sizeof(real_matrix4x3));
+			record->snapshot_ahead_kept = TRUE;
+		}
 		if (continuing)
 		{
 			record->latest ^= 1;
@@ -625,6 +816,7 @@ void render_interpolation_tick(void)
 		memcpy(record->latest_values, object->object.outgoing_function_values, sizeof(record->latest_values));
 		memcpy(record->latest_colors, object->object.outgoing_change_colors, sizeof(record->latest_colors));
 	}
+	render_interpolation_vehicle_guesses();
 
 	/* delta time's animation system: each root's next pose, and its
 	children's, worked out ahead (objects.c) */
@@ -1138,13 +1330,20 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 	long object_index,
 	struct interpolated_object *record)
 {
+	/* (a seat taken or left at the tick: from the pose last drawn,
+	render_interpolation_seat_spread) */
+	boolean seat = record->parent_changed_tick == interpolation_tick;
 	boolean now = record->now_tick == interpolation_tick;
-	real_matrix4x3 const *latest = record->nodes + (now ? 4 : record->latest) * record->node_capacity;
+	/* (a vehicle's tick not as guessed: from the guess, render_interpolation_vehicle_guesses) */
+	boolean guessed = record->guess_tick == interpolation_tick && render_interpolation_vehicle_guess_enabled();
+	real_matrix4x3 const *latest = record->nodes + (guessed ? 5 : now ? 4 : record->latest) * record->node_capacity;
 	real_matrix4x3 const *ahead = record->nodes + 3 * record->node_capacity;
 	real_matrix4x3 *drawn = record->nodes + 2 * record->node_capacity;
-	struct interpolation_rotation *latest_rotations = record->rotations + (now ? 3 : record->latest) * record->node_capacity;
+	struct interpolation_rotation *latest_rotations = record->rotations +
+		(guessed ? 4 : now ? 3 : record->latest) * record->node_capacity;
 	struct interpolation_rotation *ahead_rotations = record->rotations + 2 * record->node_capacity;
-	boolean *latest_rotations_valid = now ? &record->now_rotations_valid : &record->rotations_valid[record->latest];
+	boolean *latest_rotations_valid = guessed ? &record->guess_rotations_valid :
+		now ? &record->now_rotations_valid : &record->rotations_valid[record->latest];
 	long root_index = object_get_ultimate_parent(object_index);
 	long root_absolute_index;
 	struct interpolated_object const *root_record;
@@ -1234,7 +1433,80 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 		if (snap)
 			record->snap_node = node_index;
 	}
-	if (snap)
+	/* (a seat taken or left: from the pose last drawn, where it stands now
+	before the move below, to the ahead, by the phase from the phase it was
+	drawn at a tick before; as before when they are different poses,
+	render_interpolation_seat_spread) */
+	if (seat && !snap)
+	{
+		real_matrix4x3 const *last = record->nodes + 5 * record->node_capacity;
+		real_matrix4x3 from[MAXIMUM_INTERPOLATED_NODES];
+		real_matrix4x3 back;
+		real t = (interpolation_fraction - record->seat_from_phase) / (1.0f - record->seat_from_phase);
+		boolean other = FALSE;
+
+		if (moved)
+			matrix4x3_inverse(&move, &back);
+		for (node_index = 0; node_index < record->node_count; node_index++)
+		{
+			if (moved)
+			{
+				matrix4x3_multiply(&back, &last[node_index], &from[node_index]);
+			}
+			else
+			{
+				from[node_index] = last[node_index];
+				from[node_index].position.x -= offset.i;
+				from[node_index].position.y -= offset.j;
+				from[node_index].position.z -= offset.k;
+			}
+		}
+		/* (the root may move from the seat by what a seat's change moves it,
+		up to twice a node's snap; another pose's nodes as the snap above) */
+		other = !(distance_squared(&from[0].position, &ahead[0].position) <= NODE_SNAP_DISTANCE * NODE_SNAP_DISTANCE * 4.0f);
+		for (node_index = 1; !other && node_index < record->node_count; node_index++)
+		{
+			real_point3d from_local, ahead_local;
+
+			matrix4x3_inverse_transform_point(&from[0], &from[node_index].position, &from_local);
+			matrix4x3_inverse_transform_point(&ahead[0], &ahead[node_index].position, &ahead_local);
+			other = !(distance_squared(&from_local, &ahead_local) <= NODE_SNAP_DISTANCE * NODE_SNAP_DISTANCE);
+		}
+		if (!(t >= 0.0f))
+			t = 0.0f;
+		else if (t > 1.0f)
+			t = 1.0f;
+		if (other)
+		{
+			seat = FALSE;
+		}
+		else
+		{
+			if (!record->ahead_rotations_valid)
+			{
+				for (node_index = 0; node_index < record->node_count; node_index++)
+					rotation_from_matrix(&ahead[node_index], &ahead_rotations[node_index]);
+				record->ahead_rotations_valid = TRUE;
+			}
+			for (node_index = 0; node_index < record->node_count; node_index++)
+			{
+				struct interpolation_rotation from_rotation;
+
+				rotation_from_matrix(&from[node_index], &from_rotation);
+				matrix_blend_rotations(&from[node_index], &ahead[node_index], &from_rotation,
+					&ahead_rotations[node_index], t, &drawn[node_index]);
+			}
+		}
+	}
+	else
+	{
+		seat = FALSE;
+	}
+	if (seat)
+	{
+		/* (drawn above) */
+	}
+	else if (snap)
 	{
 		memcpy(drawn, latest, record->node_count * sizeof(real_matrix4x3));
 	}
@@ -1330,6 +1602,11 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 	}
 	record->way = 'a';
 	record->blended_frame = interpolation_frame;
+	/* (drawn between ticks from this ahead: kept at the next snapshot, the
+	vehicles' guess above) */
+	if (interpolation_fraction > 0.0f)
+		record->ahead_drawn_tick = interpolation_tick;
+	record->drawn_fraction = interpolation_fraction;
 	return drawn;
 }
 
@@ -1884,6 +2161,92 @@ static struct observer_result const *render_interpolation_first_person_placed(
 	return &camera->blended;
 }
 
+/* Delta time's vehicles (the Warthog's frame jumps, 8 December 2026): the
+chase camera of a continuous vehicle's seat is drawn where the observer has
+it each frame (below), and with it the obstruction check's own unevenness.
+Pressed against the ground or a wall, the check's distance goes in steps
+(observer.c's observer_check_penetration: on bloodgulch's hard turn 0.04 to
+0.08 world units in one frame every few frames, up and down by a few
+hundredths between), and observer_ease_press takes every cut at once, so the
+drawn camera stepped in by them: 37 to 76 thousandths of a unit off its
+neighbours in a frame at 97 to 144 frames a second, against 10 to 18 on the
+old drawing, which blends the camera from its snapshots a tick apart and so
+spreads each cut over a tick. Here a cut is drawn spread the same way: the
+drawn distance falls toward the placed one with a time constant of one tick
+(of the observer's time), never stays further in than it, and follows a
+release (eased by observer_ease_press) at once. HALO_DELTA_TIME_PRESS_SPREAD=0:
+the cut at once (the old). */
+real observer_port_last_dtime(void); /* observer.c */
+real game_time_step_scale(void); /* game_time.c */
+void observer_get_trace(short local_player_index, real *checked_focus_distance, real *focus_distance, real *timer,
+	real parameter_timers[], real *raw_focus_distance); /* observer.c */
+
+static struct
+{
+	long unit_index;
+	/* (the interpolation frame it was drawn in, two a game frame: one not
+	drawn the game frame before starts again) */
+	long frame;
+	real distance;
+} render_interpolation_press_drawn[MAXIMUM_LOCAL_PLAYERS];
+
+static boolean render_interpolation_press_spread_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_PRESS_SPREAD");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
+}
+
+/* (a camera that follows its vehicle as it stands, placed again with its
+cuts spread: above; NULL to draw the observer's own) */
+static struct observer_result const *render_interpolation_press_spread(
+	short local_player_index,
+	long unit_index,
+	struct observer_result const *observer,
+	struct interpolated_camera *camera)
+{
+	real placed, own, timer, raw, dtime, drawn;
+	real timers[8];
+
+	/* (a run stepped a whole tick at a time, as the 30 Hz game: as before) */
+	if (!render_interpolation_press_spread_enabled() || !(game_time_step_scale() < 1.0f))
+	{
+		render_interpolation_press_drawn[local_player_index].unit_index = NONE;
+		return NULL;
+	}
+	observer_get_trace(local_player_index, &placed, &own, &timer, timers, &raw);
+	dtime = observer_port_last_dtime();
+	drawn = render_interpolation_press_drawn[local_player_index].distance;
+	if (render_interpolation_press_drawn[local_player_index].unit_index != unit_index ||
+		interpolation_frame - render_interpolation_press_drawn[local_player_index].frame > 2 || !(drawn > placed) ||
+		!(placed >= 0.0f) || !(drawn <= own))
+	{
+		/* (another seat or camera, a release, no cut, or not a number: the
+		placed distance) */
+		drawn = placed;
+	}
+	else if (dtime > 0.0f)
+	{
+		drawn = placed + (drawn - placed) * (real)exp(-(double)dtime * (double)TICKS_PER_SECOND);
+	}
+	render_interpolation_press_drawn[local_player_index].unit_index = unit_index;
+	render_interpolation_press_drawn[local_player_index].frame = interpolation_frame;
+	render_interpolation_press_drawn[local_player_index].distance = drawn;
+	if (drawn == placed)
+		return NULL;
+	camera->blended = *observer;
+	camera->blended.position.x -= observer->forward.i * (drawn - placed);
+	camera->blended.position.y -= observer->forward.j * (drawn - placed);
+	camera->blended.position.z -= observer->forward.k * (drawn - placed);
+	return &camera->blended;
+}
+
 static struct observer_result const *render_interpolation_blended_camera(
 	short local_player_index,
 	struct observer_result const *observer)
@@ -1926,9 +2289,13 @@ static struct observer_result const *render_interpolation_blended_camera(
 				object_continuous_system(root_index) == _game_time_system_vehicles &&
 				object_moves_continuously(root_index))
 			{
+				/* (its obstruction cuts spread: above) */
+				struct observer_result const *spread =
+					render_interpolation_press_spread(local_player_index, unit_index, observer, camera);
+
 				camera->valid = FALSE;
 				camera_trace(local_player_index, "now", observer);
-				return observer;
+				return spread ? spread : observer;
 			}
 		}
 	}

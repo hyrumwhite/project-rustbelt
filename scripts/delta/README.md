@@ -229,6 +229,24 @@ wanted: the seated sway, units.c's unit_seat_update). `HALO_TEST_INPUT=move:` ta
 `WEAPON='weapons\sniper rifle\sniper rifle'`. b30 runs part run to run (object indices differ),
 so hogstart.py picks the vehicle the player's cyborg sits in.
 
+The seventh session's report of 8 December 2026 (the Warthog's frame jumps at start, stop and
+turns):
+
+    MAX_FPS=144 scripts/delta/hogdrive.sh clock <label>  # bloodgulch's Warthog driven alone: throttle changed between ticks (start 130.37, stop 230.61, reverse 260.43, let go 300.52, start 330.29, stop 450.83), steering by the right stick (look@), a hard turn at 350-359 that presses the chase camera into the ground; on the clock with a frame cap, as in play (at a fixed rate the observer still goes by the wall clock); `old` for the old path
+    python scripts/delta/hogdrawn.py <trace> [--events a,b,...] [--series ...] [--frames a:b]  # per drawn frame: the vehicle and its forward in the world, the camera and its forward, the vehicle in the camera's frame, the driver in the vehicle's frame, the driver's and the vehicle's own nodes (largest node) in their roots' frames; jumps per event window against the steady 99th percentile, and the largest jumps
+    scripts/delta/hogseat.sh <rate> <label> + hogseat.py  # seats taken and left (b30), as before
+
+`HALO_TEST_INPUT=move:` takes `look@<from>:<to>=<x>,<y>` (the right stick: a turn as a player's, by
+the frame's time) and, with `HALO_TEST_INPUT_FACING_FREE=1`, a `yaw@` item holds the facing only
+until a tick after its end (the vehicle camera's pitch autolevel and limits as in play; by default a
+yaw item holds the facing from its start on, and test_input_facing_scripted leaves them out). The
+old path now writes `pose` lines too (game_time.c: trace only), so hogdrawn.py reads both paths.
+`camera` lines carry `focus=<placed>,<own>,<check>`: the observer's focus distance as placed, as
+its command asks, and as the obstruction check allows. `HALO_DELTA_TIME_TEST_SPLIT_MINIMUM=0.05`
+(harness only) makes a crossing step's part before its tick shorter than 0.05 ticks run unsplit, as
+those under 0.001 do in play now and then: `unsplit` frames to measure
+HALO_DELTA_TIME_PLACE_AFTER_TICK by.
+
 `lift.sh` takes `BSP` (default 11): b40's shaft lift of the playtest is `BSP=4 TICKS=1700
 TELEPORT=22.7,-103.88,49,180 LIFT_COMMAND="(device_group_set lift_a_position 1)"` (b40_lift4800,
 its platform the root node, 34 units down).

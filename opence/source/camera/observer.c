@@ -1701,6 +1701,13 @@ void observer_update(
 	return;
 }
 
+/* port: the time the observer's last update passed (seconds; delta time's
+drawn chase camera, port/linux/game/render_interpolation.c) */
+real observer_port_last_dtime(void)
+{
+	return observer_globals.dtime;
+}
+
 /* port: for the interpolation trace (port/linux/game/bevy_bridge.c,
 HALO_INTERPOLATION_TRACE): the focus distance the observer's last update
 placed the camera at after the penetration check (and observer_ease_press),

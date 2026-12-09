@@ -218,7 +218,7 @@ also compared with the old path's, which must match exactly.
 | `items`: weapons, equipment and garbage in free motion (since 5 December the pose made again before a moving item's step, `HALO_DELTA_TIME_ITEM_STALE_NODES=1` the old) | continuous | 2 | the same |
 | `bipeds`: other bipeds on foot (AI, bodies): since 4 December the tick kept whole (state noted at its end, put back at the next start), the steps between drawn, a drawn-only correction spreading the difference | continuous in pose, 30 Hz in state | 2 | the same |
 | `devices`: machines' positions, lift riders (the tick's note keyed by object and tick, put back before the tick's scripts, taken at its end; group values put back after each step; the ahead copy at the next tick's position) | continuous | 2 | the same |
-| `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase) | continuous in pose, 30 Hz in physics | 2 | the same |
+| `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase; since 8 December placed after an unsplit crossing step too, `HALO_DELTA_TIME_PLACE_AFTER_TICK=0` the old; a tick not as guessed drawn from the guess, `HALO_DELTA_TIME_VEHICLE_GUESS=0`; the chase camera's obstruction cuts spread over a tick, `HALO_DELTA_TIME_PRESS_SPREAD=0`; a seat's change spread over a tick, `HALO_DELTA_TIME_SEAT_SPREAD=0`) | continuous in pose, 30 Hz in physics | 2 | the same |
 | `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick; since 6 December a speaking unit's mouth drawn a tick behind (`HALO_DELTA_TIME_MOUTH_BLEND=0` the old) and an AI turning on the spot turned in its ahead pose (`HALO_DELTA_TIME_TURN_AHEAD=0` the old); since 7 December a shotgun's next shell in the first-person ahead copy (`HALO_DELTA_TIME_SHELL_AHEAD=0` the old) and a first-person state the ahead copy did not foresee eased in from the pose drawn (`HALO_DELTA_TIME_FP_CORRECTION=0` the old) | continuous in pose | 3 | the same |
 | `aim`: the local player's aim and look in the drawn pose from the frame's input | drawn only | 4 | the same |
 | `functions`: object function values, change colours, wheels and suspension as drawn | drawn only | 4 | the same |
@@ -1305,3 +1305,164 @@ Open, found on the way (both in the delta drawing before these changes too):
   at an entry, against 3 to 35 on the old drawing. Not looked into.
 
 Not verified: a Ghost or tank, AI-driven vehicles with riders, a play session.
+
+### Vehicle frame jumps (8 December 2026)
+
+The user, b40 at about 60 game frames a second (55 to 60 drawn), driving in
+third person: "warthog start/stop, turning still exhibits frame jumping ...
+with or without additional occupants/enemies, and regardless of floor type. It
+even happened while airborne off a jump." The captures (b40_17967843* and
+b40_17967845*) are 4 to 5 ticks apart and cannot show a single frame; their
+notes say 60 game frames against 55 drawn a second.
+
+**Harness: what is drawn.** `scripts/delta/hogdrive.sh` drives bloodgulch's
+Warthog alone with the throttle changed between ticks (start 130.37, stop
+230.61, reverse 260.43, let go 300.52, start 330.29, stop 450.83) and the
+steering by the right stick (`look@`, new in `HALO_TEST_INPUT=move:`; with
+`HALO_TEST_INPUT_FACING_FREE=1` the camera's pitch autolevel and limits act as
+in play), including a hard turn (350 to 359) that presses the chase camera into
+the ground; on the clock with a frame cap (`MAX_FPS`), as in play: at a fixed
+rate the observer still goes by the wall clock and the camera is not
+comparable. `scripts/delta/hogdrawn.py` reads each drawn frame's `pose` and
+`camera` lines and gives the jump (hogstart.py's: a frame's move off its
+neighbours' velocities by game time, thousandths of a unit) of the vehicle in
+the world and its forward, the camera and its forward, the vehicle in the
+camera's frame (what the eye sees), the driver in the vehicle's frame, and the
+largest of the driver's and of the vehicle's own nodes (wheels, suspension,
+steering, gun) in their roots' frames; and the frames whose step crossed a
+tick unsplit (below). The old path now writes `pose` lines too (trace only),
+so the old drawing is the old path itself, at the same frame rate; `camera`
+lines carry the observer's focus distances (`focus=placed,own,check`).
+
+**What does not jump.** The vehicle's drawn root and the unpressed camera do not
+jump at a start, a stop, a reverse or a stick turn: 0.4 to 1.3 thousandths
+against 0.1 to 1.5 on the old path at 60, 97 and 144 (table below). A stick
+turn's start and end are a step in the camera's turning rate in both (6 to 13
+in delta, 4 to 10 old: the old blend smooths it over a tick); not a fault.
+
+**Four faults found, all in the delta drawing; fixed, each behind a switch.**
+
+1. **A crossing step run unsplit left the vehicle at the tick's pose for a
+   frame** (`HALO_DELTA_TIME_PLACE_AFTER_TICK`, =0 the old; delta_time.c
+   `delta_time_objects_place_after_tick`, called from game_time.c). A frame
+   whose step crosses a tick with less than `GAME_TIME_STEP_MINIMUM` (0.001
+   tick) of the tick before it is not split (the tick's part would be too
+   short a step for the continuous movers; the player's tick moves the player
+   by the whole step instead). Vehicles and devices are placed by the phase
+   only in a step between ticks (`vehicle_movement_step`,
+   `device_movement_step`), so for that frame they stood at the tick's pose
+   although the phase was a step on, and caught up the frame after; the chase
+   camera, which follows the vehicle as it stands, stood with it: the whole
+   picture stops for a frame and jumps. A one-in-several-hundred-ticks event
+   on the clock, never at a fixed integer rate (which is why no earlier pass
+   saw it): the viewer-paced run had 2 in 560 ticks; the unfixed 97 run below
+   had one, at the stop: vehicle 84.5, camera 85.5 thousandths in one frame
+   (8.5 cm). At 60 frames a second the stall is up to half a tick of the
+   vehicle's travel. Now, after such a step's tick, the continuous vehicles and
+   devices are placed by the phase it left, as a step after a split tick places
+   them (drawing only; the next tick puts them back). Measured with
+   `HALO_DELTA_TIME_TEST_SPLIT_MINIMUM=0.05` (harness only: 77 to 92 such
+   frames a run): at those frames vehicle / camera largest 82.1 / 81.7 (mean
+   31.5) before, 1.1 / 2.2 (mean 0.3 / 0.4) after at 97; 49.6 / 49.2 (mean 19.4)
+   before, 0.8 / 15.3 (mean 0.2 / 0.5; the 15 is the hard turn's press) after
+   at 144.
+2. **The chase camera's obstruction cuts drawn at once**
+   (`HALO_DELTA_TIME_PRESS_SPREAD`, =0 the old; render_interpolation.c
+   `render_interpolation_press_spread`). Pressed against the ground, the
+   obstruction check's distance goes in steps of 0.04 to 0.08 units every few
+   frames (on both paths); `observer_ease_press` takes each cut at once, and
+   the delta camera, the observer's as it stands, stepped in with them, where
+   the old path blends the camera from snapshots a tick apart. Now the drawn
+   distance falls toward the placed one with a time constant of one tick (of
+   the observer's time) and follows a release at once (drawing only; steps of
+   less than a tick only). Hard turn, the vehicle in the camera's frame,
+   largest: 76.2 before, 9.2 after, 12.0 old at 144; 76.6,
+   16.1, 19.7 at 97; at 60 (a tick is two frames) 36.3, 32.3, 25.4.
+3. **A vehicle's tick not the one guessed** (`HALO_DELTA_TIME_VEHICLE_GUESS`,
+   =0 the old; render_interpolation.c `render_interpolation_vehicle_guesses`
+   and `render_interpolation_ahead_pose`). When the input changes between the
+   last frame before a tick and the tick (a throttle pressed, let go or
+   reversed), or the tick does what the ahead copy did not (a rider's action
+   or overlay animation), the tick's pose is not the last ahead drawn and the
+   vehicle's nodes and its riders jumped the difference in one frame. Now the
+   last ahead a frame drew is kept at the snapshot, moved with the root from
+   its last snapshot to its latest, and when the tick's pose differs the tick's
+   frames go from it to the new ahead by the phase. Not covered: an input
+   change in the middle of a tick is still drawn by the phase (the ahead
+   worked out again; tried as a fading correction, it fought the ahead's own
+   frame-to-frame variation, which follows the vehicle's drawn orientation, and
+   made the driver's nodes worse, so left out).
+4. **A seat taken or left drawn at once** (`HALO_DELTA_TIME_SEAT_SPREAD`, =0
+   the old; render_interpolation.c `render_interpolation_seat_spread_enabled`,
+   `render_interpolation_ahead_pose`): open from the last pass. On the tick a
+   unit gets out of the jeep its state moves 0.40 units (the player; a marine
+   0.33) from the seat to where its animation starts, which the old path blends
+   over a tick and delta drew in one frame. Now for the tick after a snapshot
+   that finds an object's parent changed, its frames go from the pose last
+   drawn (moved back by what moves the drawn pose since the tick) to the ahead,
+   from the phase that pose was drawn at to the tick's end; not when they are
+   different poses. (From the snapshot before, tried first, an entering marine
+   went a tick back.)
+
+Drive (`hogdrive.sh`, clock, bloodgulch), jump in thousandths: steady 99th
+percentile, then the largest in each window (start, stop, reverse: event -3 to
++15 ticks; turn: 350 to 362). "Before" is the same build with the four switches
+at 0.
+
+| Rate | Run | Vehicle p99 / start / stop / reverse | Vehicle in camera p99 / turn | Driver's nodes p99 / start / reverse | Vehicle's nodes p99 / stop / reverse |
+|---|---|---|---|---|---|
+| 60 | old | 1.12 / 0.15 / 0.60 / 1.50 | 7.99 / 25.4 | 3.01 / 0.89 / 3.09 | 4.54 / 2.39 / 3.91 |
+| 60 | before | 1.16 / 0.57 / 0.75 / 1.12 | 3.76 / 36.3 | 2.72 / 3.95 / 13.2 | 6.26 / 4.83 / 16.2 |
+| 60 | now | 0.98 / 0.61 / 0.69 / 0.95 | 3.98 / 32.3 | 2.55 / 1.63 / 8.45 | 3.97 / 2.33 / 7.96 |
+| 97 | old | 0.98 / 0.17 / 0.66 / 1.25 | 2.61 / 19.7 | 1.40 / 0.56 / 2.52 | 2.75 / 1.76 / 2.16 |
+| 97 | before | 0.95 / 0.47 / **84.7** / 1.15 | 0.99 / 76.6 | 1.77 / 3.28 / 8.90 | 5.97 / 6.96 / 11.2 |
+| 97 | now | 1.03 / 0.46 / 0.65 / 1.22 | 0.71 / 16.1 | 2.01 / 3.17 / 7.30 | 2.98 / 1.94 / 10.9 |
+| 144 | old | 0.57 / 0.10 / 0.46 / 0.73 | 1.44 / 12.0 | 0.89 / 0.36 / 1.38 | 1.41 / 1.26 / 1.67 |
+| 144 | before | 0.60 / 0.37 / 0.42 / 0.57 | 0.28 / 76.2 | 0.97 / 2.20 / 10.5 | 5.49 / 5.21 / 12.9 |
+| 144 | now | 0.59 / 0.39 / 0.42 / 0.62 | 0.28 / 9.2 | 1.15 / 2.28 / 4.41 | 1.74 / 1.40 / 9.52 |
+
+(The 84.7 is fault 1, at the one unsplit frame of that run.) The vehicle's nodes
+at a reverse stay 2 to 4 times the old path's (fault 3's mid-tick part), about
+1 cm in a frame on a wheel.
+
+Seats (`hogseat.sh`, b30's jeep; world jump in one frame at each change of
+parent; b30 parts run to run, so the marines' events differ between runs):
+
+| Rate | Run | Player out / in | Marine 1 out / in | Marine 2 out / in |
+|---|---|---|---|---|
+| 60 | old | 106 / 27 | 83 / 16 | 35 / 23 |
+| 60 | before | 428 / 139 | 317 / 33 | 326 / - |
+| 60 | now | 90 / 36 | 72 / 37 | 17 / 31 |
+| 144 | old | 41 / 10 | 31 / 12 | 14 / 9 |
+| 144 | before | 456 / 88 | 332 / 100 | 84 / - |
+| 144 | now | 50 / - | 62 / 12 | 58 / - |
+
+The riders' starts on b30 (`MAP=b30 hogstart.sh`, 144, rider in the vehicle's
+frame, steady p99 / three starts): now 0.84-1.13 / 0.6-3.3, old 0.83-1.36 /
+0.4-2.8, before 0.71-7.20 / 0.6-12.0 (the before run's 12.0 and 8.7 are the
+driver's action animation starting and a marine's, the open item of the last
+pass, now spread by the guess). The driver's own steady p99 on bloodgulch: 1.15
+now at 144 against 0.89 old.
+
+**Checks.** `vehicle.sh` old against fixed 30: 900 ticks identical.
+`hogstart.sh` (bloodgulch) old against fixed 30: 640 identical; fixed 30 and
+144 with the four switches at 0 against on: 640 identical each (drawing only);
+fixed 30's `pose` lines identical with and without the switches (its `camera`
+lines differ between two runs of the same build alike: the observer goes by the
+wall clock at a fixed rate). The new C checked for implicit declarations.
+`hogdrive.sh` itself does not repeat on any path (the camera's autolevel,
+which it leaves on, goes by the frame's time). Not run: check mode (no
+simulated system changed), the viewer's tests (no Rust changed), a play
+session, b40 itself, a scripted jump (airborne).
+
+**What this does and does not explain.** Of the user's words, fault 1 is a
+true whole-picture "frame jump" of the vehicle and the chase camera, at random
+moments while moving (more often as the game's frames wander near a tick's
+end), not tied to starts, stops or turns; faults 3 and 2 are tied to input
+changes and to turns near ground or walls; fault 4 to seats. None of the
+vehicle's own motion at a start, stop or turn was found to jump on bloodgulch.
+Open: a mid-tick input change still moves a wheel's node 2 to 4 times as much
+in one frame as the old path; kept AI bipeds are not placed after an unsplit
+step (as the vehicles now are); the viewer's own pacing (the notes' 60 game
+frames against 55 drawn a second: one game frame in twelve never shown, the
+next drawn frame stepping two) is outside this harness and not measured here.

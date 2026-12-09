@@ -560,28 +560,53 @@ const DECAL_DEPTH_BIAS: bevy::render::render_resource::DepthBiasState =
 /// edge-on, where the slope-scaled bias, unclamped, has no bound and drew
 /// them through the wall. A coplanar surface (the b40 strip in its wall's
 /// plane) needs far less than this.
-/// `HALO_RT_STRUCTURE_DEPTH_BIAS_CLAMP=<depth units>`, `0` unclamped, as
-/// before (decals too).
+/// The decals' clamp; the structure's is [`STRUCTURE_DEPTH_BIAS_CLAMP`].
+/// `HALO_RT_STRUCTURE_DEPTH_BIAS_CLAMP=<depth units>` sets both, `0`
+/// unclamped, as before.
 const DEPTH_BIAS_CLAMP: f32 = 1e-4;
 
-/// [`DEPTH_BIAS_CLAMP`], or the switch's value; read once.
-pub fn depth_bias_clamp() -> f32 {
-    static CLAMP: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+/// The structure's transparent surfaces' clamp: [`DEPTH_BIAS_CLAMP`]'s
+/// tenth (about 1 mm at 3 m, 2.5 cm at 15 m, 25 cm at 50 m). The playtest
+/// of 8 December 2026 (c10_1796785253347.png, camera -18.20,-33.00,2.52
+/// in BSP 2): a thin pale horizontal line on c10 left of the cyan console
+/// was `c10light dim blue`'s top strip (z 2.79, y -16.31), a hidden light
+/// strip 0.6 world units (1.8 m) behind the wall the camera saw through the
+/// window (`c10_glass floor dark`) at about 52 m, edge-on at the camera's
+/// height, where [`DEPTH_BIAS_CLAMP`] still moves a fragment 2.7 m toward
+/// the camera. The b40 strip in its wall's plane needs no more than a hair
+/// of depth (Bevy's 32-bit float depth, a few ulps of `near / distance`).
+/// `HALO_RT_STRUCTURE_DEPTH_BIAS_CLAMP=1e-4` as it was (the decals as
+/// they are).
+const STRUCTURE_DEPTH_BIAS_CLAMP: f32 = 1e-5;
+
+/// The switch's clamp, if it is set to one; read once.
+fn depth_bias_clamp_switch() -> Option<f32> {
+    static CLAMP: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
         depth_bias_clamp_from(std::env::var("HALO_RT_STRUCTURE_DEPTH_BIAS_CLAMP").ok().as_deref())
     });
     *CLAMP
 }
 
-/// The clamp a switch's text asks for: a finite number not below 0 (0 no
-/// clamp), else the default.
-fn depth_bias_clamp_from(text: Option<&str>) -> f32 {
-    text.and_then(|text| text.trim().parse::<f32>().ok())
-        .filter(|clamp| clamp.is_finite() && *clamp >= 0.0)
-        .unwrap_or(DEPTH_BIAS_CLAMP)
+/// The decals' clamp: [`DEPTH_BIAS_CLAMP`], or the switch's value.
+pub fn depth_bias_clamp() -> f32 {
+    depth_bias_clamp_switch().unwrap_or(DEPTH_BIAS_CLAMP)
 }
 
-/// The decals' and the structure's transparent surfaces' depth bias:
-/// [`DECAL_DEPTH_BIAS`] held to [`depth_bias_clamp`].
+/// The structure's transparent surfaces' clamp:
+/// [`STRUCTURE_DEPTH_BIAS_CLAMP`], or the switch's value.
+pub fn structure_depth_bias_clamp() -> f32 {
+    depth_bias_clamp_switch().unwrap_or(STRUCTURE_DEPTH_BIAS_CLAMP)
+}
+
+/// The clamp a switch's text asks for: a finite number not below 0 (0 no
+/// clamp), else none (the defaults).
+fn depth_bias_clamp_from(text: Option<&str>) -> Option<f32> {
+    text.and_then(|text| text.trim().parse::<f32>().ok())
+        .filter(|clamp| clamp.is_finite() && *clamp >= 0.0)
+}
+
+/// The decals' depth bias: [`DECAL_DEPTH_BIAS`] held to
+/// [`depth_bias_clamp`].
 pub fn decal_depth_bias() -> bevy::render::render_resource::DepthBiasState {
     bevy::render::render_resource::DepthBiasState { clamp: depth_bias_clamp(), ..DECAL_DEPTH_BIAS }
 }
@@ -640,7 +665,7 @@ impl Material for HaloTransparentMaterial {
             && let Some(depth_stencil) = descriptor.depth_stencil.as_mut()
         {
             depth_stencil.bias = STRUCTURE_DEPTH_BIAS;
-            depth_stencil.bias.clamp = depth_bias_clamp();
+            depth_stencil.bias.clamp = structure_depth_bias_clamp();
         }
         // (a meter's blend takes a constant colour, its tint, which the
         // shader applies: tint mode 1, src times the tint's alpha plus what's
@@ -922,12 +947,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn depth_bias_clamp_switch() {
-        assert_eq!(depth_bias_clamp_from(None), DEPTH_BIAS_CLAMP);
-        assert_eq!(depth_bias_clamp_from(Some("0")), 0.0);
-        assert_eq!(depth_bias_clamp_from(Some(" 2e-4 ")), 2e-4);
-        assert_eq!(depth_bias_clamp_from(Some("-1")), DEPTH_BIAS_CLAMP);
-        assert_eq!(depth_bias_clamp_from(Some("inf")), DEPTH_BIAS_CLAMP);
-        assert_eq!(depth_bias_clamp_from(Some("yes")), DEPTH_BIAS_CLAMP);
+    fn depth_bias_clamp_text() {
+        assert_eq!(depth_bias_clamp_from(None), None);
+        assert_eq!(depth_bias_clamp_from(Some("0")), Some(0.0));
+        assert_eq!(depth_bias_clamp_from(Some(" 2e-4 ")), Some(2e-4));
+        assert_eq!(depth_bias_clamp_from(Some("-1")), None);
+        assert_eq!(depth_bias_clamp_from(Some("inf")), None);
+        assert_eq!(depth_bias_clamp_from(Some("yes")), None);
+        assert!(STRUCTURE_DEPTH_BIAS_CLAMP < DEPTH_BIAS_CLAMP);
     }
 }

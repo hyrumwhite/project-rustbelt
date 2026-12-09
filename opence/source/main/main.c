@@ -3263,6 +3263,7 @@ static void main_game_render(
 	lock_global_random_seed();
 	collision_log_continue_period(TRUE);
 	sound_render();
+	frame_parts_mark(_frame_part_sound); /* port: HALO_FRAME_PARTS_LOG */
 	force_single_screen = game_engine_force_single_screen();
 	last_local_player_index = NONE;
 
@@ -3460,6 +3461,7 @@ void main_loop(
 		}
 
 		profile_frame_start();
+		frame_parts_mark(_frame_part_start); /* port: HALO_FRAME_PARTS_LOG */
 		input_frame_begin();
 		input_update();
 		input_abstraction_update();
@@ -3532,7 +3534,13 @@ void main_loop(
 				{
 					debug_keys_update();
 					cheats_update();
-					player_control_update((real)main_globals.halt_time_scale*main_globals.seconds_elapsed);
+					frame_parts_mark(_frame_part_input);
+					{
+						unsigned long long section_started = frame_parts_clock();
+
+						player_control_update((real)main_globals.halt_time_scale*main_globals.seconds_elapsed);
+						frame_parts_section("player_control", section_started);
+					}
 
 					connection = main_globals.connection;
 					if (connection>_game_connection_local && connection<=_game_connection_network_server && !network_game_client_end_frame())
@@ -3542,6 +3550,7 @@ void main_loop(
 					}
 
 					game_time_update((real)main_globals.halt_time_scale*main_globals.seconds_elapsed);
+					frame_parts_mark(_frame_part_simulation);
 
 					render_frame = main_globals.main_menu_scenario_loaded ||
 						(main_globals.halt_time_scale &&
@@ -3565,6 +3574,7 @@ void main_loop(
 					observer_update((real)main_globals.halt_time_scale*main_globals.seconds_elapsed);
 					collision_log_end_period();
 					game_engine_update_non_deterministic((real)main_globals.halt_time_scale*main_globals.seconds_elapsed);
+					frame_parts_mark(_frame_part_camera);
 				}
 
 				if (main_globals.saving_map)
@@ -3578,6 +3588,7 @@ void main_loop(
 					render_interpolation_frame_begin();
 					main_game_render((double)main_globals.seconds_elapsed);
 					render_interpolation_frame_end();
+					frame_parts_mark(_frame_part_render);
 					profile_render_end();
 				}
 			}
@@ -3593,6 +3604,7 @@ void main_loop(
 			if (render_frame && !debug_no_drawing)
 			{
 				main_present_frame();
+				frame_parts_mark(_frame_part_present);
 			}
 
 			/* port: while the Bevy renderer holds the new map's ticks, nobody

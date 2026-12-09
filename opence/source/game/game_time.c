@@ -579,12 +579,17 @@ static real game_time_update_steps(
 				part_whole = part == 0;
 				game_time_steps.phase = part == 0 ? 0.0 : phase_after;
 			}
+			unsigned long long section_started = frame_parts_clock();
+
 			game_time_steps.scale = (real)part_scale;
 			game_time_steps.whole = part_whole ? 1 : 0;
 			game_step();
+			frame_parts_section(part_whole ? "step.whole" : "step.between", section_started);
 			if (part_whole)
 			{
+				section_started = frame_parts_clock();
 				render_interpolation_tick();
+				frame_parts_section("interpolation_tick", section_started);
 				game_time_globals->server_time++;
 				game_time_globals->local_time++;
 				/* the distributed netcode's per-tick state */
@@ -597,8 +602,10 @@ static real game_time_update_steps(
 			}
 			if (delta_time_trace_enabled())
 			{
+				section_started = frame_parts_clock();
 				delta_time_trace_step(game_time_steps.frame, game_time_globals->local_time, (real)part_scale,
 					part_whole ? 1 : 0, (real)game_time_steps.phase);
+				frame_parts_section("trace_step", section_started);
 			}
 		}
 	}
@@ -656,14 +663,27 @@ void game_time_update(
 		{
 			real frame_game_time = 0.0f;
 
+			unsigned long long section_started;
+
 			game_time_globals->last_local_time_elapsed = 0;
+			section_started = frame_parts_clock();
 			if (ticks_per_second > 0.f)
 				frame_game_time = game_time_update_steps(time_delta_sec, ticks_per_second);
+			frame_parts_section("steps", section_started);
 			/* (as below; the frame's game time is its steps') */
+			section_started = frame_parts_clock();
 			render_interpolation_frame_begin();
+			frame_parts_section("interpolation_frame_begin", section_started);
 			/* (the drawn poses traced: delta_time.c) */
+			section_started = frame_parts_clock();
 			delta_time_trace_frame();
-			game_frame(frame_game_time);
+			frame_parts_section("trace_frame", section_started);
+			{
+				unsigned long long section_started = frame_parts_clock();
+
+				game_frame(frame_game_time);
+				frame_parts_section("game_frame", section_started);
+			}
 			render_interpolation_frame_end();
 			return;
 		}
@@ -759,8 +779,13 @@ void game_time_update(
 
 					for (update_index = 0; update_index < server_updates; update_index++)
 					{
+						unsigned long long section_started = frame_parts_clock();
+
 						game_tick();
+						frame_parts_section("tick", section_started);
+						section_started = frame_parts_clock();
 						render_interpolation_tick();
+						frame_parts_section("interpolation_tick", section_started);
 						game_time_globals->server_time++;
 						game_time_globals->local_time++;
 						/* the distributed netcode's per-tick state */
@@ -787,7 +812,12 @@ void game_time_update(
 		/* port: (the drawn poses traced, as delta mode's above: the old
 		drawing measured against it; nothing when not traced) */
 		delta_time_trace_frame();
-		game_frame(game_time_get_speed()*time_delta_sec);
+		{
+			unsigned long long section_started = frame_parts_clock();
+
+			game_frame(game_time_get_speed()*time_delta_sec);
+			frame_parts_section("game_frame", section_started);
+		}
 		render_interpolation_frame_end();
 	}
 	else

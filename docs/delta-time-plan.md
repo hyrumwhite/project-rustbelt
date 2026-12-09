@@ -1575,3 +1575,109 @@ Not covered: the reload key pressed on an empty magazine (the game reloads on
 empty at once, so the key does not start it); other weapons' reloads that start
 by a path the predicate does not follow stay with the correction, now without
 its stopped frame.
+
+### The Warthog's jumps through the viewer (9 December 2026)
+
+The user, b30 with a gunner and a passenger, third person, on the build with
+c86c07c7: "It still jumps a few frames after about the first second of
+accelerating. It also jumps just after letting off the gas." The thirteen
+captures (b30_17968227* to *809287) come in bursts of three or four within half
+a second, each burst while the jeep gathers speed from rest (0.03 to 0.05
+units a tick). Their notes have no `frame timing:` line, and every one has more
+game frames than drawn frames in its second: 92/89, 97/86, 91/87, 97/91, 95/90,
+94/92, 100/90.
+
+**Harness: as played, by the wall clock.** `scripts/delta/hogplay.sh` (and
+`hogplay.py`, README): b30's jeep at the beach with two marines, through the
+viewer, the game's sound on, the real clock, the user's settings; throttle 3 s
+on, 2 s off, forward and reverse, seven times (by the game's scripted input, or
+by W and S through the viewer's own key path, `KEYS=`). Both sides traced a
+frame: the game's frame times and pacing (`G`), the viewer's look, the game
+frame shown, its camera and the jeep (`V`), and a new per-frame split of the
+game's frame (`HALO_FRAME_PARTS_LOG`, below).
+
+**Not reproduced.** With the game as the user runs it (no delta trace), in
+three drives (two by scripted input, one by the keys), the game's longest frame
+of work was 4.4 ms, the viewer's longest interval 14.2 ms, and in the windows
++0.5 to +1.5 s after throttle on and 0 to +0.5 s after letting off nothing
+stood out: the camera's largest jump by the wall clock 5 to 19 thousandths of a
+unit (steady 99th percentile 1.7 to 8.8), game and viewer frames one for one
+in every second (90/90 ... 87/87), 0 frames with the pacing off, no camera cut.
+Old path the same within noise. Ruled out on the way: the engine's sound
+(sound_render 0.01 to 0.6 ms in every frame, no rise at throttle changes), the
+tyres' skid sounds and particles (start about 0.5 s after the throttle, 4 sound
+starts a tick, no cost seen), the viewer (no long frame, no false camera cut,
+`HALO_RT_CUT_LOG`), step clamping (none outside hitches), the keyboard path.
+
+**What does make "a few frames" jump: a game hitch, made longer by the
+pacing.** The first runs had the full delta trace on, and its writes gave game
+frames of 5 to 73 ms every second or so (`frame_parts.txt`'s `trace_step`
+section, 5 to 10 ms; a 73 ms one at d1's tick 1868). Each was followed, in
+the viewer, by a frame shown two or more times and then steps of two to four
+game frames at once for 0.1 to 0.4 s (d1 at 1868: one frame shown 7 times, then
+a step of 76 ms of game time in one look and steps of 8 to 14 ms after; at 1582
+after a 19 ms frame: a frame shown 3 times among steps of 7 to 35 ms). The
+cause of the length: `overlay_shared` (d3d8_gl.c) takes the longest frame at
+once as the frame time it leads the viewer's look by, and forgets it by a
+sixteenth a frame; one 11 ms frame against frames of 3 put the lead (13.8 ms)
+over the viewer's interval (11.3), which turns the pacing off: 7 to 40 frames
+came back to back at 1 to 3 ms, and the viewer, which shows the frame whose
+overlay it has, showed them unevenly. On the old path the same. A hitch in the
+user's game would give exactly the notes' extra game frames (d1's seconds with
+hitches: 115/92, 103/86; o1's 99/94; clean runs one for one), which is the
+one piece of evidence tying the user's jumps to hitches; what hitches the
+user's game near throttle changes is not known.
+
+**Fixed (both paths): a hitch no longer turns the pacing off**
+(`HALO_BEVY_PACE_HITCH_CAP`, =0 the old; d3d8_gl.c `overlay_shared`): a frame
+longer than twice the estimate and a millisecond raises the estimate to that
+at most (a load lasting frames still raises it, doubling each frame). Not a
+delta drawing change; nothing in the simulation reads it. Measured with
+injected hitches (`HALO_BEVY_PACE_TEST_HITCH`, delta on the clock, 700 ticks
+of the drive):
+
+| Hitch | Run | Frames run unpaced | Repeats / skips (whole run) | Steps off the viewer's interval by > 3 ms | Skips in the 400 ms after each hitch |
+|---|---|---|---|---|---|
+| 15 ms every 1.5 s | old | 195 | 86 / 66 | 119 | 63 |
+| 15 ms every 1.5 s | capped | 1 | 73 / 17 | 91 | 12 |
+| 50 ms every 2.5 s | old | 267 | 106 / 83 | 127 | 83 |
+| 50 ms every 2.5 s | capped | 8 | 67 / 9 | 78 | 7 |
+| trace's own (5-10 ms) | old (`TRACE=light`) | 12 | 98 / 20 | 112 | |
+| trace's own (5-10 ms) | capped | 0 | 35 / 8 | 50 | |
+
+What stays: the hitch frame itself misses its look, so the viewer shows the
+frame before it again and then steps over it (the camera's largest jump by the
+wall clock at a hitch, median 47 against 56 thousandths at 15 ms, 112 against
+108 at 50 ms: unchanged within noise). The cap takes away the tenth to half a
+second of uneven frames after it, not the hitch.
+
+**For the next report: `HALO_RT_PLAY_TRACE=1`** (viewer, src/play_trace.rs):
+sets, before the game starts, `HALO_RT_FRAME_TRACE`, `HALO_FRAME_TRACE`,
+`HALO_FRAME_PARTS_LOG` (frames over 6 ms of work only, with their parts and
+sections, and every 5 s the mean and longest) and `HALO_FRAME_TIMING_LOG=1`,
+into `target/release/captures/trace_<ms>/` (about 3 MB a minute); each F9
+note then has a `play trace:` line with the traces' clock at the capture.
+`python scripts/delta/hogplay.py <that folder> --top 20` lists the jumps by the
+wall clock with the vehicle's speed and the game's long frame near each (its
+work and longest section). `HALO_FRAME_PARTS_LOG` (game, d3d8_gl.c
+`frame_parts_mark`, `frame_parts_section`; marks in main.c, render.c,
+game.c's `game_tick_call`, game_time.c): parts input, simulation, camera,
+sound, draw, export, render, present; sections each tick call, the steps, the
+trace, game_frame, player_control.
+
+**Found, not fixed: a soft ping started between ticks jumps the driver.** With
+the beach's enemies firing, the driver's soft ping (the flinch, `u=` slot
+`-1:8` to `105:0`/`106:0`) starts in a step between ticks (a projectile's hit,
+stepped every frame) and the ahead pose takes it at once: the driver's root in
+the jeep 11.8 and a node 43.4 thousandths in one frame (b30 1412.85, 1733.77,
+1715.53; at 1460.06, a ping starting on a tick, 8.5). The old path starts it
+on the tick and blends it over the tick. Not tied to the throttle, and the
+user saw jumps on b40 without enemies, so not taken for the report's cause.
+
+**Checks.** `vehicle.sh` old against fixed 30, 900 ticks identical (one old
+run of three parted from the others at 553, run to run; the next old run and
+fixed 30 identical); fixed 30 with `HALO_FRAME_PARTS_LOG` on (every frame)
+against off, 900 identical. The new C checked for implicit declarations. The
+viewer's tests: 86 pass. `HALO_RT_PLAY_TRACE` run once end to end (a capture's
+note carries the line). Not run: check mode (no simulated system changed), a
+play session, b40, the old path with injected hitches (the cap is shared).

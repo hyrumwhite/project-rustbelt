@@ -270,6 +270,33 @@ its platform the root node, 34 units down).
     python scripts/delta/compare.py device <30 Hz> <60> ... [--start T] # lift.sh's and door.sh's (each moving machine's travels; a lift's rider)
     python scripts/delta/compare.py vehicle <30 Hz> <60> ...           # vehicle.sh's (speed, stop, sit, jump, slalom; places by 5 cm, the slalom's by 2% of the way)
 
+## Through the viewer, by the wall clock (9 December 2026)
+
+    scripts/delta/hogplay.sh <old|clock|hz> <label>   # b30's jeep with a gunner and a passenger, through the viewer
+    python scripts/delta/hogplay.py <out> [--keys F] [--show a:b] [--top N]
+
+`hogplay.sh` plays as the user does: the viewer, the game's sound, the real clock, the user's own
+`settings.txt` and `config.toml` copied into a scratch APPDATA, the window at 2560x1440; the throttle
+3 s on and 2 s off, forward and reverse in turn (by `HALO_TEST_INPUT`, or with `KEYS=<viewer frame>`
+by W and S through the viewer's own input, `HALO_RT_TEST_KEYS`). It writes the game's `G` lines
+(`HALO_FRAME_TRACE`), the viewer's `V` lines (`HALO_RT_FRAME_TRACE`: the game frame shown, the camera,
+the nearest vehicle) and the game's `frame_parts.txt` (`HALO_FRAME_PARTS_LOG`, below). The delta
+trace is OFF by default (`TRACE=none`: written to NUL): its writes alone made game frames of 5 to
+70 ms every second or so (`TRACE=light`, `TRACE=full` keep it, for game-time readings with
+hogdrawn.py). `hogplay.py` reads a run (or a `HALO_RT_PLAY_TRACE` folder): per viewer frame the
+camera's and the vehicle's jumps by the viewer's clock and by the game time shown, repeats and
+skips, game frames run with the pacing off, steps off the viewer's interval, and per event window
+the largest; its top list names the game's long frame near each jump and its longest section.
+
+`HALO_FRAME_PARTS_LOG=<path>` (game; `HALO_FRAME_PARTS_LOG_MS`, default 8, 0 every frame): a frame's
+parts (input, simulation, camera, sound, draw, export, render, present) and sections (each of the
+tick's calls `tick.*`, `step.whole`/`step.between`, `steps`, `trace_step`, `trace_frame`,
+`interpolation_tick`, `game_frame`, `player_control`). `HALO_BEVY_PACE_TEST_HITCH=<ms>,<s>` makes a
+frame that much longer every that many seconds (a hitch to test the pacing with).
+
+`HALO_RT_PLAY_TRACE=1` (viewer): all of the above for a play session, in
+`target/release/captures/trace_<ms>/`, and each F9 note names the folder and the traces' clock.
+
 ## Checks
 
     # Phase 0: the old path against delta mode, every system on the tick

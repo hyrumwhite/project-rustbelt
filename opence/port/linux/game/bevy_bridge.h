@@ -228,4 +228,6 @@ object_get_features_in_sphere visits, during a recorded biped update */
 void bevy_bridge_features_call(void);
 void bevy_bridge_feature_object(long object_index);
 
+#include "frame_parts.h" /* HALO_FRAME_PARTS_LOG */
+
 #endif /* __BEVY_BRIDGE_H */

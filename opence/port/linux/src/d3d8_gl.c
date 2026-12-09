@@ -3272,6 +3272,7 @@ premultiplied. Present shares it. */
 
 #ifndef HALO_ANDROID
 #include "../game/bevy_bridge_protocol.h"
+#include "../game/frame_parts.h"
 
 unsigned char bevy_bridge_overlay_enabled(void);
 unsigned char *bevy_bridge_overlay_begin(unsigned long width, unsigned long height);
@@ -3291,6 +3292,14 @@ unsigned long bevy_bridge_frame_trace(unsigned long *tick, float *fraction);
 /* source/game/game_time.c (for the frame timing line's tick) */
 unsigned char game_time_initialized(void);
 long game_time_get(void);
+#else
+/* (HALO_FRAME_PARTS_LOG: not on Android) */
+void frame_parts_mark(int part);
+void frame_parts_mark(int part) { (void)part; }
+unsigned long long frame_parts_clock(void);
+unsigned long long frame_parts_clock(void) { return 0; }
+void frame_parts_section(char const *name, unsigned long long started);
+void frame_parts_section(char const *name, unsigned long long started) { (void)name; (void)started; }
 #endif
 
 /* -1 until first asked */
@@ -5339,6 +5348,27 @@ static void overlay_shared(void)
 	/* (a hitch, such as a load, is forgotten within a few frames) */
 	if (took > 50000000)
 		took = 50000000;
+	/* A frame far longer than the estimate (a hitch: a file written, a
+	sound loaded) raises it to twice the estimate and a millisecond at most:
+	taken whole, one frame of 11 ms against frames of 3 put the lead over
+	the viewer's interval and turned the pacing off for 7 to 40 frames,
+	which came back to back at 1 to 3 ms and were shown unevenly, a frame
+	twice and then two steps at once: the Warthog seen to jump for a few
+	frames (9 December 2026, docs/delta-time-plan.md). A longer load lasting
+	several frames still raises it within a few (doubling each frame).
+	HALO_BEVY_PACE_HITCH_CAP=0: the old, taken whole. */
+	{
+		static int cap = -1;
+
+		if (cap < 0)
+		{
+			const char *value = getenv("HALO_BEVY_PACE_HITCH_CAP");
+
+			cap = !(value && strcmp(value, "0") == 0);
+		}
+		if (cap && overlay_frame_time && took > 2 * overlay_frame_time + 1000000)
+			took = 2 * overlay_frame_time + 1000000;
+	}
 	overlay_frame_time = took > overlay_frame_time ? took : overlay_frame_time - (overlay_frame_time - took) / 16;
 }
 
@@ -5574,6 +5604,180 @@ static void frame_trace(Uint64 swap_started, Uint64 swap_ended)
 		swap_ended ? (long)((now_ns - swap_ended) / 1000) : -1,
 		now, overlay_pace_looked, overlay_pace_interval, overlay_pace_lead, overlay_pace_wait,
 		overlay_share_late);
+}
+
+/* HALO_FRAME_PARTS_LOG=<path>: where a frame's time went (the Warthog's
+jumps of 9 December 2026: a game frame of 73 ms left the overlay's pacing
+off for a tenth of a second). main.c and render.c mark the end of each part
+(bevy_bridge.h's _frame_part_*); a part not reached in a frame counts 0,
+its time going to the next part marked. A line in that file for each frame
+whose work (every part but the start and the present) is over HALO_FRAME_PARTS_LOG_MS
+(default 8; 0 for every frame): `F <performance counter at the frame's end,
+microseconds, as HALO_FRAME_TRACE's> <frame index> <tick> <fraction> work
+<ms> present <ms>` and each part's milliseconds by name; and every 5 s a
+`S` line: the frames, the work's mean and longest, and how many were over. */
+static struct
+{
+	int enabled; /* -1 until first asked */
+	FILE *file;
+	double threshold_ms;
+	Uint64 last; /* the last mark */
+	Uint64 parts[NUMBER_OF_FRAME_PARTS];
+	BOOL started;
+	Uint64 window_started;
+	unsigned long window_frames, window_over;
+	double window_work, window_longest;
+	struct
+	{
+		char const *name;
+		Uint64 total;
+		unsigned long count;
+	} sections[48];
+	int section_count;
+} frame_parts = { -1 };
+
+unsigned long long frame_parts_clock(void)
+{
+	return frame_parts.enabled > 0 ? SDL_GetTicksNS() : 0;
+}
+
+void frame_parts_section(char const *name, unsigned long long started)
+{
+	Uint64 now;
+	int index;
+
+	if (frame_parts.enabled <= 0 || !started)
+		return;
+	now = SDL_GetTicksNS();
+	for (index = 0; index < frame_parts.section_count; index++)
+	{
+		if (frame_parts.sections[index].name == name || strcmp(frame_parts.sections[index].name, name) == 0)
+			break;
+	}
+	if (index == frame_parts.section_count)
+	{
+		if (index == (int)(sizeof(frame_parts.sections) / sizeof(frame_parts.sections[0])))
+			return;
+		frame_parts.sections[index].name = name;
+		frame_parts.sections[index].total = 0;
+		frame_parts.sections[index].count = 0;
+		frame_parts.section_count++;
+	}
+	frame_parts.sections[index].total += now - (Uint64)started;
+	frame_parts.sections[index].count++;
+}
+
+static void frame_parts_write(void)
+{
+	static char const *const names[NUMBER_OF_FRAME_PARTS] =
+	{
+		"start", "input", "simulation", "camera", "sound", "draw", "export", "render", "present"
+	};
+	double work = 0.0;
+	unsigned long tick, index;
+	float fraction;
+	int part;
+
+	for (part = _frame_part_input; part < _frame_part_present; part++)
+		work += (double)frame_parts.parts[part] / 1e6;
+	/* (the time from the last present to the frame's start, `start`, is
+	listed but not work: it is main.c's 10 ms sleep a frame while the viewer
+	holds a new map's ticks) */
+	frame_parts.window_frames++;
+	frame_parts.window_work += work;
+	if (work > frame_parts.window_longest)
+		frame_parts.window_longest = work;
+	if (work > frame_parts.threshold_ms)
+	{
+		frame_parts.window_over++;
+		index = bevy_bridge_frame_trace(&tick, &fraction);
+		fprintf(frame_parts.file, "F %lu %lu %lu %.4f work %.3f present %.3f", overlay_microseconds(), index, tick,
+			(double)fraction, work, (double)frame_parts.parts[_frame_part_present] / 1e6);
+		for (part = 0; part < _frame_part_present; part++)
+			fprintf(frame_parts.file, " %s %.3f", names[part], (double)frame_parts.parts[part] / 1e6);
+		/* (the sections of 0.05 ms or more, with their calls) */
+		fputs(" |", frame_parts.file);
+		for (part = 0; part < frame_parts.section_count; part++)
+		{
+			if (frame_parts.sections[part].total >= 50000)
+				fprintf(frame_parts.file, " %s %.3f/%lu", frame_parts.sections[part].name,
+					(double)frame_parts.sections[part].total / 1e6, frame_parts.sections[part].count);
+		}
+		fputc('\n', frame_parts.file);
+	}
+	if (frame_parts.last - frame_parts.window_started >= 5000000000ULL)
+	{
+		if (frame_parts.window_frames)
+			fprintf(frame_parts.file, "S %lu frames %lu work mean %.3f longest %.3f over %lu\n", overlay_microseconds(),
+				frame_parts.window_frames, frame_parts.window_work / (double)frame_parts.window_frames,
+				frame_parts.window_longest, frame_parts.window_over);
+		fflush(frame_parts.file);
+		frame_parts.window_started = frame_parts.last;
+		frame_parts.window_frames = 0;
+		frame_parts.window_over = 0;
+		frame_parts.window_work = 0.0;
+		frame_parts.window_longest = 0.0;
+	}
+}
+
+void frame_parts_mark(int part)
+{
+	Uint64 now;
+
+	if (frame_parts.enabled < 0)
+	{
+		const char *path = getenv("HALO_FRAME_PARTS_LOG");
+		const char *threshold = getenv("HALO_FRAME_PARTS_LOG_MS");
+
+		frame_parts.enabled = path && *path && (frame_parts.file = fopen(path, "w")) != NULL;
+		frame_parts.threshold_ms = threshold && *threshold ? atof(threshold) : 8.0;
+		if (frame_parts.enabled)
+			setvbuf(frame_parts.file, NULL, _IOFBF, 1 << 16);
+	}
+	/* (testing: HALO_BEVY_PACE_TEST_HITCH=<ms>,<seconds>: a frame every
+	that many seconds made that much longer at its drawing's end, a hitch
+	for the overlay's pacing to meet: HALO_BEVY_PACE_HITCH_CAP) */
+	if (part == _frame_part_render)
+	{
+		static int test = -1;
+		static double test_ms, test_seconds;
+		static Uint64 test_last;
+
+		if (test < 0)
+		{
+			const char *value = getenv("HALO_BEVY_PACE_TEST_HITCH");
+
+			test = value && sscanf(value, "%lf,%lf", &test_ms, &test_seconds) == 2 && test_ms > 0.0 && test_seconds > 0.0;
+		}
+		if (test)
+		{
+			Uint64 clock = SDL_GetTicksNS();
+
+			if (!test_last)
+				test_last = clock;
+			else if ((double)(clock - test_last) >= test_seconds * 1e9)
+			{
+				test_last = clock;
+				SDL_DelayPrecise((Uint64)(test_ms * 1e6));
+			}
+		}
+	}
+	if (!frame_parts.enabled || part < 0 || part >= NUMBER_OF_FRAME_PARTS)
+		return;
+	now = SDL_GetTicksNS();
+	if (part == _frame_part_start)
+	{
+		if (frame_parts.started)
+			frame_parts_write();
+		else
+			frame_parts.window_started = now;
+		memset(frame_parts.parts, 0, sizeof(frame_parts.parts));
+		frame_parts.section_count = 0;
+		frame_parts.started = TRUE;
+	}
+	if (frame_parts.started && frame_parts.last)
+		frame_parts.parts[part] += now - frame_parts.last;
+	frame_parts.last = now;
 }
 
 /* a frame's end, after the present's swap (begun and ended at the times

@@ -31,6 +31,7 @@ mod lights;
 mod material;
 mod options;
 mod overlay;
+mod play_trace;
 mod reveal;
 mod screen_effect;
 mod sky;
@@ -382,6 +383,9 @@ fn main() -> AppExit {
         // SAFETY: at start-up, before any other thread runs
         unsafe { std::env::set_var("SOLARIK_PEARL_FILM", PEARL_FILM) };
     }
+    // (`HALO_RT_PLAY_TRACE`: the frame traces of a play session, for a
+    // report of jumps; before the game is launched, which inherits them)
+    play_trace::set_up();
     // (a thread: after the last set_var above)
     if let Some(dir) = &runtime_dir {
         bundle::prune_runtimes_in_background(dir);
@@ -1760,6 +1764,8 @@ fn capture(
     let game_log = if game.is_some() { capture_game_log() } else { Vec::new() };
     let note: String = std::iter::once(place.clone())
         .chain(rates)
+        // (HALO_RT_PLAY_TRACE's folder and clock: the capture's moment in its traces)
+        .chain(play_trace::note_line())
         // (follow mode's display: crate::display)
         .chain(display.map(|display| display.note_line()))
         .chain(times)

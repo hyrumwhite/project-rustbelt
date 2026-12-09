@@ -121,6 +121,7 @@ struct game_options;
 #include "cseries/cseries.h"
 #include "game/game.h"
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
+#include "frame_parts.h" /* port: HALO_FRAME_PARTS_LOG (port/linux/game) */
 #include "ai/ai.h"
 #include "bink/bink_playback.h"
 #include "bungie_net/network/transport.h"
@@ -313,6 +314,16 @@ long game_tick_call(
 	long kind,
 	real f)
 {
+	/* (HALO_FRAME_PARTS_LOG's sections: port/linux/game/frame_parts.h) */
+	static char const *const section_names[] =
+	{
+		"tick?", "tick.begin", "tick.data_check", "tick.cheats", "tick.quitting", "tick.allegiance",
+		"tick.units", "tick.distributed", "tick.ai", "tick.network_actors", "tick.players_before",
+		"tick.double_speed", "tick.effects", "tick.antennas", "tick.first_person", "tick.game_engine",
+		"tick.editor", "tick.coop", "tick.scripts", "tick.recorded_animations", "tick.objects",
+		"tick.players_after", "tick.hud", "tick.player_effects", "tick.end"
+	};
+	unsigned long long section_started = frame_parts_clock();
 	long result = 0;
 
 	switch (kind)
@@ -446,6 +457,8 @@ long game_tick_call(
 			break;
 	}
 	halo_sim_game_tick_note(kind, f, result);
+	if (section_started)
+		frame_parts_section(section_names[kind > 0 && kind < (long)NUMBEROF(section_names) ? kind : 0], section_started);
 
 	return result;
 }

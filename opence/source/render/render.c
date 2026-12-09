@@ -678,7 +678,9 @@ void render_frame(
 	(port/linux/game/bevy_bridge.c): once the windows are drawn, so that the
 	first-person weapon and hands it records are this frame's (with this
 	frame's camera), and before the frame ends, where the overlay is taken */
+	frame_parts_mark(_frame_part_draw); /* port: HALO_FRAME_PARTS_LOG */
 	bevy_bridge_export_frame(windoze, window_count);
+	frame_parts_mark(_frame_part_export);
 
 	halo_screen_ui_offset(TRUE);
 	progress_bar_eachframe();

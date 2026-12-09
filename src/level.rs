@@ -407,7 +407,7 @@ fn fixture_spot_look(fixture: &str) -> Option<FixtureSpotLook> {
 }
 /// Radiance of fully self-illuminated texels, relative to radiosity power
 /// (with the default emissive scale and exposure, about display white).
-const SELF_ILLUMINATION_RADIANCE: f32 = 2.5;
+pub(crate) const SELF_ILLUMINATION_RADIANCE: f32 = 2.5;
 
 /// Glowing see-through surfaces light the scene (play feedback: a50's dark
 /// ship; its holograms, energy doors and grav lift lit nothing): a

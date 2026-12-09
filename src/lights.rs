@@ -1459,7 +1459,241 @@ pub struct DynamicLightsPlugin;
 
 impl Plugin for DynamicLightsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DynamicLights>().init_resource::<ShownLights>().add_systems(Update, sync_lights);
+        app.init_resource::<DynamicLights>()
+            .init_resource::<ShownLights>()
+            .add_systems(Update, (sync_lights, sync_reflected_projectiles.after(sync_lights)));
+    }
+}
+
+/// Glowing projectiles in reflections: the game draws a plasma bolt, a
+/// needle's or a grenade's glow as sprites over the picture (the shared
+/// overlay), which no ray meets, and their lights' spheres are left out of
+/// mirrors and panes (`SolarikUnreflectedLight`: a light's sphere showed in
+/// b40's glass as a flat disc, play feedback of 3 November 2026), so glass
+/// and every other mirror showed none of them (the user on 8 December 2026:
+/// "Can we update glass to reflect plasma projectiles and grenades?"). Each
+/// glowing projectile (an object of the projectile type carrying a light the
+/// scene took this frame: its tag's light, the plasma bolts' lens flares',
+/// or its [`PROJECTILE_GLOWS`] row's) gets a small sphere a reflection's
+/// first ray alone meets (`RaytracingMask::REFLECTED`, its material marked
+/// `RayMaterialMarks::reflected_glow`, as Cortana's glow and the Jackals'
+/// shields have in crate::level): no light source (an instance so masked is
+/// none, `binder.rs`), unseen by the camera and every other ray, emitting
+/// its light's colour (at full channel, a share [`REFLECTED_PROJECTILE_WHITE`]
+/// of it white, as the sprites' cores are) at [`REFLECTED_PROJECTILE_RADIANCE`]
+/// times its row's share times [`reflected_projectile_scale`], where its
+/// object is drawn (its first node). By projectile tag name (a part of it):
+/// the sphere's radius (metres, about its sprite's core: a plasma pistol
+/// bolt's 0.14 m across 8 m off in c40, frozen, 9 December 2026) and its
+/// share; a radius of 0 none
+/// (the rocket, whose model is seen and whose flame is at its tail, not its
+/// middle). Others take [`REFLECTED_PROJECTILE_RADIUS`] and a share of 1.
+const REFLECTED_PROJECTILES: [(&str, f32, f32); 8] = [
+    ("weapons\\rocket launcher\\rocket", 0.0, 0.0),
+    ("weapons\\plasma pistol\\bolt", 0.07, 1.0),
+    ("weapons\\plasma rifle\\bolt", 0.07, 1.0),
+    ("weapons\\plasma rifle\\charged bolt", 0.15, 1.0),
+    ("weapons\\needler\\needle", 0.04, 1.0),
+    ("vehicles\\wraith\\wraith mortar", 0.35, 1.0),
+    ("weapons\\plasma grenade\\plasma grenade", 0.08, 1.0),
+    ("weapons\\frag grenade\\frag grenade", 0.04, 1.0),
+];
+/// A glowing projectile's stand-in radius (metres) when
+/// [`REFLECTED_PROJECTILES`] has no row for it.
+const REFLECTED_PROJECTILE_RADIUS: f32 = 0.08;
+/// A stand-in's radiance at full channel, before the share, the scale and
+/// the emissive scale: self-illumination's, as the reflected glows'.
+const REFLECTED_PROJECTILE_RADIANCE: f32 = crate::level::SELF_ILLUMINATION_RADIANCE;
+/// How much brighter than [`REFLECTED_PROJECTILE_RADIANCE`] a stand-in is:
+/// in c40's floor glass (frozen, a plasma pistol bolt 8 m off) at 4 a clear
+/// green dot under the bolt, at 10 no brighter to the eye (its green
+/// clipped).
+const REFLECTED_PROJECTILE_SCALE: f32 = 4.0;
+/// The share of a stand-in's colour that is white (see
+/// [`REFLECTED_PROJECTILES`]): at none a plasma pistol bolt's reflection was
+/// a flat green dot where the bolt itself is a white core in a green glow.
+const REFLECTED_PROJECTILE_WHITE: f32 = 0.35;
+
+/// The stand-ins' scale (`HALO_RT_REFLECTED_PROJECTILES=<scale>`,
+/// [`REFLECTED_PROJECTILE_SCALE`] by default; 0 none, as before). Read once.
+fn reflected_projectile_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| parse_projectile_scale(std::env::var("HALO_RT_REFLECTED_PROJECTILES").ok().as_deref()))
+}
+
+/// The stand-ins' scale from the switch's text: unset or not a finite number
+/// the default, else that number (none at 0 or under).
+fn parse_projectile_scale(text: Option<&str>) -> f32 {
+    text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(REFLECTED_PROJECTILE_SCALE, |v| v.max(0.0))
+}
+
+/// A projectile's stand-in radius and share by its tag's name (see
+/// [`REFLECTED_PROJECTILES`]).
+fn reflected_projectile_row(name: &str) -> (f32, f32) {
+    let name = name.to_ascii_lowercase();
+    REFLECTED_PROJECTILES
+        .iter()
+        .find(|(part, ..)| name.contains(part))
+        .map_or((REFLECTED_PROJECTILE_RADIUS, 1.0), |&(_, radius, share)| (radius, share))
+}
+
+/// A pooled stand-in (see [`REFLECTED_PROJECTILES`]).
+#[derive(Component)]
+struct ReflectedProjectile;
+
+/// Halo's projectile object type.
+const PROJECTILE_KIND: i16 = 5;
+
+/// Places the glowing projectiles' reflection-only stand-ins (see
+/// [`REFLECTED_PROJECTILES`]) from the lights `sync_lights` took this frame:
+/// one for each projectile (its brightest light's colour), pooled, the
+/// unused hidden (and so out of the rays' scene: crate::level's
+/// `sync_traced_visibility`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_reflected_projectiles(
+    mut commands: Commands,
+    link: Option<Res<BridgeLink>>,
+    level: Option<Res<BridgeLevel>>,
+    shown: Res<ShownLights>,
+    (settings, stats, active_bsp): (Res<LightingSettings>, Res<crate::level::LevelStats>, Res<crate::ActiveBsp>),
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut marks: ResMut<bevy_solarik::material_marks::RayMaterialMarks>,
+    mut placed: Query<(&mut Transform, &mut Visibility), With<ReflectedProjectile>>,
+    // (the sphere, the pool, and each projectile tag's row)
+    mut state: Local<(Option<Handle<Mesh>>, Vec<(Entity, Handle<StandardMaterial>)>, HashMap<u32, (f32, f32)>, String)>,
+) {
+    let scale = reflected_projectile_scale();
+    if scale <= 0.0 {
+        return;
+    }
+    let (mesh, pool, rows, scenario) = &mut *state;
+    let snapshot = link.as_ref().and_then(|link| link.latest.as_ref());
+    if let Some(snapshot) = snapshot
+        && snapshot.scenario_name != *scenario
+    {
+        rows.clear();
+        *scenario = snapshot.scenario_name.clone();
+    }
+    // (the projectiles in the map, by object)
+    let projectiles: HashMap<u32, &halo_bridge::Object> = snapshot
+        .into_iter()
+        .flat_map(|snapshot| snapshot.objects.iter())
+        .filter(|object| object.kind == PROJECTILE_KIND && object.object_flags & OBJECT_OUTSIDE_OF_MAP == 0)
+        .map(|object| (object.object_index, object))
+        .collect();
+    // (each projectile's brightest light; none at the world's origin, where
+    // the game holds objects not in the world: origin_glows)
+    let mut glows: Vec<(u32, [f32; 3], [f32; 3], f32)> = Vec::new();
+    for shown in &shown.0 {
+        if shown.left_out || shown.test || shown.static_light || shown.contrail || shown.light.first_person != 0 || shown.light.position == [0.0; 3] {
+            continue;
+        }
+        let light = &shown.light;
+        let Some(object) = projectiles.get(&light.object_index) else { continue };
+        let brightness = light.color.iter().copied().fold(0.0f32, f32::max);
+        if brightness <= 0.0 {
+            continue;
+        }
+        match glows.iter_mut().find(|glow| glow.0 == object.object_index) {
+            Some(glow) if glow.3 >= brightness => {}
+            Some(glow) => *glow = (object.object_index, light.position, light.color, brightness),
+            None => glows.push((object.object_index, light.position, light.color, brightness)),
+        }
+    }
+    let (_, lamps) = crate::level_lighting(&stats.map_name, active_bsp.0);
+    let mut used = 0;
+    for (object_index, position, color, brightness) in glows {
+        let Some(object) = projectiles.get(&object_index) else { continue };
+        let (radius, share) = *rows.entry(object.definition_index).or_insert_with(|| {
+            level.as_ref().and_then(|level| level.builder.cache.tag(object.definition_index).ok()).map_or((REFLECTED_PROJECTILE_RADIUS, 1.0), |tag| reflected_projectile_row(&tag.name))
+        });
+        if radius <= 0.0 || share <= 0.0 {
+            continue;
+        }
+        // (its colour at full channel)
+        let radiance = (Vec3::from(color) / brightness).lerp(Vec3::ONE, REFLECTED_PROJECTILE_WHITE) * REFLECTED_PROJECTILE_RADIANCE * share * scale * settings.emissive_scale * lamps;
+        let emissive = LinearRgba::rgb(radiance.x, radiance.y, radiance.z);
+        // (where its object is drawn this frame, its first node: a tag's
+        // light is there too, but a PROJECTILE_GLOWS light stands at the
+        // object's bounding centre, which is the tick's, ahead of the
+        // drawn needle or mortar by up to a tick's flight)
+        let drawn = snapshot
+            .filter(|_| object.node_count > 0)
+            .and_then(|snapshot| snapshot.nodes.get(object.first_node as usize))
+            .map(|node| node.position)
+            .filter(|place| *place != [0.0; 3])
+            .unwrap_or(position);
+        let transform = Transform::from_translation(Vec3::from(halo_to_bevy(drawn, METERS_PER_WORLD_UNIT))).with_scale(Vec3::splat(radius));
+        // (`HALO_RT_REFLECTED_PROJECTILES_LOG=1`: each stand-in, its light's
+        // place beside its object's middle and first node)
+        if std::env::var_os("HALO_RT_REFLECTED_PROJECTILES_LOG").is_some()
+            && let Some(snapshot) = snapshot
+        {
+            let node = snapshot.nodes.get(object.first_node as usize).map(|node| node.position);
+            info!(
+                "reflected projectile at frame {} tick {}: object {:#x} {:?}, light at {position:?}, middle {:?}, node {node:?}, colour {color:?}, radius {radius} share {share}",
+                snapshot.frame_index,
+                snapshot.game_tick,
+                object.object_index,
+                level.as_ref().and_then(|level| level.builder.cache.tag(object.definition_index).ok()).map(|tag| tag.name.clone()),
+                object.bounding_center
+            );
+        }
+        // (a pooled one gone with its level's entities made anew)
+        while used < pool.len() && placed.get(pool[used].0).is_err() {
+            pool.swap_remove(used);
+        }
+        if used == pool.len() {
+            let sphere = mesh.get_or_insert_with(|| meshes.add(Sphere::new(1.0).mesh().ico(2).unwrap().with_generated_tangents().unwrap())).clone();
+            // (black, its emission all it shows; marked for Solarik: a
+            // reflection's first ray adds it and goes on through it)
+            let material = materials.add(StandardMaterial { base_color: Color::BLACK, perceptual_roughness: 1.0, reflectance: 0.0, emissive, ..default() });
+            marks.reflected_glow.insert(material.id());
+            let mut spawned = commands.spawn((
+                Name::new("reflected projectile"),
+                ReflectedProjectile,
+                bevy_solarik::scene::RaytracingMesh3d(sphere.clone()),
+                crate::level::TracedMesh(sphere),
+                MeshMaterial3d(material.clone()),
+                transform,
+                Visibility::Inherited,
+                NoFrustumCulling,
+            ));
+            // (`HALO_RT_REFLECTED_PROJECTILES_SEEN=1`, diagnostics: unmasked,
+            // seen by every ray (and a light source), to check its place,
+            // size and colour against the game's sprite)
+            if std::env::var_os("HALO_RT_REFLECTED_PROJECTILES_SEEN").is_none() {
+                spawned.insert(bevy_solarik::scene::RaytracingMask::REFLECTED);
+            }
+            let entity = spawned.id();
+            pool.push((entity, material));
+            used += 1;
+            continue;
+        }
+        let (entity, material) = &pool[used];
+        used += 1;
+        if let Ok((mut placed_transform, mut visibility)) = placed.get_mut(*entity) {
+            if *placed_transform != transform {
+                *placed_transform = transform;
+            }
+            if *visibility != Visibility::Inherited {
+                *visibility = Visibility::Inherited;
+            }
+        }
+        if materials.get(material).is_some_and(|m| m.emissive != emissive)
+            && let Some(mut material) = materials.get_mut(material)
+        {
+            material.emissive = emissive;
+        }
+    }
+    // (the rest hidden, out of the rays' scene)
+    for (entity, _) in &pool[used.min(pool.len())..] {
+        if let Ok((_, mut visibility)) = placed.get_mut(*entity)
+            && *visibility != Visibility::Hidden
+        {
+            *visibility = Visibility::Hidden;
+        }
     }
 }
 
@@ -1601,6 +1835,8 @@ pub struct ShownLight {
     pub spot_kind: SpotKind,
     /// A static light ([`STATIC_OBJECT_LIGHTS`]), not one the game sent.
     pub static_light: bool,
+    /// A glowing contrail's ([`CONTRAIL_GLOWS`]).
+    pub contrail: bool,
 }
 
 impl ShownLight {
@@ -1951,6 +2187,8 @@ fn sync_lights(
             hollow,
             spot_kind: reading.kind,
             static_light: statik.is_some(),
+            // (the contrails' glows the only others made here by no tag)
+            contrail: !projectile && !test_light && statik.is_none() && light.definition_index == u32::MAX,
         });
         if left_out {
             continue;
@@ -2250,6 +2488,22 @@ mod tests {
     }
 
     #[test]
+    fn reflected_projectiles_parse_and_rows_match() {
+        assert_eq!(parse_projectile_scale(None), REFLECTED_PROJECTILE_SCALE);
+        assert_eq!(parse_projectile_scale(Some(" 2 ")), 2.0);
+        assert_eq!(parse_projectile_scale(Some("0")), 0.0);
+        assert_eq!(parse_projectile_scale(Some("-1")), 0.0);
+        assert_eq!(parse_projectile_scale(Some("x")), REFLECTED_PROJECTILE_SCALE);
+        assert_eq!(parse_projectile_scale(Some("nan")), REFLECTED_PROJECTILE_SCALE);
+        // (the charged bolt its own row, not the plain bolt's; the rocket
+        // none; an unlisted projectile the default)
+        assert_eq!(reflected_projectile_row(r"weapons\plasma rifle\charged bolt").0, 0.15);
+        assert_eq!(reflected_projectile_row(r"Weapons\Plasma Pistol\bolt").0, 0.07);
+        assert_eq!(reflected_projectile_row(r"weapons\rocket launcher\rocket").0, 0.0);
+        assert_eq!(reflected_projectile_row(r"vehicles\ghost\ghost bolt"), (REFLECTED_PROJECTILE_RADIUS, 1.0));
+    }
+
+    #[test]
     fn note_names_the_spot_kind() {
         let shown = |spot, spot_kind| ShownLight {
             light: Light { definition_index: 7, object_index: u32::MAX, ..default() },
@@ -2266,6 +2520,7 @@ mod tests {
             hollow: false,
             spot_kind,
             static_light: false,
+            contrail: false,
         };
         let note = |spot, kind| shown(spot, kind).note(Vec3::ZERO, Some("tag"), None);
         assert!(note(true, SpotKind::Fixed).contains("| spot (fixed), source 0.150 m, raise 0.000 m, dimming 1.00, power 1,1,1 lm, untuned"));

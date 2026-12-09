@@ -414,6 +414,40 @@ by the ticks the frame lasted; an impulse applied from a tick steps by one. */
 static real player_control_angle_step_ticks = 1.f;
 static real player_control_autolevel_time[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
 
+/* port: delta time's frames of less than a tick (docs/delta-time-plan.md,
+9 December 2026). A permanent impulse (player_effects.c's: on b30's beach,
+where the enemies fire on the jeep, about every other tick, of nothing;
+none on bloodgulch)
+steps the pitch autolevel and limits by a whole tick at once, on the tick,
+on top of the frames' own steps by their time. The old path draws the
+camera blended between tick snapshots, which spreads it; delta's camera
+reads the facing as it stands, so while the autolevel or the limits were
+moving (the vehicle pitching as it gathered speed or after the throttle was
+let go) the camera's pitch took four frames' turn in one, every other tick:
+the Warthog seen to jump. With steps of less than a tick the impulse's tick
+of autolevel and limits is carried and given to the frames after it by
+their time (the next two ticks' frames step half again as far: a stream
+of impulses every other tick gives an even rate), its own angles at
+once. HALO_DELTA_TIME_IMPULSE_SPREAD=0: the old, at once. A run stepped a
+whole tick at a time (the 30 Hz game, fixed 30) and the old path: as
+before. */
+static real player_control_impulse_carry[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
+static real player_control_frame_step_ticks[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
+
+static boolean player_control_impulse_spread_enabled(
+	void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_IMPULSE_SPREAD");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
+}
+
 /* ---------- public code */
 
 short unit_get_local_player_index(
@@ -753,6 +787,21 @@ static void handle_one_player_input(
 		if (!director_inhibited_facing(local_player_index))
 		{
 			player_control_angle_step_ticks = time_delta_sec * TICKS_PER_SECOND;
+			/* port: (and an impulse's carried tick, given out by the
+			frame's time: player_control_impulse_carry) */
+			player_control_frame_step_ticks[local_player_index] = player_control_angle_step_ticks;
+			if (player_control_impulse_carry[local_player_index] > 0.0f)
+			{
+				real release = player_control_impulse_carry[local_player_index];
+
+				if (!game_time_delta_active() || !player_control_impulse_spread_enabled())
+					release = 0.0f;
+				else if (release > 0.5f * player_control_angle_step_ticks)
+					release = 0.5f * player_control_angle_step_ticks;
+				player_control_impulse_carry[local_player_index] = release > 0.0f ?
+					player_control_impulse_carry[local_player_index] - release : 0.0f;
+				player_control_angle_step_ticks += release;
+			}
 			player_control_modify_desired_angles(
 				local_player_index,
 				input.facing_delta.yaw,
@@ -1889,6 +1938,7 @@ void player_control_initialize_for_new_map(
 			struct game_globals_player_control);
 
 		player_control_new_unit(local_player_index, NONE);
+		player_control_impulse_carry[local_player_index] = 0.0f; /* port */
 		if (player_look_pitch_rate[local_player_index] == 0.f)
 		{
 			player_look_pitch_rate[local_player_index] =
@@ -1908,6 +1958,26 @@ void player_control_permanent_impulse(
 	real_euler_angles2d const *delta)
 {
 	match_assert("c:\\halo\\SOURCE\\game\\player_control.c", 0x467, delta);
+	/* port: with frames of less than a tick, the impulse's tick of
+	autolevel and limits carried to the frames after it
+	(player_control_impulse_carry) */
+	if (player_control_impulse_spread_enabled() && game_time_delta_active() &&
+		VALID_INDEX(local_player_index, MAXIMUM_NUMBER_OF_LOCAL_PLAYERS) &&
+		player_control_frame_step_ticks[local_player_index] > 0.0f &&
+		player_control_frame_step_ticks[local_player_index] < 1.0f - 0.0001f)
+	{
+		player_control_angle_step_ticks = 0.0f;
+		player_control_modify_desired_angles(
+			local_player_index,
+			delta->yaw,
+			delta->pitch);
+		player_control_angle_step_ticks = 1.f;
+		/* (at most two ticks kept: a pause) */
+		player_control_impulse_carry[local_player_index] += 1.0f;
+		if (player_control_impulse_carry[local_player_index] > 2.0f)
+			player_control_impulse_carry[local_player_index] = 2.0f;
+		return;
+	}
 	player_control_modify_desired_angles(
 		local_player_index,
 		delta->yaw,

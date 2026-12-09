@@ -638,9 +638,26 @@ fn trace_frame(
     let vehicle = match vehicle {
         Some((object, root)) => {
             let (p, c, f) = (root.position, object.bounding_center, root.forward);
+            // (then its root's left, and the first light the game sent
+            // attached to it, its headlight, in its root's frame: place and
+            // forward, `lt none` without one; the headlight's patch on the
+            // ground against the drawn vehicle)
+            let l = root.left;
+            let relative = |q: [f32; 3], point: bool| {
+                let d = if point { [q[0] - p[0], q[1] - p[1], q[2] - p[2]] } else { q };
+                let dot = |a: [f32; 3]| a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+                [dot(root.forward), dot(root.left), dot(root.up)]
+            };
+            let light = snapshot.lights.iter().find(|light| light.object_index == object.object_index).map_or_else(
+                || "lt none".to_string(),
+                |light| {
+                    let (q, w) = (relative(light.position, true), relative(light.forward, false));
+                    format!("lt {:.5} {:.5} {:.5} {:.5} {:.5} {:.5}", q[0], q[1], q[2], w[0], w[1], w[2])
+                },
+            );
             format!(
-                "{:x} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5}",
-                object.object_index, p[0], p[1], p[2], c[0], c[1], c[2], f[0], f[1], f[2]
+                "{:x} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} {:.5} left {:.5} {:.5} {:.5} {light}",
+                object.object_index, p[0], p[1], p[2], c[0], c[1], c[2], f[0], f[1], f[2], l[0], l[1], l[2]
             )
         }
         None => "none".to_string(),

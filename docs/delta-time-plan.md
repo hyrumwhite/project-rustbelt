@@ -1950,3 +1950,149 @@ at 144 on, off and on again part at 1269 from one another alike (b30's usual
 run-to-run parting); `MAP=b30 SIM=check hogstart.sh 144`: all 75 systems agree,
 0 left out. The new C checked for implicit declarations. Not run: the viewer's
 tests (no Rust changed), a play session, b40, a Ghost or tank, an AI driver.
+
+### The user's second play trace: the camera's pitch on the tick (9 December 2026)
+
+The user played b30 again on 1d04e2eb's build with `HALO_RT_PLAY_TRACE=1`
+(trace_1796842898685) and took one capture per jump, five in all: 1.67, 1.36,
+1.35 and 1.42 s after the throttle went on and 0.92 s after it was let go
+(the last "a particularly big jump", decelerating at 4 to 6 units/s/s from
+6.5 units/s). In their words the jump is tied to gathering speed and slowing,
+not to speed ("does not seem to occur once already underway, driving in a
+straight line"), and was not there before delta time.
+
+**What the trace holds before each press: nothing that jumps by game time.**
+No mouse input in the 1.5 s before any press (the `in` field). In the second
+before each press, by the game time of each frame shown: the camera's forward
+0.01 to 0.02 thousandths (its pitch held at -16.7 degrees, changing 0.03
+milliradians a tick, the beach flat), the camera's place, the vehicle's root
+and forward, the vehicle in the camera's frame, the vehicle's and the riders'
+nodes all at most 2 thousandths. Bursts 2 to 4 (1 to 1.5 units/s, the
+second of reversing in burst 2) are smooth by the wall clock too: camera at
+most 1.7 to 4.2 thousandths. Only one node event in the windows: at the
+throttle's press (128.36) the four wheel nodes move 8.8 thousandths in one
+frame (the mid-tick input change, open since 8 December).
+
+**By the wall clock: the time shown against the look, the same on the old
+path.** The camera and the vehicle together (`vicJ` 0.1) jump 5 to 15
+thousandths at 5 to 6.5 units/s, entirely from the game time shown against
+the viewer's look (`scripts/delta/timeerr.py`, new): the game reads its clock
+at its frame's start (the G line's previous `end`, to 0.02 ms) and the
+viewer looks at the frame a pacing lead later, so a look that comes early or
+late against the pacing's aim, or a lead that rises (a game frame of 1 ms
+more), shows the world off by speed times the error. In the drive (3711
+frames): frame start minus look sd 0.61 ms (p1 -1.73, p99 1.28), frame to
+frame 0.73; burst 5's cluster at -0.58 s (10.0, 14.5, 10.6) is one such, a
+lead rising 1.1 ms at 5.9 units/s. It is no larger while accelerating or
+slowing than in steady driving (sd 0.45 to 0.79 ms in every window; steady
+6.5 units/s has the largest jumps by it), so it does not fit the user's words,
+and the old path has it alike (hogplay.sh, user's settings, same build):
+
+| Run | frame start - look, sd / p1 / p99 (ms) | vehicle few-frame lurch p99 by wall / game time (thousandths): on 0.5-1.5 s, on 1.5-3 s, off 0-0.3 s, off 0.3-1 s |
+|---|---|---|
+| old, run 1 | 0.64 / -1.60 / 1.38 | 1.9/0.2, 5.7/1.3, 6.3/1.2, 4.4/1.0 |
+| old, run 2 | 0.63 / -1.63 / 1.32 | 2.6/0.2, 4.5/1.3, 6.1/1.2, 4.7/1.1 |
+| delta, run 1 | 0.67 / -1.68 / 1.37 | 1.9/0.2, 5.7/1.3, 5.7/0.7, 5.0/1.0 |
+| delta, run 2 | 0.66 / -1.72 / 1.41 | 2.2/0.2, 5.5/1.2, 6.3/0.8, 4.3/1.3 |
+
+(few-frame lurch: a frame's distance off the quadratic through the frames 3
+to 9 either side, frames without mouse motion.) Aiming the game's time at the
+look it paces for instead of its start would take only the lead's part:
+sd 0.61 to 0.55 ms in the play, 0.67 to 0.56 in a scripted drive; the rest
+is the viewer's look against the pacing's aim (the viewer GPU bound, below).
+Not done: shared by both paths, and not the user's jump.
+
+**Found and fixed, delta only: an impulse's tick of camera autolevel taken in
+one frame** (`HALO_DELTA_TIME_IMPULSE_SPREAD`, =0 the old; player_control.c).
+In a scripted drive on b30's slope (`MAP=b30 MAX_FPS=90 hogstart.sh clock`,
+`HALO_TEST_INPUT_FACING_FREE=1`) the camera's forward jumped 2.6 milliradians
+a frame (camera place 6 thousandths) every other tick from 1 s after the
+throttle went on and through the second after it was let go: the pitch,
+moving 0.05 degrees a frame, took 0.2 degrees in the tick's first frame.
+Traced (a temporary pitch line in `player_control_modify_desired_angles`): a
+`player_control_permanent_impulse` (player_effects.c, about every other tick
+on b30's beach, where the jeep is under fire; of nothing; none on bloodgulch)
+runs the pitch autolevel and the pitch limits' easing for a whole tick
+(`player_control_angle_step_ticks` 1) on top of the frames' own steps by their
+time. The old path does it too (its pitch rate goes 2.4, 3.8, 5.0, 5.0, 3.5,
+2.4 milliradians a tick over two ticks) but draws the camera blended between
+tick snapshots, which spreads it; delta's camera reads the facing as it
+stands. Now with frames of less than a tick the impulse's angles apply at
+once and its tick of autolevel and limits is carried and given to the frames
+after it, at half their time (an impulse every other tick gives an even rate).
+Fixed 30, s == 1 and the old path as before. `hogdrawn.py`, camera forward
+p99 / largest (thousandths), b30 at 90:
+
+| Run | camera fwd | camera place | vehicle in camera |
+|---|---|---|---|
+| old path | 0.18 / 0.22 | 0.54 / 0.61 | 0.14 / 0.17 |
+| delta, switch 0 | 1.73 / 3.45 | 3.82 / 7.53 | 1.44 / 2.88 |
+| delta, fixed (two runs) | 0.02-0.10 / 0.15-0.16 | 0.93-1.70 / 1.04 (run 2) | 0.16 / 0.19 (run 2) |
+
+(run 1 of the fixed build parted from the drive at 1617 into a bump, b30's
+run-to-run parting.) Bloodgulch (no impulses) identical within noise on all
+three. This is the user's moments (a second into the throttle, after letting
+go) and the user's "not before delta time", but it needs the camera's pitch to
+be moving (a slope, a pitching jeep) and impulses arriving: in the second play
+trace the pitch did not move before any press, so it is not what this trace
+shows. Taken as a fault on its own.
+
+**The camera work A/B** (the coordinator's ask): `HALO_DELTA_TIME_PRESS_SPREAD=0`
+the same as delta (camera fwd largest 2.62 at the let-off, the impulse's);
+`HALO_CAMERA_PRESS_EASE=0` parted from the drive (the camera pressed into the
+ground at 1529: 735 thousandths in a frame, the obstruction pops the ease
+was made for). In the user's trace the camera's distance, focus and its
+place in the vehicle's frame are smooth (few-frame lurch 0.1 to 1.2
+thousandths without mouse), so neither is the user's jump.
+
+**The headlight and the roll, new in the V line** (viewer, trace only): after
+the vehicle's forward, `left <root left>` and `lt <place> <forward>` (the
+first light attached to the vehicle, its headlight, in its root's frame;
+`lt none`). Old and delta through the viewer: the headlight fixed in the
+vehicle's frame (0.02 thousandths), the vehicle's roll (left, up) and its
+light's spot 6 units ahead the same on both paths (spot by game time p99 0.3
+to 5.3 against 0.3 to 4.9 old, by wall 1.5 to 11.8 against 1.5 to 12.9).
+
+**Repeats and frames off by over 3 ms** (question 3). In the drive (to the
+pause at 154.99, which with the stops at 123.0 makes up the rest of the
+summary's 12 and 23): 4 repeats, all in two viewer hitches at 141.67-141.77
+and 142.29-142.51 (main frames 15.4 and 12.9 ms, render work 13.9 ms against
+5.5; the game, paced to looks that did not come, ran two frames a look):
+camera 100 to 176 thousandths in a frame at 6.9 units/s while turning with
+the mouse, 5.8 s into the throttle, no press after it. And at 136.67 (0.81 s
+into the throttle) a 12.3 ms main frame, a skip, camera 5.7. The viewer's main
+thread has 7 to 9 ms frames (against 2.5) about 3 a second in 0.5 to 1.5 s
+after the throttle goes on, 0.4 a second in steady driving (captures left
+out); they do not move the look (it comes 0.03 ms into its main frame) and
+their cause is not known.
+
+**The frame rate** (question 4): the viewer is GPU bound, 10.5 ms of passes a
+frame with its render thread waiting 5.3 ms for the window (89 to 95 frames
+a second at 2560x1440, DLSS Auto, vsync off, limit 288, a 144 Hz display).
+The game is slaved to its looks (100% of frames paced, `overlay_pace`), so
+there is no free beat between the two loops; the game runs a few per cent
+more frames than looks (skips 3.6%, each a frame stepping two short game
+frames, harmless by game time). The looks themselves come 0.65 ms (sd) off
+the pacing's aim, the time error above.
+
+**Image check, inconclusive.** Every frame captured at 1280x720 through the
+first start and let-off (hogplay.sh, `SHOTS`), old and delta, the shift of
+four regions between frames by phase correlation: the same distributions
+(ground p99 6.5 to 8.0 px delta, 7.0 to 13.7 old; the sand too plain for the
+method, and capturing every frame changes the timing).
+
+**What is left.** Of the user's jump, nothing in what the viewer receives
+from the game differs between the paths in scripted drives, and nothing in
+the second trace jumps by game time before the presses; the impulse fault is
+the one delta-only jump found at those moments. If the next session still
+shows it: a play trace (now with `left` and `lt`), a stretch played with
+`HALO_DELTA_TIME=0` on the same ground for the user's own A/B, and a screen
+recording at the display's rate would tell a rendering artefact (effects,
+denoiser, upscaler) from the game's data.
+
+**Checks.** `vehicle.sh` old against fixed 30: 900 ticks identical;
+bloodgulch `hogstart.sh` old against fixed 30: 640 identical; `MAP=b30
+SIM=check hogstart.sh 144`: all 63 checked systems agree, 0 left out. The new
+C checked for implicit declarations (a planted call fires). Viewer tests: 86
+pass. Not run: a play session, b40, a Ghost or tank, the impulse fix with the
+camera pitch moving on flat ground (it needs a slope or a pitching jeep).

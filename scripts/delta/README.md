@@ -343,6 +343,23 @@ step and its riders are worked out again only once a tick. Given a folder, the s
 jumps from the viewer's own `viewer_trace.txt.nodes` by the game time of each frame shown (repeats
 left out), in windows from the throttle events (hogplay.sh's drive by default).
 
+The game time shown against the wall clock (9 December 2026):
+
+    python scripts/delta/timeerr.py <hogplay.sh folder or HALO_RT_PLAY_TRACE folder> [--from s --to s]
+
+per viewer frame showing a new game frame, (game time shown) - (the viewer's look), detrended over 80 frames, in
+ms, and the same for the frame's start (where the game reads its clock) and for the look the pacing aimed it at
+(start + lead): a world moving at v units a second is seen off by v times it, the wall-clock jumps that game time
+has not. `--from/--to` (the viewer's clock, seconds) leave out a session's menus, loads and pauses.
+
+Since 9 December 2026 the `V` line's vehicle also carries, after its forward, `left <root left>` and `lt <place>
+<forward>`: the first light attached to the vehicle (the Warthog's headlight) in its root's frame (`lt none`
+without one), the roll and the headlight as the viewer was sent them.
+
+The camera's pitch on the tick (`HALO_DELTA_TIME_IMPULSE_SPREAD`, player_control.c): `MAP=b30 MAX_FPS=90
+EXTRA_ENV="HALO_TEST_INPUT_FACING_FREE=1" scripts/delta/hogstart.sh clock <label>` and `hogdrawn.py`'s `camera fwd`
+row (b30's events 1400.37,1460.37,...: on the old path p99 0.18, delta with the switch at 0 1.73, fixed 0.02-0.10).
+
 Harness artifact: `hogplay.sh` with `KEYS=` gives 160 to 200 one-frame camera yaw or pitch blips of
 0.1 to 0.3 degrees (out and back) in 3300 frames of driving, on the old path and delta alike, which
 the user's play has not (1 in 5200 frames); its camera jumps are not the play's.

@@ -5356,7 +5356,9 @@ fn gold_change_colour(color: [u8; 3]) -> bool {
 /// change colour (on an Elite armour shader, [`elite_armour`], in
 /// `LevelBuilder::coloured_surface`) where it is blue or red
 /// ([`EliteColorBoost::apply`]) takes [`ELITE_COLOR_BOOST`]'s saturation
-/// and value, its hue kept; the gold commanders' (their own rule,
+/// and value, its hue kept (by default 80,80,143 becomes 43,43,255 and
+/// 64,16,16 becomes 115,9,9: the user's choice of 9 December 2026 from a
+/// series of the old, 0.4,1.4 and 0.7,1.8); the gold commanders' (their own rule,
 /// [`gold_elite_mirror`]), the stealth Elites' white, the spec-ops' black
 /// and every other character's colours as they were.
 /// `HALO_RT_ELITE_COLOR_BOOST=0` the old; `=<saturation>[,<value>]` tunes
@@ -5377,8 +5379,11 @@ struct EliteColorBoost {
     value: f32,
 }
 
-/// [`elite_color_boost`]'s default.
-const ELITE_COLOR_BOOST: EliteColorBoost = EliteColorBoost { saturation: 0.4, value: 1.4 };
+/// [`elite_color_boost`]'s default: the user's choice of 9 December 2026
+/// from a series of the old (none), 0.4,1.4 (the first default) and
+/// 0.7,1.8; blue 80,80,143 becomes 43,43,255 and red 64,16,16 becomes
+/// 115,9,9 (at 0.4,1.4 they were 67,67,200 and 90,13,13).
+const ELITE_COLOR_BOOST: EliteColorBoost = EliteColorBoost { saturation: 0.7, value: 1.8 };
 
 /// [`elite_color_boost`]'s variable: unset the default, `0` (or anything
 /// unparsable) none, `<saturation>` (the default value) or
@@ -6726,8 +6731,10 @@ mod tests {
             let order = |c: [u8; 3]| { let mut i = [0, 1, 2]; i.sort_by_key(|&k| c[k]); i };
             assert_eq!(order(rich)[2], order(colour)[2], "{colour:?} -> {rich:?}");
         }
-        assert_eq!(boost.apply([80, 80, 143]), [67, 67, 200]);
-        assert_eq!(boost.apply([64, 16, 16]), [90, 13, 13]);
+        assert_eq!(boost.apply([80, 80, 143]), [43, 43, 255]);
+        assert_eq!(boost.apply([64, 16, 16]), [115, 9, 9]);
+        assert_eq!(EliteColorBoost { saturation: 0.4, value: 1.4 }.apply([80, 80, 143]), [67, 67, 200]);
+        assert_eq!(EliteColorBoost { saturation: 0.4, value: 1.4 }.apply([64, 16, 16]), [90, 13, 13]);
         // (gold, white, black, grey and other characters' hues untouched;
         // gold keeps its own rule)
         for other in [[75, 61, 14], [80, 64, 16], [255, 255, 255], [0, 0, 0], [128, 128, 128], [40, 120, 30]] {

@@ -278,6 +278,8 @@ struct vehicle_suspension
 #include "halo_sim.h" /* port: port/linux/game/halo_sim.c */
 #include "delta_time.h" /* port: port/linux/game/delta_time.c */
 #include "game/game.h" /* port: (delta time: game_time_step_phase) */
+#include <stdlib.h> /* port: (delta time: getenv) */
+#include <string.h>
 
 struct scenario_object_permutation;
 struct scenario_unit;
@@ -2518,22 +2520,71 @@ static struct
 	real_vector3d translational_velocity;
 	/* (where the next tick leaves it: units.c's unit_seat_ahead) */
 	real_point3d position;
+	/* (and how it leaves it turned: vehicle_animation_ahead_apply) */
+	real_vector3d forward;
+	real_vector3d up;
 } vehicle_ahead_values[MAXIMUM_OBJECTS_PER_MAP];
+
+/* port: delta time (the Warthog's jumps, 9 December 2026): the poses worked
+out between ticks for a vehicle and what it carries (objects.c's
+object_animation_ahead_frame: render_interpolation.c's vehicles' refresh and
+the local facing) were made with the vehicle where the frame's step had
+placed it, part way between the tick's pose and the next, and moved back to
+the tick's place by its root node. Most of what that did wrong was the drawn
+node matrices the poses were hung on (render_interpolation.c's
+render_interpolation_ahead_datums_enabled); what is left is that a rider's
+and a turret's aim, a driver's look and a seat's marker are world directions
+taken against the vehicle's turn as it stands (units.c's unit_animation_ahead,
+the aim screens, unit_seat_ahead): the next tick's pose made part way through
+the tick held the aim turned by the part of the vehicle's turn still to come
+(the passenger's arm up to 0.18 thousandths of a unit off at 120 frames a
+second while the Warthog pitched), and the tick's pose "so pointed" was not the
+tick's pose even with the input unchanged. So the next tick's pose is made with
+the vehicle where the next tick, worked out ahead, leaves it
+(vehicle_animation_ahead_apply), and the tick's pose with the vehicle where
+the tick left it (vehicle_animation_tick_place); both moved back to the tick's
+place by the root node as before. Drawing only (the datum is put back after).
+HALO_DELTA_TIME_VEHICLE_AHEAD_PLACE=0: where the frame placed it, from the
+drawn nodes (the old). */
+static boolean vehicle_ahead_place_enabled(
+	void)
+{
+	static int enabled = -1;
+
+	if (enabled<0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_VEHICLE_AHEAD_PLACE");
+
+		enabled = !(text && strcmp(text, "0")==0);
+	}
+	return enabled!=0;
+}
 
 static void vehicle_ahead_values_note(
 	long vehicle_index,
 	struct vehicle_datum const *ahead)
 {
 	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index);
+	boolean placed_same;
 
 	if (absolute_index<0 || absolute_index>=MAXIMUM_OBJECTS_PER_MAP)
 		return;
+	/* (the place counted as a change too when the poses are made there:
+	vehicle_ahead_place_enabled) */
+	placed_same = !vehicle_ahead_place_enabled() ||
+		(!memcmp(&vehicle_ahead_values[absolute_index].position, &ahead->object.position, sizeof(real_point3d)) &&
+		!memcmp(&vehicle_ahead_values[absolute_index].forward, &ahead->object.forward, sizeof(real_vector3d)) &&
+		!memcmp(&vehicle_ahead_values[absolute_index].up, &ahead->object.up, sizeof(real_vector3d)));
+
 	vehicle_ahead_values[absolute_index].position = ahead->object.position;
+	vehicle_ahead_values[absolute_index].forward = ahead->object.forward;
+	vehicle_ahead_values[absolute_index].up = ahead->object.up;
 	if (vehicle_ahead_values[absolute_index].object_index==vehicle_index &&
 		vehicle_ahead_values[absolute_index].time==game_time_get() &&
 		!memcmp(&vehicle_ahead_values[absolute_index].vehicle, &ahead->vehicle, sizeof(ahead->vehicle)) &&
 		!memcmp(&vehicle_ahead_values[absolute_index].translational_velocity, &ahead->object.translational_velocity,
-			sizeof(real_vector3d)))
+			sizeof(real_vector3d)) &&
+		placed_same)
 	{
 		return;
 	}
@@ -2585,7 +2636,39 @@ boolean vehicle_animation_ahead_apply(
 		return FALSE;
 	vehicle->vehicle = vehicle_ahead_values[absolute_index].vehicle;
 	vehicle->object.translational_velocity = vehicle_ahead_values[absolute_index].translational_velocity;
+	/* (and placed where the next tick leaves it, what it carries posed
+	there: vehicle_ahead_place_enabled) */
+	if (vehicle_ahead_place_enabled() && vehicle->object.parent_object_index==NONE)
+	{
+		vehicle->object.position = vehicle_ahead_values[absolute_index].position;
+		vehicle->object.forward = vehicle_ahead_values[absolute_index].forward;
+		vehicle->object.up = vehicle_ahead_values[absolute_index].up;
+		object_movement_nodes(vehicle_index);
+	}
 	return TRUE;
+}
+
+/* on a datum the caller puts back (objects.c's object_animation_ahead_frame,
+the tick's pose): a continuous vehicle placed between ticks put where the
+tick left it, what it carries posed there (vehicle_ahead_place_enabled) */
+void vehicle_animation_tick_place(
+	long vehicle_index)
+{
+	long absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(vehicle_index);
+	struct vehicle_datum *vehicle = vehicle_datum_get(vehicle_index);
+
+	if (!vehicle_ahead_place_enabled() || vehicle->object.parent_object_index!=NONE ||
+		absolute_index<0 || absolute_index>=MAXIMUM_OBJECTS_PER_MAP ||
+		vehicle_tick_poses[absolute_index].object_index!=vehicle_index ||
+		vehicle_tick_poses[absolute_index].time!=game_time_get() ||
+		!vehicle_tick_poses[absolute_index].displaced)
+	{
+		return;
+	}
+	vehicle->object.position = vehicle_tick_poses[absolute_index].position;
+	vehicle->object.forward = vehicle_tick_poses[absolute_index].forward;
+	vehicle->object.up = vehicle_tick_poses[absolute_index].up;
+	object_movement_nodes(vehicle_index);
 }
 
 static boolean vehicle_update_internal(

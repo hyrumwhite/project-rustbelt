@@ -881,8 +881,10 @@ input points it now (objects.c's object_animation_ahead_frame): the tick's
 pose so pointed, drawn in place of the latest, and the next tick's, in place
 of the ahead. Both are made where the root stands in the frame and moved back
 to where it stood at the tick (by the root's latest node against the one the
-frame made), as the poses worked out at the tick are. Only the unit and what
-it carries are kept. */
+frame made), as the poses worked out at the tick are; a continuous vehicle
+root is first put where the tick left it for the one and where the next tick
+leaves it for the other (vehicles.c's vehicle_ahead_place_enabled). Only the
+unit and what it carries are kept. */
 static struct
 {
 	long tick;
@@ -1038,8 +1040,9 @@ steering are posed from values its tick sets (vehicles.c), and the next
 tick's are known only once a step between ticks has worked that tick out
 ahead (vehicle_movement_step). In each frame whose vehicle's ahead values
 have changed, its root is worked out again as the next tick (objects.c's
-object_animation_ahead_frame, with those values), in place of the ahead
-made at the tick, moved back to the tick's place by its root. */
+object_animation_ahead_frame, with those values and the vehicle where that
+tick leaves it: vehicles.c's vehicle_ahead_place_enabled), in place of the
+ahead made at the tick, moved back to the tick's place by its root. */
 static void render_interpolation_vehicle_aheads(void)
 {
 	struct object_iterator iterator;
@@ -1610,6 +1613,38 @@ static real_matrix4x3 *render_interpolation_ahead_pose(
 	return drawn;
 }
 
+/* Delta time (the Warthog's jumps, 9 December 2026; scripts/delta/
+hogphase.py): the poses worked out ahead in a frame (objects.c's
+object_animation_ahead_frame: the vehicles' refresh, the local facing, the
+mouths) asked for the node matrices of the objects they pose, a rider's
+parent's seat or turret node (objects.c's object_compute_node_matrices) and
+the node an aim is turned against (object_get_orientation), through
+object_get_node_matrices, which while a frame is drawn gives the drawn pose
+(this file's, blended by the phase), not the datum's that the ahead had just
+set. So the next tick's pose of a gunner, a passenger and a driver was hung on
+the vehicle as drawn at the frame's phase, part way to that next tick: the
+drawn rider went between its tick's pose and a target that itself moved by
+the phase, its turn and lean put a phase squared through the tick (b30's jeep
+pitching as it gathered speed and as it settled after the throttle was let
+go, at 120 frames a second: the gunner's arm up to 3.7 thousandths of a unit
+off the straight line between ticks at a phase of 0.25 and 0.5; on the clock
+a third or more of the riders' and the driver's motion in a tick's last
+quarter). Now while a pose is worked out ahead the datums' own node matrices
+are given (and vehicles.c's vehicle_ahead_place_enabled places the vehicle
+for it). HALO_DELTA_TIME_VEHICLE_AHEAD_PLACE=0: the drawn ones (the old). */
+static boolean render_interpolation_ahead_datums_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_VEHICLE_AHEAD_PLACE");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
+}
+
 real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 {
 	struct interpolated_object *record;
@@ -1617,6 +1652,10 @@ real_matrix4x3 *render_interpolation_object_node_matrices(long object_index)
 	real_vector3d continuous_offset;
 
 	if (!interpolation_rendering || !interpolated_objects || object_index == NONE)
+		return NULL;
+	/* (a pose being worked out ahead in a frame is made from the datums as
+	the ahead sets them, not from what is drawn: render_interpolation_ahead_datums) */
+	if (render_interpolation_ahead_datums_enabled() && delta_time_any_object_ahead())
 		return NULL;
 	absolute_index = DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index);
 	if (absolute_index >= MAXIMUM_INTERPOLATED_OBJECTS)

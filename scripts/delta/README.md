@@ -318,6 +318,31 @@ nodes and every node of each object attached to it, in the vehicle root's frame
 (`HALO_RT_FRAME_TRACE_NODES=0`: none; about 10 MB a minute of driving). A node more than 5 units from
 the root (the Warthog's gun's weapon object keeps a stale world position 60 units away) is left out.
 
+The riders' and the driver's poses through the tick (9 December 2026, the share of the motion in a
+tick's last quarter):
+
+    MAP=b30 EXTRA_ENV="HALO_TEST_INPUT_FACING_FREE=1" scripts/delta/hogstart.sh 120 <label>   # a fixed rate that divides the tick: the ticks drawn at phase 0
+    MAP=b30 MAX_FPS=144 EXTRA_ENV="HALO_TEST_INPUT_FACING_FREE=1" scripts/delta/hogstart.sh clock <label>   # (or `old`)
+    python scripts/delta/hogphase.py <trace> [--windows name:from:to,...] [--no-events] [--vehicle <index>]
+    python scripts/delta/hogphase.py <hogplay.sh folder or HALO_RT_PLAY_TRACE folder> [--events on,off,...]
+
+`hogphase.py` reads the `pose` lines of the vehicle the riders sit in (found by itself; b30's indices
+differ run to run) and of everything attached to it, puts every node in the vehicle root's frame as
+drawn, and gives per window (b30's drive by default: the second after the throttle goes on, steady,
+the second after it is let go, ...) and object (the vehicle's own nodes; each rider by definition and
+seat): the share of the nodes' motion in frames ending at a phase of 0.75 or later against those
+frames' share of the game time (equal when the motion is even through the tick), the one-frame
+jump (a frame's largest node off the line through its neighbours at its game time, thousandths of a
+unit) at the 99th percentile and largest, and, where the ticks were drawn at phase 0 (a fixed rate
+of 60, 90, 120, ...), each phase's distance off the straight line between the two ticks' poses.
+`--no-events` leaves out a rider's frames from a tick before to a tick after a change of its action,
+overlay or soft ping animation (b30's beach fire flinches the riders now and then, which no ahead
+can foresee, and which otherwise dominate a window's largest jumps). `HALO_TEST_INPUT_FACING_FREE=1`
+matters: with the facing held still, the vehicle's ahead values do not change after a tick's first
+step and its riders are worked out again only once a tick. Given a folder, the same share and
+jumps from the viewer's own `viewer_trace.txt.nodes` by the game time of each frame shown (repeats
+left out), in windows from the throttle events (hogplay.sh's drive by default).
+
 Harness artifact: `hogplay.sh` with `KEYS=` gives 160 to 200 one-frame camera yaw or pitch blips of
 0.1 to 0.3 degrees (out and back) in 3300 frames of driving, on the old path and delta alike, which
 the user's play has not (1 in 5200 frames); its camera jumps are not the play's.

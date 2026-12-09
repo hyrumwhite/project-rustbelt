@@ -1811,3 +1811,142 @@ hogplay camera jumps include them.
 rebuilt from HEAD's sources): 30 Hz and s == 1 untouched. Viewer tests: 86
 pass. Not run: a new play session (the trace fields and the capture fix wait
 for it), b40.
+
+### The riders' and the driver's poses through the tick (9 December 2026)
+
+The play trace's open item: in delta the turret, the gunner, the passenger's
+arm and the player's (driver's) hand moved about twice as far in a tick's last
+frame as in its first (share of the motion in frames ending at a phase of 0.75
+or later: 0.32 to 0.40 against 0.24 to 0.25 on the old path), most while
+accelerating and in the second after letting off.
+
+**Harness: the drawn poses against the straight line between ticks.**
+`scripts/delta/hogphase.py` (README) puts every node of the vehicle and of
+what is attached to it in the vehicle root's frame as drawn, from the game's
+`pose` lines, and gives per window the late share, the one-frame jump, and at
+a fixed rate that divides the tick each phase's distance off the straight line
+between the two ticks' poses. b30's jeep with the gunner and passenger
+(`MAP=b30 hogstart.sh`) with `HALO_TEST_INPUT_FACING_FREE=1`: with the facing
+held still (hogstart's default) the vehicle's ahead values stop changing after
+a tick's first step, its riders are worked out again only once a tick, and
+nothing shows (all phases 0.01 thousandths off the line); with the camera's
+autolevel acting, as in play, the facing changes a hair every frame, the
+ahead values with it, and the riders are worked out again every frame.
+
+**Mechanism.** Between ticks a vehicle and what it carries are drawn between
+the tick's pose and the next tick's, worked out ahead; with the input
+changing, `render_interpolation_vehicle_aheads` (render_interpolation.c) works
+that next pose out again in each frame (`object_animation_ahead_frame`,
+objects.c), and the local facing does the same for the driver. Those poses
+are made by the game's own code, which reads node matrices through
+`object_get_node_matrices` / `object_get_node_matrix` (objects.c): a rider's
+nodes are hung on its parent's seat or turret node
+(`object_compute_node_matrices`), its aim is turned against its parent's node
+(`object_get_orientation`). While a frame is drawn those calls give the
+*drawn* pose (render_interpolation.c's
+`render_interpolation_object_node_matrices`, the blend by the phase), not the
+datum that the ahead had just set. So the next tick's pose of each rider was
+made against the vehicle as drawn at the frame's phase, a target that itself
+moved with the phase: at 120 frames a second (b30, accelerating, ticks
+1400-1430, `hogphase.py`, largest node off the straight line between ticks,
+mean / largest, thousandths of a unit):
+
+| Run | Gunner, phase 0.25 / 0.5 / 0.75 | Passenger | Vehicle's own nodes |
+|---|---|---|---|
+| facing held (before) | 0.01/0.02, 0.01/0.02, 0.01/0.02 | 0.01/0.01, 0.01/0.02, 0.01/0.02 | 0.01/0.02 ... |
+| facing free, before | 2.60/3.70, 2.73/3.71, 0.01/0.02 | 0.47/1.03, 0.46/1.02, 0.01/0.02 | 0.03/0.08, 0.04/0.07, 0.01/0.02 |
+| datums only | 0.02/0.06, 0.02/0.06, 0.01/0.01 | 0.05/0.18, 0.05/0.17, 0.01/0.02 | 0.03/0.08, 0.04/0.07, 0.01/0.02 |
+| fixed (both parts) | 0.01/0.01, 0.01/0.02, 0.01/0.02 | 0.01/0.01, 0.01/0.01, 0.01/0.02 | 0.01/0.02 ... |
+
+(The ahead itself, traced: the gunner's arm node in the vehicle's frame went
+0.0963, 0.0979, 0.1005 at phases 0.25, 0.5, 0.75 within one tick while the
+ticks' own poses went 0.0997 to 0.1027: the target moving through the tick.)
+The rest, a tenth of it, is the aim: a rider's and the turret's aim, a
+driver's look and a seat's marker are world directions taken against the
+vehicle's turn as it stands, and the vehicle stood where the frame's step had
+put it, part way to the next tick.
+
+**Fixed, drawing only** (`HALO_DELTA_TIME_VEHICLE_AHEAD_PLACE`, =0 the old):
+(1) while a pose is worked out ahead in a frame
+(`delta_time_any_object_ahead`), `render_interpolation_object_node_matrices`
+gives nothing, so the game's code reads the datums' own node matrices as the
+ahead has just set them (render_interpolation.c,
+`render_interpolation_ahead_datums_enabled`); (2) the vehicle is put where
+the next tick, worked out ahead, leaves it for the next tick's pose
+(vehicles.c's `vehicle_animation_ahead_apply`, which now also places it; the
+ahead values keep its forward and up, and a change of place counts as a
+change of the values) and where the tick left it for the local facing's "tick
+pose so pointed" (`vehicle_animation_tick_place`, objects.c's
+`object_animation_ahead_state` in the `now` mode). Both on datums the ahead
+puts back after. (The previous pass's try, the vehicle held at its tick pose,
+changed nothing for the riders because the poses were still hung on the drawn
+nodes, and rocked the driver because the next tick's pose must be made where
+the next tick leaves the vehicle, not at the tick's.)
+
+On the clock (hidden game, frame cap 144, b30 as above; `hogphase.py
+--no-events`, which leaves out the frames around a rider's flinch from the
+beach's fire, a soft ping that no ahead foresees; late share against the
+time share, then one-frame jump p99 / largest, thousandths of a unit):
+
+| Window | Run | Gunner | Passenger | Driver (player) | Vehicle's nodes |
+|---|---|---|---|---|---|
+| second after throttle on | old path | 0.30/0.25, 3.60 / 5.85 | 0.30/0.25, 3.65 / 5.73 | 0.25/0.25, 0.69 / 0.69 | 0.25, 0.51 / 0.60 |
+| | delta, switch 0 | 0.28/0.25, 2.82 / 3.71 | 0.34/0.25, 0.65 / 0.81 | 0.31/0.28, 1.88 / 1.88 | 0.24, 0.85 / 1.23 |
+| | delta, fixed | 0.24/0.25, 1.48 / 3.05 | 0.25/0.25, 0.46 / 0.72 | 0.27/0.25, 1.40 / 2.00 | 0.25, 0.61 / 0.85 |
+| steady | old path | 0.25, 0.22 / 0.28 | 0.25, 0.38 / 0.52 | 0.27, 0.22 / 1.07 | 0.26, 0.54 / 0.66 |
+| | delta, switch 0 | 0.28, 2.34 / 2.44 | 0.35, 0.47 / 0.62 | 0.23, 0.64 / 0.76 | 0.26, 0.57 / 0.72 |
+| | delta, fixed | 0.25, 0.31 / 0.38 | 0.25, 0.46 / 0.48 | 0.25, 0.13 / 0.14 | 0.26, 0.59 / 0.99 |
+| second after let-off | old path | 0.25, 0.43 / 0.67 | 0.25, 0.41 / 0.47 | 0.25, 0.82 / 1.29 | 0.25, 0.62 / 0.87 |
+| | delta, switch 0 | 0.27, 2.81 / 3.25 | 0.31, 0.83 / 0.96 | 0.25, 0.35 / 0.38 | 0.26, 0.59 / 0.62 |
+| | delta, fixed | 0.25, 0.49 / 0.96 | 0.25, 0.42 / 0.67 | 0.25, 0.34 / 0.39 | 0.25, 0.69 / 0.75 |
+
+(time share 0.25 in every steady and let-off window; the reverse and the third
+start the same: every share 0.25-0.26 fixed against 0.26-0.36 with the switch
+at 0.)
+
+Through the viewer by its own `.nodes` trace (`hogplay.sh` by scripted input,
+the camera's autolevel acting, the real clock, the user's settings; by the
+game time of each frame shown; seven starts and let-offs; share / time, jump
+p99 / largest):
+
+| Window | Run | Gunner | Passenger | Driver | Vehicle |
+|---|---|---|---|---|---|
+| second after on | old | 0.25/0.24, 1.17 / 11.2 | 0.23/0.24, 1.22 / 11.4 | 0.27/0.24, 3.85 / 13.2 | 0.22, 1.14 / 2.18 |
+| | switch 0 | 0.27/0.25, 4.95 / 7.28 | 0.35/0.25, 2.15 / 3.64 | 0.27/0.25, 5.64 / 17.0 | 0.26, 1.39 / 7.58 |
+| | fixed | 0.26/0.24, 0.72 / 7.23 | 0.26/0.24, 0.96 / 2.16 | 0.28/0.24, 4.28 / 31.4 | 0.25, 1.81 / 7.12 |
+| steady | old | 0.26/0.25, 0.94 / 3.12 | 0.26, 0.87 / 2.81 | 0.27, 1.44 / 8.04 | 0.25, 1.05 / 2.52 |
+| | switch 0 | 0.26/0.24, 6.78 / 9.88 | 0.31, 1.60 / 3.95 | 0.20, 1.46 / 18.5 | 0.22, 1.38 / 2.55 |
+| | fixed | 0.25/0.24, 0.89 / 5.55 | 0.25, 1.22 / 3.67 | 0.24, 0.58 / 1.97 | 0.25, 1.24 / 2.04 |
+| second after let-off | old | 0.25/0.24, 1.34 / 5.27 | 0.24, 0.89 / 3.39 | 0.24, 0.96 / 2.68 | 0.25, 1.09 / 2.47 |
+| | switch 0 | 0.26/0.24, 4.40 / 5.82 | 0.29, 2.18 / 3.46 | 0.24, 1.13 / 1.89 | 0.24, 1.35 / 2.49 |
+| | fixed | 0.26/0.25, 1.50 / 3.69 | 0.24, 1.45 / 2.90 | 0.25, 0.94 / 3.04 | 0.24, 1.65 / 2.49 |
+
+The viewer runs do not leave out the flinches (the driver's largest jumps,
+13 to 31, are those, on every path).
+
+**The driver alone** (bloodgulch, no riders, no fire, clock at 144, same
+measure): no late share on any path (0.24-0.26), and the driver's one-frame
+jump small throughout: start p99 0.57 with the switch at 0, 0.19 fixed, 0.18
+old; reverse 0.85, 0.25, 0.24. So this mechanism does not make a jump of the
+driver alone that could be seen (under a millimetre a frame before the fix);
+on b30 the driver's larger numbers are the riders' and the fire's.
+
+**What this explains, and what not.** With riders, the gunner and the turret
+were the visible part: a 5 to 7 thousandths p99 one-frame jump of the gunner
+through the viewer (old path about 1), worst steady and while accelerating,
+gone now. It does not explain the user's words "with or without riders": alone
+the jeep's root, the camera (the last two passes) and now the driver's body
+are smooth on the clock. Still open: a flinch (soft ping) started between
+ticks jumps the hit rider (13 to 31 thousandths, on the old path too); the
+change of the drawn ahead when the input changes mid-tick (each re-worked ahead
+drawn at once by the phase).
+
+**Checks.** `vehicle.sh` old against fixed 30: 900 ticks identical;
+bloodgulch `hogstart.sh` old against fixed 30: 640 identical; fixed 30 and 144
+with the switch at 0 against on: 640 identical each (drawing only; at 30 the
+drawn poses differ in the fifth decimal, the delta drawing's local facing
+read datum instead of drawn nodes, lag to the datum 1.5e-5 on, 2.3e-5 off); b30
+at 144 on, off and on again part at 1269 from one another alike (b30's usual
+run-to-run parting); `MAP=b30 SIM=check hogstart.sh 144`: all 75 systems agree,
+0 left out. The new C checked for implicit declarations. Not run: the viewer's
+tests (no Rust changed), a play session, b40, a Ghost or tank, an AI driver.

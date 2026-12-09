@@ -4091,6 +4091,7 @@ void scenery_animation_ahead(long object_index); /* scenery.c */
 short animation_frame_ahead(long animation_graph_index, struct animation_state const *state, boolean restarts);
 boolean unit_animation_frame_facing(long unit_index, boolean ahead); /* units.c */
 boolean vehicle_animation_ahead_apply(long vehicle_index); /* vehicles.c */
+void vehicle_animation_tick_place(long vehicle_index); /* vehicles.c */
 void object_type_export_function_values_game(long object_index); /* object_types.c */
 static void object_compute_function_values_game(long object_index);
 static void object_compute_change_colors_game(long object_index);
@@ -4189,6 +4190,14 @@ static void object_animation_ahead_state(
 	turning on the spot, above) */
 	short tick_frame_index = object->object.animation.state.frame_index;
 
+	/* (a continuous vehicle placed between ticks: the tick's pose made where
+	the tick left it, before what it carries is pointed; vehicles.c's
+	vehicle_ahead_place_enabled) */
+	if (mode==_object_ahead_frame_now && object->object.type==_object_type_vehicle &&
+		game_time_system_continuous(_game_time_system_vehicles))
+	{
+		vehicle_animation_tick_place(object_index);
+	}
 	if (mode!=_object_ahead_tick && TEST_FLAG(_object_mask_unit, object->object.type) &&
 		game_time_system_continuous(_game_time_system_aim))
 	{

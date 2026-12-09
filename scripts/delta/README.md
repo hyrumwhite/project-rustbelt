@@ -247,6 +247,15 @@ its command asks, and as the obstruction check allows. `HALO_DELTA_TIME_TEST_SPL
 those under 0.001 do in play now and then: `unsplit` frames to measure
 HALO_DELTA_TIME_PLACE_AFTER_TICK by.
 
+The playtest of 8 December 2026 (the shotgun's reload from empty):
+
+    scripts/delta/shotgun_empty.sh <rate> <label>  # bloodgulch: WEAPON (the shotgun) given at 30; SHOTS (12) single shots 30 ticks apart from 60, the last at 390; the reload the game starts on empty (392 for the shotgun: enter, shells, exit) left to run, to 650; HOLD=1 holds the trigger 60-520 instead; `old` with MAX_FPS for the old path at a rate
+    python scripts/delta/fpjump.py <trace> [--from T --to T] [--events] [--series T0:T1]  # the drawn first-person nodes' jump per frame (the second difference by game time: a frame's move off its neighbours' velocities, largest node, thousandths of a unit), on either path; --events: each change of the tick's state with the largest jump from 2 ticks before to 3 after; --series: every frame's state, guess, move and jump
+
+Jumps by fpjump.py are per frame, so they compare at one rate only (a steady animation's own kinks
+measure larger at 60 than at 144); compare delta against the old path at the same rate (`old`
+with `MAX_FPS`).
+
 `lift.sh` takes `BSP` (default 11): b40's shaft lift of the playtest is `BSP=4 TICKS=1700
 TELEPORT=22.7,-103.88,49,180 LIFT_COMMAND="(device_group_set lift_a_position 1)"` (b40_lift4800,
 its platform the root node, 34 units down).

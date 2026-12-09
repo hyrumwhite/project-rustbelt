@@ -107,6 +107,7 @@ symbols in this file:
 #include "cseries/errors.h"
 #include "effects/effects.h"
 #include "effects/particles.h"
+#include "game/cheats.h"
 #include "game/game_globals.h"
 #include "game/players.h"
 #include "items/weapon_datum_flags.h"
@@ -1543,6 +1544,37 @@ static long first_person_weapon_drawn_weapons[MAXIMUM_LOCAL_PLAYERS]= { NONE, NO
 static real_orientation first_person_weapon_correction_orientations[MAXIMUM_LOCAL_PLAYERS][MAXIMUM_NODES_PER_ANIMATION];
 static long first_person_weapon_correction_ticks[MAXIMUM_LOCAL_PLAYERS]= { NONE, NONE, NONE, NONE };
 
+/* The correction timed from where the pose was drawn (the shotgun's reload
+from empty, 8 December 2026). The correction above went from the pose last
+drawn, taken as at the tick's start, to the new ahead by the phase; but that
+pose was drawn at the tick before's last phase, so the first frame of the
+corrected tick moved only phase/(phase+1-drawn phase) of a frame's share, and
+at 60 frames a second (phases 0 and one half) not at all: the weapon stood
+still for a frame and went on. A reload from empty starts a tick after the
+last shot, the recoil moving fast (about 22 thousandths of a unit a frame at
+60), so its first frame stopped dead (a jump of 7 to 11 in the frame-to-frame
+second difference); a reload from a part-full magazine starts from idle,
+nearly still, where the stop does not show. Now the frames of a corrected
+tick go from the pose drawn, at the time it was drawn (a tick before plus its
+phase), to the new ahead at the tick's end, so the motion goes on at an even
+pace. Drawing only. HALO_DELTA_TIME_FP_CORRECTION_PHASE=0 is the old (from
+the tick's start). */
+static real first_person_weapon_drawn_fractions[MAXIMUM_LOCAL_PLAYERS];
+static real first_person_weapon_correction_fractions[MAXIMUM_LOCAL_PLAYERS];
+
+static boolean first_person_weapon_correction_phase_enabled(void)
+{
+	static int enabled= -1;
+
+	if (enabled<0)
+	{
+		char const *text= getenv("HALO_DELTA_TIME_FP_CORRECTION_PHASE");
+
+		enabled= !(text && strcmp(text, "0")==0);
+	}
+	return enabled!=0;
+}
+
 static boolean first_person_weapon_correction_enabled(void)
 {
 	static int enabled= -1;
@@ -1554,6 +1586,153 @@ static boolean first_person_weapon_correction_enabled(void)
 		enabled= !(text && strcmp(text, "0")==0);
 	}
 	return enabled!=0;
+}
+
+/* A reload the next tick starts, in the ahead copy (the shotgun's reload from
+empty, 8 December 2026). A magazine emptied by a shot is reloaded by the
+weapon's own update (weapons.c, its trigger idle with no rounds loaded:
+weapon_magazine_start_reload), which sends the first-person weapon its reload
+message; the shotgun's does so the tick after its last shot. The ahead copy
+sends no messages, so for that tick it drew the shot's recoil going on (about
+22 thousandths of a unit a frame at 60), and the tick then started the reload
+from the tick's pose, the recoil never shown on the 30 Hz game: the frames
+kicked towards a recoil and went back. Likewise a shotgun's first shell after
+a reload from empty starts as the enter animation ends (the magazine's reload
+timer, not the animation, decides it), which the ahead copy took for the
+reload's end and drew towards idle. Now, after its update, the ahead copy
+looks at the weapon as the next tick's update will: a magazine with no rounds
+loaded, rounds left, the weapon (or its state going idle as its animation
+ends, a pistol's four ticks after its last shot) and its triggers idle,
+nothing busy: the reload message (first_person_weapon_message, its unzoom left
+out); a shotgun's magazine whose reload the next tick finishes, with rounds
+left to load and the trigger let go: the next shell as the message sets it
+(the last reload_while_full). What the weapon's update does that this misses
+stays with the correction above. Drawing only.
+HALO_DELTA_TIME_FP_RELOAD_AHEAD=0 is the old (and the shotgun's shells by
+first_person_weapon_shell_ahead_enabled). */
+static boolean first_person_weapon_reload_ahead_enabled(void)
+{
+	static int enabled= -1;
+
+	if (enabled<0)
+	{
+		char const *text= getenv("HALO_DELTA_TIME_FP_RELOAD_AHEAD");
+
+		enabled= !(text && strcmp(text, "0")==0);
+	}
+	return enabled!=0;
+}
+
+static boolean first_person_weapon_reload_ahead(
+	short local_player_index)
+{
+	struct first_person_weapon *first_person_weapon= first_person_weapon_get(local_player_index);
+	struct weapon_datum *weapon;
+	struct weapon_definition *weapon_definition;
+	struct weapon_magazine *magazine;
+	struct weapon_magazine_definition *magazine_definition;
+	boolean weapon_idle;
+
+	if (!first_person_weapon_reload_ahead_enabled() ||
+		first_person_weapon->weapon_index==NONE ||
+		first_person_weapon->unit_index==NONE)
+	{
+		return FALSE;
+	}
+	weapon= weapon_get(first_person_weapon->weapon_index);
+	weapon_definition= weapon_definition_get(weapon->definition_index);
+	if (weapon_definition->weapon.magazines.count<1 ||
+		weapon_definition->weapon.triggers.count<1 ||
+		weapon->object.parent_object_index==NONE ||
+		TEST_FLAG(weapon->weapon.control_flags, _weapon_control_user_busy_bit))
+	{
+		return FALSE;
+	}
+	magazine= &weapon->weapon.magazines[0];
+	magazine_definition= TAG_BLOCK_GET_ELEMENT(&weapon_definition->weapon.magazines, 0, struct weapon_magazine_definition);
+	/* (weapons.c's weapon_magazine_state_change_ok, as the next tick's update
+	finds it: the weapon's own state goes idle when its animation will restart,
+	weapon_update's animation_update_internal and weapon_state_next, before its
+	triggers) */
+	weapon_idle= weapon->weapon.state==_weapon_state_idle;
+	if (!weapon_idle &&
+		(weapon->weapon.state<_weapon_state_primary_charged ||
+			(weapon->weapon.state>_weapon_state_secondary_charged && weapon->weapon.state!=_weapon_state_put_away)) &&
+		weapon_definition->object.animation_graph.index!=NONE &&
+		weapon->object.animation.state.index!=NONE)
+	{
+		struct animation_graph const *animation_graph= animation_graph_definition_get(weapon_definition->object.animation_graph.index);
+
+		if (VALID_INDEX(weapon->object.animation.state.index, animation_graph->animations.count))
+		{
+			struct animation const *animation= TAG_BLOCK_GET_ELEMENT(&animation_graph->animations,
+				weapon->object.animation.state.index, struct animation);
+			short next_frame= weapon->object.animation.state.frame_index+1;
+
+			weapon_idle= next_frame<animation->frame_count && next_frame+1==animation->frame_count &&
+				animation->private_loop_frame_index==0;
+		}
+	}
+	if (!weapon_idle ||
+		weapon->weapon.triggers[0].state!=_trigger_idle ||
+		weapon->weapon.triggers[1].state!=_trigger_idle)
+	{
+		return FALSE;
+	}
+
+	/* (a reload from empty: the trigger's idle check in weapon_update) */
+	if ((magazine->state==_magazine_idle || magazine->state==_magazine_unchambered) &&
+		magazine->rounds_loaded==0 &&
+		magazine->rounds_total>0 &&
+		magazine_definition->rounds_loaded_maximum>0 &&
+		TAG_BLOCK_GET_ELEMENT(&weapon_definition->weapon.triggers, 0, struct weapon_trigger_definition)->magazine_index==0)
+	{
+		first_person_weapon_message(local_player_index, _first_person_weapon_message_reload_while_empty);
+		return TRUE;
+	}
+
+	/* (a shotgun's next shell: weapon_magazine_finish_reload's load, then its
+	weapon_magazine_start_reload) */
+	if (weapon_definition->weapon.weapon_type==_weapon_type_shotgun &&
+		magazine->state==_magazine_reloading)
+	{
+		short timer= magazine->state_timer>0 ? magazine->state_timer-1 : 0;
+		short rounds_to_load= MIN(magazine_definition->rounds_reloaded, magazine->rounds_total);
+		short rounds_loaded= MIN(magazine->rounds_loaded+rounds_to_load, magazine_definition->rounds_loaded_maximum);
+		short rounds_total= magazine->rounds_total;
+
+		if (timer-1>0)
+			return FALSE;
+		if (TEST_FLAG(magazine_definition->flags, 0))
+			return FALSE;
+		if (!cheat.infinite_ammo && TEST_FLAG(weapon->item.flags, 1))
+			rounds_total= rounds_total-rounds_loaded+magazine->rounds_loaded;
+		if (rounds_total>0 &&
+			rounds_loaded<magazine_definition->rounds_loaded_maximum &&
+			!(weapon->weapon.control_flags & 0x26))
+		{
+			short state;
+
+			/* (first_person_weapon_message's for a shotgun mid-reload) */
+			if (MIN(magazine_definition->rounds_loaded_maximum-rounds_loaded, rounds_total)==1)
+			{
+				first_person_weapon->shotgun_reload_type= _shotgun_reload_type_last_round;
+				state= (short)first_person_weapon_state_from_weapon_message(rounds_loaded ?
+					_first_person_weapon_message_reload_while_full :
+					_first_person_weapon_message_reload_while_empty);
+			}
+			else
+			{
+				first_person_weapon->shotgun_reload_type= NONE;
+				state= _first_person_weapon_state_reload_while_empty;
+			}
+			if (state!=NONE)
+				first_person_weapon_set_state(local_player_index, state, TRUE);
+			return TRUE;
+		}
+	}
+
+	return FALSE;
 }
 
 static void first_person_weapon_ahead_pose(
@@ -1597,6 +1776,7 @@ static void first_person_weapon_ahead_pose(
 				first_person_weapon_drawn_orientations[local_player_index],
 				sizeof(first_person_weapon_correction_orientations[local_player_index]));
 			first_person_weapon_correction_ticks[local_player_index]= game_time_get();
+			first_person_weapon_correction_fractions[local_player_index]= first_person_weapon_drawn_fractions[local_player_index];
 		}
 		saved= *first_person_weapon;
 		/* (delta time's aim system: the next tick's turning sway from the
@@ -1611,9 +1791,14 @@ static void first_person_weapon_ahead_pose(
 		pal_tags_first_person_hold(TRUE);
 		first_person_weapon_working_ahead= TRUE;
 		first_person_weapon_update(local_player_index);
-		/* (a shotgun's next shell, as the weapon's message will start it after
-		the update: first_person_weapon_shell_ahead_enabled) */
-		if (first_person_weapon_shell_ahead_enabled() &&
+		/* (a reload the weapon's next tick starts, from empty, or the shotgun's
+		next shell: first_person_weapon_reload_ahead; else a shotgun's next
+		shell, as the weapon's message will start it after the update:
+		first_person_weapon_shell_ahead_enabled) */
+		if (first_person_weapon_reload_ahead(local_player_index))
+		{
+		}
+		else if (first_person_weapon_shell_ahead_enabled() &&
 			(saved.state==_first_person_weapon_state_reload_while_empty ||
 				saved.state==_first_person_weapon_state_reload_while_full) &&
 			saved.shotgun_reload_type==NONE &&
@@ -1647,6 +1832,8 @@ static void first_person_weapon_ahead_pose(
 	}
 	if (!(fraction>0.0f))
 		fraction= 0.0f;
+	/* (the pose kept for a state the next tick's ahead copy did not foresee, drawn at this phase) */
+	first_person_weapon_drawn_fractions[local_player_index]= fraction;
 	saved= *first_person_weapon;
 	*first_person_weapon= first_person_weapon_ahead_states[local_player_index];
 	first_person_weapon_build_orientations(local_player_index);
@@ -1661,13 +1848,26 @@ static void first_person_weapon_ahead_pose(
 		memcpy(first_person_weapon->node_orientations, first_person_weapon_correction_orientations[local_player_index],
 			sizeof(first_person_weapon->node_orientations));
 	}
-	for (node_index= 0; node_index<MAXIMUM_NODES_PER_ANIMATION; node_index++)
 	{
-		orientations_interpolate(
-			&first_person_weapon->node_orientations[node_index],
-			&ahead_orientations[node_index],
-			fraction,
-			&first_person_weapon->node_orientations[node_index]);
+		real blend= fraction;
+
+		/* (from the pose drawn at its own time, a tick before plus its phase,
+		to the ahead at the tick's end: first_person_weapon_correction_phase_enabled) */
+		if (correcting && first_person_weapon_correction_phase_enabled())
+		{
+			real behind= 1.0f-first_person_weapon_correction_fractions[local_player_index];
+
+			if (behind>0.0f && behind<=1.0f)
+				blend= (fraction+behind)/(1.0f+behind);
+		}
+		for (node_index= 0; node_index<MAXIMUM_NODES_PER_ANIMATION; node_index++)
+		{
+			orientations_interpolate(
+				&first_person_weapon->node_orientations[node_index],
+				&ahead_orientations[node_index],
+				blend,
+				&first_person_weapon->node_orientations[node_index]);
+		}
 	}
 	/* (the pose drawn, for a state the next tick's ahead copy did not foresee) */
 	memcpy(first_person_weapon_drawn_orientations[local_player_index], first_person_weapon->node_orientations,
@@ -1811,7 +2011,9 @@ static void first_person_weapon_message(
 
 			case _first_person_weapon_message_reload_while_empty:
 			case _first_person_weapon_message_reload_while_full:
-				player_control_unzoom(first_person_weapon->unit_index);
+				/* port: not from delta time's ahead copy (first_person_weapon_reload_ahead) */
+				if (!first_person_weapon_working_ahead)
+					player_control_unzoom(first_person_weapon->unit_index);
 				break;
 		}
 

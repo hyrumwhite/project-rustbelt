@@ -219,7 +219,7 @@ also compared with the old path's, which must match exactly.
 | `bipeds`: other bipeds on foot (AI, bodies): since 4 December the tick kept whole (state noted at its end, put back at the next start), the steps between drawn, a drawn-only correction spreading the difference | continuous in pose, 30 Hz in state | 2 | the same |
 | `devices`: machines' positions, lift riders (the tick's note keyed by object and tick, put back before the tick's scripts, taken at its end; group values put back after each step; the ahead copy at the next tick's position) | continuous | 2 | the same |
 | `vehicles`: every type, by the devices approach (the tick whole, the next tick worked out ahead with the current input, placed by the phase; since 8 December placed after an unsplit crossing step too, `HALO_DELTA_TIME_PLACE_AFTER_TICK=0` the old; a tick not as guessed drawn from the guess, `HALO_DELTA_TIME_VEHICLE_GUESS=0`; the chase camera's obstruction cuts spread over a tick, `HALO_DELTA_TIME_PRESS_SPREAD=0`; a seat's change spread over a tick, `HALO_DELTA_TIME_SEAT_SPREAD=0`) | continuous in pose, 30 Hz in physics | 2 | the same |
-| `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick; since 6 December a speaking unit's mouth drawn a tick behind (`HALO_DELTA_TIME_MOUTH_BLEND=0` the old) and an AI turning on the spot turned in its ahead pose (`HALO_DELTA_TIME_TURN_AHEAD=0` the old); since 7 December a shotgun's next shell in the first-person ahead copy (`HALO_DELTA_TIME_SHELL_AHEAD=0` the old) and a first-person state the ahead copy did not foresee eased in from the pose drawn (`HALO_DELTA_TIME_FP_CORRECTION=0` the old) | continuous in pose | 3 | the same |
+| `animation`: drawn poses of every object and the first-person weapon (the tick whole, the next tick's pose worked out ahead, placed by the phase); frames, events, sounds on the tick; since 6 December a speaking unit's mouth drawn a tick behind (`HALO_DELTA_TIME_MOUTH_BLEND=0` the old) and an AI turning on the spot turned in its ahead pose (`HALO_DELTA_TIME_TURN_AHEAD=0` the old); since 7 December a shotgun's next shell in the first-person ahead copy (`HALO_DELTA_TIME_SHELL_AHEAD=0` the old) and a first-person state the ahead copy did not foresee eased in from the pose drawn (`HALO_DELTA_TIME_FP_CORRECTION=0` the old); since 8 December that correction timed from the phase the pose was drawn at (`HALO_DELTA_TIME_FP_CORRECTION_PHASE=0` the old) and a reload the next tick starts, from empty or a shotgun's next shell, foreseen by the ahead copy from the weapon's magazine (`HALO_DELTA_TIME_FP_RELOAD_AHEAD=0` the old) | continuous in pose | 3 | the same |
 | `aim`: the local player's aim and look in the drawn pose from the frame's input | drawn only | 4 | the same |
 | `functions`: object function values, change colours, wheels and suspension as drawn | drawn only | 4 | the same |
 | `lights`: the lights the viewer is sent, from the drawn values; fades by the phase | drawn only | 4 | the same |
@@ -1466,3 +1466,112 @@ in one frame as the old path; kept AI bipeds are not placed after an unsplit
 step (as the vehicles now are); the viewer's own pacing (the notes' 60 game
 frames against 55 drawn a second: one game frame in twelve never shown, the
 next drawn frame stepping two) is outside this harness and not measured here.
+
+### The shotgun's reload from empty (8 December 2026)
+
+The user, c10 at about 64 game frames a second: "Most of the shotgun animation
+is fixed, but the first frame of a reload from empty still jumps."
+
+**Harness: what is drawn.** `scripts/delta/shotgun_empty.sh` (bloodgulch, the
+shotgun given at 30, twelve single shots 30 ticks apart, the last at 390; the
+game starts the reload on empty at 392 and it runs out: enter, six shells,
+exit; `HOLD=1` holds the trigger instead) with the drawn first-person nodes
+traced a frame. `scripts/delta/fpjump.py` gives each drawn frame's jump: its
+move off its neighbours' velocities by game time (the second difference),
+largest node, thousandths of a unit, on either path; the old path at the same
+rate is `old` with `MAX_FPS`.
+
+**Reproduced, two delta faults.** The reload from empty starts the tick after
+the last shot (weapons.c: the trigger idle with no rounds loaded,
+`weapon_magazine_start_reload`, whose message starts the first-person enter).
+
+1. **The ahead copy drew the shot's recoil going on.** It sends no messages,
+   so for tick 391 it guessed the fire animation's next frame (a fast recoil:
+   21.8 thousandths in one frame at 60), while the tick started the enter from
+   the tick's pose: on the 30 Hz game the last shot's recoil never shows (the
+   old path moves 0.02 a frame there). The same for the first shell after a
+   reload from empty: it starts as the enter ends (the magazine's reload timer
+   decides, a tick later than on a part-full reload), which the ahead copy
+   took for the reload's end and drew towards idle (30 a frame at 60).
+2. **The correction of 7 December stopped the weapon for a frame.** It drew a
+   tick not foreseen from the pose last drawn, taken as at the tick's start,
+   to the new ahead by the phase; that pose was drawn at the tick before's
+   last phase, so the corrected tick's first frame moved only part of a
+   frame's share, and at 60 or 90 (a frame at phase 0) none: the series at 60
+   moves 21.8, **0.00**, 14.5 at the reload's start and 30.3, **0.00**, 25.8 at
+   the first shell. That stop after a fast move is the jump reported. A
+   part-full reload starts from idle (0.05 a frame), where it does not show.
+
+Two changes, drawing only (first_person_weapons.c):
+
+- `HALO_DELTA_TIME_FP_RELOAD_AHEAD` (=0 the old;
+  `first_person_weapon_reload_ahead`, called by `first_person_weapon_ahead_pose`
+  after its update): the ahead copy looks at the weapon as the next tick's
+  update will. A magazine with no rounds loaded and rounds left, the triggers
+  idle, the weapon idle or its state going idle as its animation ends
+  (`weapon_state_next`; a pistol's reload starts four ticks after its last
+  shot), nothing busy: the reload message (`first_person_weapon_message`, its
+  unzoom left out of the copy). A shotgun's magazine whose reload the next
+  tick finishes with rounds left to load and the trigger let go: the next
+  shell as the message sets it, the last `reload_while_full` (this now covers
+  the shells `HALO_DELTA_TIME_SHELL_AHEAD` guessed, and the part-full reload's
+  first shell and last shell, which it did not).
+- `HALO_DELTA_TIME_FP_CORRECTION_PHASE` (=0 the old): a corrected tick's frames
+  go from the pose drawn, at the time it was drawn (a tick before plus its
+  phase), to the new ahead at the tick's end.
+
+Shotgun from empty, largest jump in the window (thousandths), and the moves of
+the last frame before tick 392 and the first two of it:
+
+| Rate | Run | Last shot to the reload's start (391-395) | First shell (405-409) | Moves around 392's first frame |
+|---|---|---|---|---|
+| 60 | old path | 3.48 | 9.15 | 0.02 / 0.02 / 0.03 |
+| 60 | before | 10.91 | 18.84 | 21.82 / **0.00** / 14.48 |
+| 60 | now | 4.19 | 10.96 | 0.03 / 0.03 / 4.62 |
+| clock, cap 64 | old path | 3.88 | 8.97 | 0.02 / 0.02 / 0.03 |
+| clock, cap 64 | before | 13.15 | 17.19 | 20.83 / 5.49 / 17.25 |
+| clock, cap 64 | now | 5.18 | 6.85 | 0.03 / 1.44 / 4.33 |
+| 90 | old path | 2.17 | 5.67 | 0.02 / 0.01 / 0.02 |
+| 90 | before | 7.45 | 12.80 | 14.90 / **0.00** / 12.03 |
+| 90 | now | 2.80 | 7.31 | 0.02 / 0.02 / 3.08 |
+| 144 | old path | 1.10 | 2.71 | 0.01 / 0.01 / 0.01 |
+| 144 | before | 6.61 | 6.25 | 9.47 / 3.77 / 9.44 |
+| 144 | now | 1.05 | 2.80 | 0.02 / 0.77 / 1.92 |
+
+Now the reload's start is drawn as the old path draws it, a tick sooner: no
+recoil on the last shot, the enter starting from rest. What remains above the
+old path at 60 (4.2 against 3.5, 11.0 against 9.2) is the animation's own kink
+at a tick falling on a frame (delta's frames at phases 0 and one half, the old
+path's at 0.08 and 0.58); the shells measure 10.97 at 60 on every shell, before
+and now.
+
+Ahead guesses not met by the tick (144), before / now: shotgun from empty 16 /
+13 (the misses at 392, 406 and the last shell gone; the rest are shots, left on
+their tick); shotgun with the trigger held 24 / 17; part-full reload
+(`shotgun.sh`) 12 / 10 (its first and last shells); assault rifle held 3 / 1
+(both reloads); pistol (14 shots) 14 / 13 (the reload at 425); plasma rifle
+held 65 / 65. No run has a miss it did not have before.
+
+Other runs, events whose largest jump changed by more than 0.5:
+
+| Run | Before | Now |
+|---|---|---|
+| Part-full shotgun (`shotgun.sh`) 60 | first shell 17.94, last shell 14.57 | 10.97, 10.97 |
+| Part-full shotgun 144 | first shell 7.33 | 4.57 |
+| Shotgun, trigger held, 144 | reload's start 6.61; first shell 6.53 | 2.40; 3.66 |
+| Pistol from empty (`WEAPON=pistol SHOTS=14`) 60 | reload's start 23.07 (old path 9.71) | 10.62 |
+| Pistol from empty 144 | reload's start 9.57 | 3.54 |
+| Assault rifle held (`HOLD=1`) 144, plasma rifle held (overheat) 144 | | none changed |
+
+**Checks.** `shotgun_empty.sh` fixed 30 against the old path: 650 ticks
+identical; fixed 30 with and without both switches: drawn `fp` lines identical
+(the `ah=` guess field aside); fixed 144 with and without: 650 ticks identical
+(drawing only); fixed 60 with both switches at 0 against the build before:
+`fp` lines identical. The new C checked for implicit declarations. Not run:
+check mode and Rust (no simulated system or Rust changed), the viewer, a play
+session, c10 itself, the user's captures (three stills, not a frame series).
+
+Not covered: the reload key pressed on an empty magazine (the game reloads on
+empty at once, so the key does not start it); other weapons' reloads that start
+by a path the predicate does not follow stay with the correction, now without
+its stopped frame.

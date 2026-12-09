@@ -135,6 +135,270 @@ def pct(values, q):
     return values[min(len(values) - 1, int(q * len(values)))]
 
 
+def f9_note_clocks(out):
+    """the clocks of the F9 notes (in the folder above a play trace's) whose `play trace:` line names it"""
+    name = os.path.basename(os.path.normpath(out))
+    clocks = []
+    parent = os.path.dirname(os.path.normpath(out))
+    for entry in os.listdir(parent):
+        if not entry.endswith(".txt"):
+            continue
+        try:
+            for line in open(os.path.join(parent, entry), encoding="utf-8", errors="replace"):
+                if line.startswith("play trace:") and name in line:
+                    clocks.append(int(line.rsplit("clock", 1)[1].strip()))
+                    break
+        except OSError:
+            pass
+    return sorted(clocks)
+
+
+def read_inputs(path):
+    """per V line in order: the input field (overlay.rs, since 9 December 2026) as (active, keys 'WSAD' bits, mouse
+    x, y, pad left x, left y, left trigger, right trigger), or None"""
+    out = []
+    for line in open(path):
+        p = line.split()
+        if not p or p[0] != "V":
+            continue
+        if "in" in p[-12:]:
+            k = len(p) - 1 - p[::-1].index("in")
+            if k + 8 < len(p) and p[k + 1] != "-":
+                try:
+                    out.append((int(p[k + 1]), p[k + 2], int(p[k + 3]), int(p[k + 4]), int(p[k + 5]), int(p[k + 6]),
+                                int(p[k + 7]), int(p[k + 8])))
+                    continue
+                except (ValueError, IndexError):
+                    pass
+        out.append(None)
+    return out
+
+
+def read_cpu(path):
+    """the viewer's main frames (M: end, ms) and render frames (R: end, work ms, wait ms)"""
+    main, render = [], []
+    if not os.path.exists(path):
+        return main, render
+    for line in open(path):
+        p = line.split()
+        if len(p) >= 3 and p[0] == "M":
+            main.append((int(p[1]) / 1e6, int(p[2]) / 1e3))
+        elif len(p) >= 5 and p[0] == "R":
+            render.append((int(p[1]) / 1e6, int(p[2]) / 1e3, int(p[4]) / 1e3))
+    return main, render
+
+
+def read_nodes(path):
+    """clock (s) -> {object index: (kind, [node positions in the vehicle's frame])} (overlay.rs `.nodes`)"""
+    frames = {}
+    if not os.path.exists(path):
+        return frames
+    for line in open(path):
+        parts = line.split("|")
+        head = parts[0].split()
+        if not head or head[0] != "N":
+            continue
+        objects = {}
+        for part in parts[1:]:
+            p = part.split()
+            n = int(p[2])
+            values = [float(v) for v in p[3:3 + 3 * n]]
+            objects[p[0]] = (int(p[1]), [tuple(values[3 * i:3 * i + 3]) for i in range(n)])
+        frames[int(head[1]) / 1e6] = objects
+    return frames
+
+
+def f9_mode(args):
+    """a play session's F9 bursts: what the frames did in the seconds before each burst's first press"""
+    out = args.out
+    clocks = f9_note_clocks(out) if args.f9 == "notes" else [int(c) for c in args.f9.split(",") if c]
+    clocks = [c / 1e6 for c in clocks]
+    viewer_path = os.path.join(out, "viewer_trace.txt")
+    viewer = read_viewer(viewer_path)
+    inputs = read_inputs(viewer_path)
+    game = read_game(os.path.join(out, "game_trace.txt"))
+    main_frames, render_frames = read_cpu(viewer_path + ".cpu")
+    nodes = read_nodes(viewer_path + ".nodes")
+    rows = []
+    for v, i in zip(viewer, inputs):
+        g = game.get(v["g"])
+        if not g:
+            continue
+        v["gt"] = g["tick"] + g["fraction"]
+        v["G"] = g
+        v["input"] = i
+        rows.append(v)
+    vt = [r["t"] for r in rows]
+    cams = [r["cam"] for r in rows]
+    vehs = [r["veh"][1] if r["veh"] else None for r in rows]
+    vic = []
+    for r in rows:
+        f = norm(r["fwd"])
+        if not r["veh"]:
+            vic.append(None)
+            continue
+        left = norm(cross((0.0, 0.0, 1.0), f))
+        up = cross(f, left)
+        rel = sub(r["veh"][1], r["cam"])
+        vic.append((dot(rel, f), dot(rel, left), dot(rel, up)))
+    cam_j, veh_j, vic_j = jumps(vt, cams), jumps(vt, vehs), jumps(vt, vic)
+    # (the vehicle's nodes and its riders', in its frame: the largest node's jump by the wall clock)
+    node_j = [(None, None)] * len(rows)
+    if nodes:
+        keyed = [nodes.get(t) for t in vt]
+        for k in range(2, len(rows) - 1):
+            frames = keyed[k - 2:k + 2]
+            if any(f is None for f in frames):
+                continue
+            ts = vt[k - 2:k + 2]
+            best_vehicle, best_rider = 0.0, 0.0
+            vehicle = rows[k]["veh"][0] if rows[k]["veh"] else None
+            for obj, (kind, positions) in frames[2].items():
+                if not all(obj in f and len(f[obj][1]) == len(positions) for f in frames):
+                    continue
+                for n in range(len(positions)):
+                    # (a node far from the vehicle is not drawn with it: the Warthog's gun's weapon object,
+                    # attached to it, keeps a stale world position 60 units away)
+                    if any(math.sqrt(dot(f[obj][1][n], f[obj][1][n])) > 5.0 for f in frames):
+                        continue
+                    j = jumps(ts, [f[obj][1][n] for f in frames])[2]
+                    if j is None:
+                        continue
+                    if obj == vehicle:
+                        best_vehicle = max(best_vehicle, j)
+                    else:
+                        best_rider = max(best_rider, j)
+            node_j[k] = (best_vehicle, best_rider)
+    for k, r in enumerate(rows):
+        p = rows[k - 1] if k else r
+        r["dv"] = (r["t"] - p["t"]) * 1e3
+        r["st"] = r["g"] - p["g"]
+        r["dg"] = (r["gt"] - p["gt"]) / 30.0 * 1e3
+        r["camj"], r["vehj"], r["vicj"] = cam_j[k], veh_j[k], vic_j[k]
+        r["vnode"], r["rider"] = node_j[k]
+        # (driving in third person: the chase camera 1.5 to 4.5 units from the vehicle's root; a cutscene's
+        # camera inside a dropship is nearer)
+        r["near"] = bool(r["veh"]) and 1.5 < math.dist(r["veh"][1], r["cam"]) < 4.5
+    # (speed and acceleration by game time, world units a second: over the 8 frames before and about 12 frames)
+    for k, r in enumerate(rows):
+        a = rows[max(0, k - 8)]
+        r["spd"] = (math.dist(r["veh"][1][:2], a["veh"][1][:2]) / ((r["gt"] - a["gt"]) / 30.0)
+                    if r["veh"] and a["veh"] and r["gt"] > a["gt"] and r["veh"][0] == a["veh"][0] else None)
+    for k, r in enumerate(rows):
+        a, b = rows[max(0, k - 6)], rows[min(len(rows) - 1, k + 6)]
+        r["acc"] = ((b["spd"] - a["spd"]) / ((b["gt"] - a["gt"]) / 30.0)
+                    if a["spd"] is not None and b["spd"] is not None and b["gt"] > a["gt"] else None)
+    # (the viewer's main-thread stalls: a main frame over 20 ms; a capture's when an F9 came within 0.3 s before)
+    stalls = [(end, ms) for end, ms in main_frames if ms > 20.0]
+    for r in rows:
+        r["stall"] = max((ms for end, ms in stalls if r["t"] - r["dv"] / 1e3 - 0.002 <= end <= r["t"] + 0.001), default=0.0)
+        r["capture"] = r["stall"] > 0 and any(0 <= r["t"] - c <= 0.3 for c in clocks)
+    # throttle on and off: by the input field when there, else by the vehicle's acceleration
+    have_input = any(r["input"] and r["input"][0] for r in rows)
+    events = []
+    if have_input:
+        before = False
+        for r in rows:
+            i = r["input"]
+            on = bool(i) and (i[1][:2] != "00" or abs(i[5]) > 10000 or i[6] > 10000 or i[7] > 10000)
+            if on != before:
+                events.append((r["t"], "on" if on else "off"))
+            before = on
+        source = "the input forwarded (W/S, the pad's left stick and triggers)"
+    else:
+        state = None
+        run = []
+        for r in rows:
+            if not r["near"] or r["acc"] is None:
+                continue
+            s = "on" if r["acc"] > 0.5 else "off"
+            run.append((r["t"], s))
+        # (debounced: a state held 8 frames)
+        k = 0
+        while k < len(run):
+            j = k
+            while j < len(run) and run[j][1] == run[k][1]:
+                j += 1
+            if j - k >= 8 and run[k][1] != state:
+                events.append((run[k][0], run[k][1]))
+                state = run[k][1]
+            k = j
+        source = "the vehicle's acceleration by game time (no input in this trace: on above 0.5 units/s/s)"
+    # bursts: presses within a second of the one before
+    bursts = []
+    for c in clocks:
+        if bursts and c - bursts[-1][-1] < 1.0:
+            bursts[-1].append(c)
+        else:
+            bursts.append([c])
+    windows = [(b[0] - args.before, b[-1] + 0.6) for b in bursts]
+    inside = lambda t: any(a <= t <= b for a, b in windows)
+    steady = [r for r in rows if r["near"] and not inside(r["t"]) and (r["spd"] or 0) > 0.2]
+
+    def p99(key):
+        return pct([r[key] for r in steady if r[key] is not None], 0.99)
+
+    print(f"{len(rows)} viewer frames, {len(clocks)} F9 captures in {len(bursts)} bursts; throttle from {source}")
+    print(f"steady driving (in a vehicle, moving, outside the bursts' windows: {len(steady)} frames) p99: "
+          f"camera {p99('camj'):.1f} vehicle {p99('vehj'):.1f} vehicle in camera {p99('vicj'):.1f}"
+          + (f" vehicle's nodes {p99('vnode'):.1f} riders {p99('rider'):.1f}" if nodes else " (no .nodes file)"))
+    captures = [r for r in rows if r["capture"]]
+    if captures:
+        print(f"captures' own stalls: {len(captures)} viewer frames of {min(r['dv'] for r in captures):.0f} to "
+              f"{max(r['dv'] for r in captures):.0f} ms (main thread {min(r['stall'] for r in captures):.0f} to "
+              f"{max(r['stall'] for r in captures):.0f} ms), stepping {min(r['st'] for r in captures)} to "
+              f"{max(r['st'] for r in captures)} game frames, camera jump {min(r['camj'] or 0 for r in captures):.0f} "
+              f"to {max(r['camj'] or 0 for r in captures):.0f}")
+    other = [r for r in rows if r["stall"] and not r["capture"] and r["near"]]
+    print(f"other main-thread stalls in a vehicle: {len(other)}")
+    fmt = lambda x, w=5, d=1: f"{x:{w}.{d}f}" if x is not None else " " * (w - 1) + "-"
+    for b in bursts:
+        first = b[0]
+        on = [t for t, e in events if e == "on" and t <= first]
+        off = [t for t, e in events if e == "off" and t <= first]
+        since_on = f"{first - on[-1]:.2f} s after the throttle went on" if on else "no throttle on before"
+        since_off = f"{first - off[-1]:.2f} s after it went off" if off else ""
+        # (an earlier burst's capture stalls, 0 to 0.6 s after its presses, left out)
+        win = [r for r in rows if first - args.before <= r["t"] <= first
+               and not any(0 <= r["t"] - c <= 0.6 for c in clocks)]
+        mx = lambda key: max((r[key] or 0) for r in win) if win else 0
+        print(f"\n== burst of {len(b)} at {first:.3f} (presses at +" + ", +".join(f"{c - first:.2f}" for c in b)
+              + f"): {since_on}; last {since_off}")
+        print(f"   the {args.before:.0f} s before: frames {len(win)}, longest viewer frame {mx('dv'):.1f} ms, repeats "
+              f"{sum(r['st'] == 0 for r in win)}, skips {sum(r['st'] >= 2 for r in win)}, game time off its interval "
+              f"> 3 ms {sum(abs(r['dg'] - r['dv']) > 3 for r in win)}, stalls {sum(r['stall'] > 0 for r in win)}; "
+              f"largest camera {mx('camj'):.1f} vehicle {mx('vehj'):.1f} in camera {mx('vicj'):.1f}"
+              + (f" vehicle's nodes {mx('vnode'):.1f} riders {mx('rider'):.1f}" if nodes else ""))
+        print("   t-F9    dv st   dg  Gint  lead  wait  speed   acc  camJ  vehJ  vicJ  node  ridr stall input")
+        for r in rows:
+            if first - args.rows <= r["t"] <= first + 0.3:
+                G = r["G"]
+                i = r["input"]
+                flag = "CAPTURE" if r["capture"] else (f"{r['stall']:.0f}" if r["stall"] else "")
+                print(f"  {r['t'] - first:+6.3f} {r['dv']:5.1f} {r['st']:2d} {r['dg']:5.1f} {G.get('interval', 0):5.1f} "
+                      f"{G['lead']:5.1f} {G['wait']:5.1f} {fmt(r['spd'], 6, 2)} {fmt(r['acc'], 5, 2)} {fmt(r['camj'])} "
+                      f"{fmt(r['vehj'])} {fmt(r['vicj'])} {fmt(r['vnode'])} {fmt(r['rider'])} {flag:>5} "
+                      f"{i[1] if i else ''}")
+    # the session's frames by place: repeats and skips, and how far the game time shown stepped off the viewer's
+    print("\nthe session by place (capture windows, 0 to 0.6 s after each F9, left out):")
+    # (the game running: the game time shown moved, or a frame was shown again; a paused game's frames left out)
+    running = lambda r: r["dg"] > 0.5 or r["st"] == 0
+    places = {"in a vehicle (chase camera 1.5 to 4.5 units from it)": lambda r: r["near"] and running(r),
+              "elsewhere, game running": lambda r: not r["near"] and running(r)}
+    for name, test in places.items():
+        sel = [r for r in rows if test(r) and not any(0 <= r["t"] - c <= 0.6 for c in clocks)]
+        if not sel:
+            continue
+        n = len(sel)
+        skips = [r for r in sel if r["st"] >= 2]
+        off = sorted(abs(r["dg"] - r["dv"]) for r in skips)
+        print(f"  {name}: {n} frames, viewer frame p50 {pct([r['dv'] for r in sel], .5):.2f} p99 "
+              f"{pct([r['dv'] for r in sel], .99):.2f} ms, repeats {sum(r['st'] == 0 for r in sel)}, skips {len(skips)} "
+              f"({100.0 * len(skips) / n:.1f}%; their game step off the viewer's interval p50 "
+              f"{off[len(off) // 2] if off else 0:.1f} ms), frames off by > 3 ms {sum(abs(r['dg'] - r['dv']) > 3 for r in sel)}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
@@ -147,7 +411,14 @@ def main():
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--show", default="")
     ap.add_argument("--bound", type=float, default=20.0)
+    ap.add_argument("--f9", default="",
+                    help="a play session (HALO_RT_PLAY_TRACE): 'notes' (the F9 notes naming this folder, in its "
+                    "parent) or the captures' clocks (microseconds, comma-separated): windows before each burst")
+    ap.add_argument("--before", type=float, default=3.0, help="--f9: seconds before a burst's first press")
+    ap.add_argument("--rows", type=float, default=1.0, help="--f9: seconds before the first press shown frame by frame")
     args = ap.parse_args()
+    if args.f9:
+        return f9_mode(args)
     viewer = read_viewer(os.path.join(args.out, "viewer_trace.txt"))
     game = read_game(os.path.join(args.out, "game_trace.txt"))
     steps = read_steps(os.path.join(args.out, "trace.txt"))

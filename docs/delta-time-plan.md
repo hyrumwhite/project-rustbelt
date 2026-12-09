@@ -1681,3 +1681,133 @@ against off, 900 identical. The new C checked for implicit declarations. The
 viewer's tests: 86 pass. `HALO_RT_PLAY_TRACE` run once end to end (a capture's
 note carries the line). Not run: check mode (no simulated system changed), a
 play session, b40, the old path with injected hitches (the cap is shared).
+
+### The user's play trace (9 December 2026)
+
+The user played b30 with `HALO_RT_PLAY_TRACE=1` (trace_1796834471263) and
+pressed F9 twelve times "right after jumps", in five bursts. Read with the new
+`python scripts/delta/hogplay.py <folder> --f9 notes` (README): the bursts,
+when each first press came after the throttle went on and off, and the frames
+before it.
+
+**The session.** Menus (the viewer at 30 a second), b30's load, the Pelican
+opening (32 s), on foot (71 s), then about 60 s in the Warthog: twelve short
+hops, the throttle on 1.0 to 2.4 s each (to 1.1 to 4.1 units a second), let go
+and coasting to rest. The trace has no throttle input (added since, below):
+throttle on and off are found from the vehicle's acceleration by game time.
+
+**First presses against the throttle** (bursts of 2, 5, 3, 1, 1 presses):
+1.73 s after on and 0.05 s after let-off; 0.70 s after on; 0.52 s after on;
+1.25 s after on; 0.83 s after let-off. That is the user's description; but the
+presses come at or before the moments described (one 0.05 s after let-off),
+not a reaction time after them.
+
+**Nothing jumps in what the viewer received before any first press.** In the
+3 s before each burst (an earlier burst's captures left out): the longest
+viewer frame 11.1 to 12.2 ms, no repeat, 2 to 13 skips, no frame whose game
+step was off the viewer's interval by more than 3 ms, no main-thread stall;
+the largest jumps by the wall clock (thousandths of a unit): camera 1.6 to 3.0
+(25.8 once, a mouse turn while stopped), the vehicle 1.6 to 5.8, the vehicle in
+the camera's frame 0.2 to 0.3. Steady driving's 99th percentile: vehicle 3.7.
+No game frame over 20 ms, no `frame_parts` entry in the vehicle, no viewer
+frame over 14.4 ms outside the captures. The vehicle's root and the chase
+camera are smooth through every start and let-off, by game time and by the
+wall clock.
+
+Burst 1 (368.885), the let-off (columns: viewer interval, game frames stepped,
+game step, the shown game frame's interval, speed u/s, acceleration, camera,
+vehicle, vehicle-in-camera jumps):
+
+| t-F9 | dv | st | dg | Gint | speed | acc | cam | veh | vic |
+|---|---|---|---|---|---|---|---|---|---|
+| -0.096 | 11.3 | 1 | 10.8 | 11.2 | 2.54 | 1.13 | 1.6 | 1.6 | 0.1 |
+| -0.028 | 11.3 | 1 | 11.6 | 11.3 | 2.58 | 0.13 | 0.6 | 0.7 | 0.2 |
+| +0.028 | 10.8 | 1 | 11.7 | 11.1 | 2.57 | -0.71 | 2.6 | 2.7 | 0.2 |
+| +0.052 | 12.5 | 1 | 10.4 | 11.9 | 2.55 | -0.97 | 7.5 | 7.4 | 0.2 |
+| +0.064 | 11.6 | 2 | 13.6 | 11.1 | 2.54 | -1.10 | 9.6 | 9.6 | 0.1 |
+| **+0.103** | **39.2** | **3** | **34.2** | 11.5 | 2.50 | -1.25 | **47.5** | **47.8** | 0.3 |
+| +0.110 | 7.3 | 1 | 11.5 | 8.3 | 2.49 | -1.40 | 6.2 | 6.2 | 0.1 |
+
+Burst 4 (393.788), 1.25 s after the throttle went on: every frame from -0.4 s
+to +0.04 s 9.6 to 11.0 ms, one game frame each, camera 0.1 to 2.6; then at
++0.089 a viewer frame of 30.8 ms stepping 3 game frames (camera 29.0), the
+frame after shown again (19.3).
+
+**The jumps after each first press are the F9 captures themselves.** Each
+capture's PNG (2560x1440, 5 MB) was encoded on the viewer's main thread by
+Bevy's `save_to_disk`: a main frame of 28 to 39 ms about 0.1 s after every
+press, the only main-thread stalls in the vehicle (12 of 12), each a viewer
+frame of 28 to 40 ms stepping 2 or 3 game frames (the vehicle 22 to 48
+thousandths in one frame), sometimes a frame shown twice after it. Pressing
+F9 again "on the next jump" made the next one: bursts of 2 to 5 presses 0.15 s
+apart. The notes' game-frames-over-drawn counts (101/89 ...) are those
+captures' doing too.
+
+**Fixed: the capture saved off the main thread** (`HALO_RT_CAPTURE_SYNC=1` the
+old; main.rs `save_in_background`): an 8-bit window's picture is converted and
+encoded on a thread of its own (a floating-point one as before). Level viewer,
+four captures at 2560x1440: main frame at the capture 34.3 ms before, 2.6 to
+2.8 ms after. `hogplay.sh` drive with four captures (`HALO_RT_CAPTURE_FRAME`,
+1.0 s after the throttle and 0.4 s after letting off): before, viewer frames
+of 27.7 to 38.4 ms stepping 2 to 3 game frames, camera 10 to 36 in a frame;
+after, no stall, the capture frames 11 to 13 ms, camera at most 5.4 (steady).
+All PNGs written in both. Viewer only: nothing of the game changed.
+
+**What the trace could not show, now added** (viewer only): the `V` line ends
+with the input forwarded (`in`: W, S, A, D, the mouse, the first gamepad's
+left stick and triggers: the throttle as played), and
+`viewer_trace.txt.nodes` has the nearest vehicle's nodes and every node of its
+riders and gun, in its root's frame, a frame (`HALO_RT_FRAME_TRACE_NODES=0`
+none). The next play trace answers whether the vehicle's parts or the riders
+jump while root and camera do not.
+
+**Found with the new node trace, not fixed: AI riders' poses stepped at 30 Hz
+while the vehicle moves.** `hogplay.sh` (`KEYS=6000`, b30's jeep with the
+gunner and passenger), share of each object's node motion in frames ending at
+phase 0.75 or later within a tick (an even motion gives the time share, 0.24
+to 0.25):
+
+| Run | Vehicle (turret nodes) | Passenger (right arm) | Gunner (whole body; arm) | Driver, the player (hand) |
+|---|---|---|---|---|
+| old path | 0.24 (0.28) | 0.25 (0.25) | 0.24 (0.25) | 0.24 (0.25) |
+| delta | 0.27 (0.32) | 0.29 (0.38) | 0.32 (0.40) | 0.26 (0.35) |
+| delta, `functions` system off | 0.25 (0.26) | 0.25 (0.25) | 0.25 (0.26) | 0.27 (0.37) |
+
+In delta the turret and the gunner, and the passenger's arm, move about
+twice as far in a tick's last frame as in its first: the right hand 15 to 31
+thousandths in one frame (riders' 99th percentile 11.9 against 8.0 old), most
+while accelerating and in the second after letting off; at rest even (0.26).
+The bisect points to the functions system's mid-tick ahead
+(render_interpolation.c `render_interpolation_vehicle_aheads`: a moving
+vehicle and what it carries worked out again as the next tick in frames whose
+vehicle ahead values changed); the player's hand also through the local
+facing path. Tried and dropped: working those aheads out with the vehicle held
+at its tick pose (the riders' orientation at the tick): no change for the
+riders (0.37 / 0.39), and held in the local facing path too, the player's
+body went 20 thousandths forward and back each tick. Not the user's whole
+report ("with or without riders"), but the turret is the nearest thing to a
+chase camera.
+
+**Skips and repeats in play are not a pacing problem.** By place (captures'
+0.6 s and paused frames left out): in the vehicle 4849 frames, viewer frame
+p50 10.94 / p99 12.63 ms, 4 repeats, 184 skips (3.8%), 4 frames whose game
+step was off the viewer's interval by more than 3 ms; on foot 6324 frames, 7
+repeats (0.1%), 246 skips (3.9%), 19 off; the Pelican opening 6 repeats,
+91 skips. The whole-session 968 skips of the first look were mostly the menus
+(258 at the viewer's 30 a second) and loading (422). A skip is two short game
+frames between looks (the game runs a few per cent above the looks): the game
+time shown still follows the wall clock (the skipped frames' step off the
+viewer's interval: median 1.0 to 1.2 ms), so in delta it costs nothing seen;
+the old path, which draws each frame by its own tick fraction, is the same. A
+repeat is the harmful one on either path, and there were none in the vehicle
+outside the captures.
+
+**Harness artifact found:** `hogplay.sh` with `KEYS=` has 160 to 200 one-frame
+camera yaw or pitch blips (0.1 to 0.3 degrees out and back) in 3300 frames of
+driving, on both paths; the user's play had 1 in 5200. The earlier passes'
+hogplay camera jumps include them.
+
+**Checks.** Nothing of the game changed (the tried C reverted, the game
+rebuilt from HEAD's sources): 30 Hz and s == 1 untouched. Viewer tests: 86
+pass. Not run: a new play session (the trace fields and the capture fix wait
+for it), b40.

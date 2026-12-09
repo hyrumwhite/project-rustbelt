@@ -571,15 +571,34 @@ fn read_overlay(
 /// shown (`veh <object index> <root position> <bounding centre> <root
 /// forward>`, or `veh none`), to set the vehicle as received against the
 /// camera frame by frame (a Warthog seen to jump ahead of its chase camera
-/// now and then; scripts/pace/vehicle.py).
+/// now and then; scripts/pace/vehicle.py). After it, the input forwarded
+/// ([`crate::bridge::ForwardInput::trace_text`]: the throttle keys, the
+/// mouse, the first gamepad), so that a play session's throttle on and off
+/// can be found (the Warthog's jumps of 9 December 2026). And in
+/// `<path>.nodes`, while the camera is within 8 units of that vehicle, an
+/// `N` line a frame: the clock, the game frame, the vehicle, then for it and
+/// each object attached to it (its riders, its gun) `| <object index> <kind>
+/// <node count>` and every node's position in the vehicle root node's frame
+/// (forward, left, up; world units), to measure the vehicle's own nodes and
+/// its riders frame by frame (`HALO_RT_FRAME_TRACE_NODES=0`: none).
 fn trace_frame(
     link: Res<BridgeLink>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    forward_input: Option<Res<crate::bridge::ForwardInput>>,
     mut file: Local<Option<Option<std::io::BufWriter<std::fs::File>>>>,
+    mut nodes_file: Local<Option<Option<std::io::BufWriter<std::fs::File>>>>,
 ) {
     use std::io::Write;
     let file = file.get_or_insert_with(|| {
         let path = std::env::var_os("HALO_RT_FRAME_TRACE")?;
+        Some(std::io::BufWriter::new(std::fs::File::create(path).ok()?))
+    });
+    let nodes_file = nodes_file.get_or_insert_with(|| {
+        let mut path = std::env::var_os("HALO_RT_FRAME_TRACE")?;
+        if std::env::var_os("HALO_RT_FRAME_TRACE_NODES").is_some_and(|v| v == "0") {
+            return None;
+        }
+        path.push(".nodes");
         Some(std::io::BufWriter::new(std::fs::File::create(path).ok()?))
     });
     let (Some(file), Some(snapshot), Some(now)) = (file.as_mut(), link.latest.as_ref(), halo_bridge::performance_microseconds()) else { return };
@@ -594,6 +613,28 @@ fn trace_frame(
         .filter(|o| o.kind == 1 && o.flags & halo_bridge::OBJECT_MODEL == 0)
         .filter_map(|o| Some((o, snapshot.object_nodes(o).first()?)))
         .min_by(|a, b| distance(a.0.bounding_center).total_cmp(&distance(b.0.bounding_center)));
+    // (its nodes and its riders', in its root's frame, while the camera is near)
+    if let (Some(nodes_file), Some((object, root))) = (nodes_file.as_mut(), vehicle)
+        && distance(object.bounding_center) < 64.0
+    {
+        let relative = |p: [f32; 3]| {
+            let d = [p[0] - root.position[0], p[1] - root.position[1], p[2] - root.position[2]];
+            let dot = |a: [f32; 3]| a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+            [dot(root.forward), dot(root.left), dot(root.up)]
+        };
+        let mut line = format!("N {now} {} {:x}", snapshot.frame_index, object.object_index);
+        let attached = snapshot.objects.iter().filter(|o| o.parent_index == object.object_index);
+        for o in std::iter::once(object).chain(attached) {
+            let nodes = snapshot.object_nodes(o);
+            line.push_str(&format!(" | {:x} {} {}", o.object_index, o.kind, nodes.len()));
+            for node in nodes {
+                let r = relative(node.position);
+                line.push_str(&format!(" {:.4} {:.4} {:.4}", r[0], r[1], r[2]));
+            }
+        }
+        let _ = writeln!(nodes_file, "{line}");
+    }
+    let input = forward_input.map_or_else(|| "in -".to_string(), |f| f.trace_text());
     let vehicle = match vehicle {
         Some((object, root)) => {
             let (p, c, f) = (root.position, object.bounding_center, root.forward);
@@ -606,7 +647,7 @@ fn trace_frame(
     };
     let _ = writeln!(
         file,
-        "V {now} {} {} cam {:.4} {:.4} {:.4} fwd {:.5} {:.5} {:.5} pending {} focus {} veh {vehicle}",
+        "V {now} {} {} cam {:.4} {:.4} {:.4} fwd {:.5} {:.5} {:.5} pending {} focus {} veh {vehicle} {input}",
         snapshot.frame_index,
         snapshot.game_tick,
         position[0],

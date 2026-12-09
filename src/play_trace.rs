@@ -7,7 +7,10 @@
 //!
 //! - `HALO_RT_FRAME_TRACE=<folder>\viewer_trace.txt`: this viewer's `V` line a
 //!   frame (overlay.rs `trace_frame`: its clock, the game frame shown, the
-//!   camera and the nearest vehicle), and `.cpu` beside it (cpu_times.rs);
+//!   camera, the nearest vehicle and the input forwarded: the throttle keys,
+//!   the mouse, the first gamepad), `.cpu` beside it (cpu_times.rs) and
+//!   `.nodes` (in a vehicle: its nodes and its riders' in its frame, about
+//!   10 MB a minute of driving; `HALO_RT_FRAME_TRACE_NODES=0` none);
 //! - `HALO_FRAME_TRACE=<folder>\game_trace.txt`: the game's `G` line a frame
 //!   (d3d8_gl.c `frame_trace`: when it was shared and ended, the pacing);
 //! - `HALO_FRAME_PARTS_LOG=<folder>\frame_parts.txt` with

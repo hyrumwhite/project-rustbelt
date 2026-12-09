@@ -1417,6 +1417,34 @@ pub struct ForwardInput {
     /// `HALO_RT_TEST_POINTER` placed it (testing).
     test_pointer: bool,
     state: halo_bridge::Input,
+    /// The first gamepad's axes as last forwarded (SDL's order: left x, y,
+    /// right x, y, left and right triggers), for the frame trace.
+    pad_axes: [i16; 6],
+}
+
+impl ForwardInput {
+    /// The frame trace's input field (overlay.rs `trace_frame`): `in
+    /// <forwarded 0|1> <W><S><A><D> <cumulative mouse x> <y> <pad left x>
+    /// <left y> <left trigger> <right trigger>`, the keys as 1 or 0 (a
+    /// throttle on or off, for scripts/delta/hogplay.py).
+    pub fn trace_text(&self) -> String {
+        let key = |scancode: u32| (self.state.keys[(scancode / 32) as usize] >> (scancode % 32)) & 1;
+        let a = &self.pad_axes;
+        format!(
+            "in {} {}{}{}{} {} {} {} {} {} {}",
+            self.state.active,
+            key(26),
+            key(22),
+            key(4),
+            key(7),
+            self.state.mouse_x,
+            self.state.mouse_y,
+            a[0],
+            a[1],
+            a[4],
+            a[5]
+        )
+    }
 }
 
 /// A run condition: the viewer's own hotkeys work only while input is not
@@ -1598,6 +1626,7 @@ fn forward_gamepads(
     window: Single<&Window, With<bevy::window::PrimaryWindow>>,
     panel: Option<Res<crate::options::OptionsPanel>>,
     mut link: ResMut<BridgeLink>,
+    mut forward: ResMut<ForwardInput>,
     mut rumble_requests: MessageWriter<bevy::input::gamepad::GamepadRumbleRequest>,
     mut playing: Local<Vec<(Entity, [u16; 2])>>,
     time: Res<Time>,
@@ -1648,6 +1677,7 @@ fn forward_gamepads(
             entities.push(entity);
         }
     }
+    forward.pad_axes = pads.first().map_or([0; 6], |pad| pad.axes);
     link.bridge.write_gamepads(&pads);
 
     // the game's rumble: started or stopped as it changes, and renewed

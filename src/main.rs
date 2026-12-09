@@ -1725,7 +1725,7 @@ fn capture(
     rates: Option<Res<StatusRates>>,
     display: Option<Res<display::DisplayState>>,
 ) {
-    use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+    use bevy::render::view::screenshot::Screenshot;
     if !keys.just_pressed(KeyCode::F9) && !capture_frames().contains(&frames.0) {
         return;
     }
@@ -1776,7 +1776,41 @@ fn capture(
     if let Err(error) = std::fs::write(path.with_extension("txt"), note) {
         warn!("capture: can't write where it was taken: {error}");
     }
-    commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+    commands.spawn(Screenshot::primary_window()).observe(save_in_background(path));
+}
+
+/// The capture's picture saved on a thread of its own: Bevy's `save_to_disk`
+/// encodes the PNG on the main thread, 28 to 39 ms at 2560x1440, and that
+/// frame's stall made the picture jump a few frames about 0.1 s after every
+/// F9 (the user's play trace of 9 December 2026: the only long viewer frames
+/// while driving were the twelve captures', each followed by a step of two or
+/// three game frames; docs/delta-time-plan.md). Only the conversion of an
+/// 8-bit window's pixels stays here; a floating-point picture is saved as
+/// before. `HALO_RT_CAPTURE_SYNC=1`: the old, saved on the main thread.
+fn save_in_background(path: PathBuf) -> impl FnMut(On<bevy::render::view::screenshot::ScreenshotCaptured>) {
+    use bevy::render::render_resource::TextureFormat;
+    let sync = std::env::var_os("HALO_RT_CAPTURE_SYNC").is_some_and(|v| v != "0");
+    let mut on_main = bevy::render::view::screenshot::save_to_disk(path.clone());
+    move |captured: On<bevy::render::view::screenshot::ScreenshotCaptured>| {
+        let eight_bit = matches!(
+            captured.image.texture_descriptor.format,
+            TextureFormat::Bgra8UnormSrgb | TextureFormat::Bgra8Unorm | TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Unorm
+        );
+        if sync || !eight_bit {
+            on_main(captured);
+            return;
+        }
+        let image = captured.image.clone();
+        let path = path.clone();
+        std::thread::spawn(move || match image.try_into_dynamic() {
+            Ok(picture) => {
+                if let Err(error) = picture.to_rgb8().save(&path) {
+                    warn!("capture: can't save {}: {error}", path.display());
+                }
+            }
+            Err(error) => warn!("capture: can't convert the picture: {error}"),
+        });
+    }
 }
 
 /// The frames (as [`CaptureFrames`] counts them, `--screenshot-from`'s)

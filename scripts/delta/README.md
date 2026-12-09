@@ -297,6 +297,31 @@ frame that much longer every that many seconds (a hitch to test the pacing with)
 `HALO_RT_PLAY_TRACE=1` (viewer): all of the above for a play session, in
 `target/release/captures/trace_<ms>/`, and each F9 note names the folder and the traces' clock.
 
+A played session (the user's trace of 9 December 2026):
+
+    python scripts/delta/hogplay.py <trace folder> --f9 notes [--before 3] [--rows 1]
+    python scripts/delta/hogplay.py <out> --f9 <clock>,<clock>,...   # clocks in microseconds (a scripted run: the V line at the capture's frame)
+
+groups the F9 captures into bursts (presses within a second), and for each burst gives how long after
+the throttle went on and off its first press came (from the `in` field when the trace has it, else
+from the vehicle's acceleration by game time), the 3 s before it (longest viewer frame, repeats,
+skips, frames whose game step is off the viewer's interval by 3 ms, main-thread stalls, the largest
+camera / vehicle / vehicle-in-camera / vehicle's nodes / riders' nodes jumps by the wall clock) and
+the frames from `--rows` s before to 0.3 s after, frame by frame (the capture's own stall marked
+CAPTURE); then the session by place (in a vehicle: the chase camera 1.5 to 4.5 units from it;
+elsewhere), paused frames and the 0.6 s after each F9 left out.
+
+Since 9 December 2026 the viewer's `V` line ends with `in <forwarded> <W><S><A><D> <mouse x> <y> <pad
+left x> <left y> <left trigger> <right trigger>` (the throttle as played), and `viewer_trace.txt.nodes`
+has, while the camera is within 8 units of the nearest vehicle, an `N` line a frame: the vehicle's
+nodes and every node of each object attached to it, in the vehicle root's frame
+(`HALO_RT_FRAME_TRACE_NODES=0`: none; about 10 MB a minute of driving). A node more than 5 units from
+the root (the Warthog's gun's weapon object keeps a stale world position 60 units away) is left out.
+
+Harness artifact: `hogplay.sh` with `KEYS=` gives 160 to 200 one-frame camera yaw or pitch blips of
+0.1 to 0.3 degrees (out and back) in 3300 frames of driving, on the old path and delta alike, which
+the user's play has not (1 in 5200 frames); its camera jumps are not the play's.
+
 ## Checks
 
     # Phase 0: the old path against delta mode, every system on the tick

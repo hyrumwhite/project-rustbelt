@@ -326,7 +326,8 @@ const LIGHT_DIMMING: [(&str, f32); 19] = [
     // (a50's doors' lock lights, red, green or white, reaching 2.5 from
     // the middle of each door: they flooded the ship's rooms; play
     // feedback: much too bright. With its small sphere's twenty-fifth
-    // (`SMALL_LIGHTS`), a twelfth of the tag's.)
+    // (`SMALL_LIGHTS`), a twelfth of the tag's. Since 8 December 2026 at
+    // the Covenant doors' share over this, `COVENANT_DOOR_LIGHTS`: half.)
     ("levels\\a50\\devices\\small door\\small door light", 2.0),
     // (a10's command displays', at each object's origin, inside the
     // bridge's console under its holographic panel: its sphere cut a dark
@@ -397,6 +398,39 @@ const PLACED_LIGHT_DIMMING: [(&str, &str, [f32; 3], f32, f32); 2] = [
     ("a10", "levels\\a10\\devices\\alert_light\\alert_light", [0.10, 2.20, 0.99], PLACED_LIGHT_WITHIN, BRIDGE_ALARM_SHARE),
     ("a10", "levels\\a10\\devices\\alert_light\\alert_light", [0.10, -2.20, 0.99], PLACED_LIGHT_WITHIN, BRIDGE_ALARM_SHARE),
 ];
+/// The Covenant doors' light tags, at [`COVENANT_DOOR_LIGHT`]'s share over
+/// their [`LIGHT_DIMMING`] share: the small door's light (the Truth and
+/// Reconciliation's and the Maw's sliding doors, a50 and d20, the small door
+/// and the small end door; the only door on either level with a light), a
+/// point light 0.4 world units over the door's middle reaching 2.5, coloured
+/// by the door's function C: 0.35 shut (red when locked, grey when not), 1
+/// open, three times the light, and with the door's panels slid aside nothing
+/// cuts its sphere. Play feedback of 8 December 2026: "after a door opens it
+/// emits a very strong light, could probably drop it by 50%": the open
+/// door's frame and slid panels near white and the corridor's floor flooded
+/// (d20 at the user's capture: with the light out the frame's region mean
+/// 138 of 255 went to 13, the floor at the sill 208 to 14; the door's own
+/// glow, `covenant small door`'s self-illumination by change colour B, is a
+/// thin strip along the frame's edges, kept). The ship's lamp shaders on the
+/// shuttle bay's doors and the prison cells' energy doors left as they were.
+/// `HALO_RT_COVENANT_DOOR_LIGHT=1` the old, `=<share>` tunes.
+const COVENANT_DOOR_LIGHTS: [&str; 1] = ["levels\\a50\\devices\\small door\\small door light"];
+/// The Covenant doors' lights' share (see [`COVENANT_DOOR_LIGHTS`]).
+const COVENANT_DOOR_LIGHT: f32 = 0.5;
+
+/// The Covenant doors' lights' share ([`COVENANT_DOOR_LIGHT`], or
+/// `HALO_RT_COVENANT_DOOR_LIGHT`'s, a negative one 0). Read once.
+fn covenant_door_light() -> f32 {
+    static SHARE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| {
+        std::env::var("HALO_RT_COVENANT_DOOR_LIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|share| share.is_finite())
+            .map_or(COVENANT_DOOR_LIGHT, |share| share.max(0.0))
+    })
+}
+
 /// How near a placed light must be to its [`PLACED_LIGHT_DIMMING`] (or
 /// `HALO_RT_LIGHT_DIM_AT`) place, by default (world units).
 const PLACED_LIGHT_WITHIN: f32 = 0.5;
@@ -639,9 +673,16 @@ struct LightTag {
 fn light_tag(name: Option<&str>) -> LightTag {
     LightTag {
         muzzle: name.is_some_and(|name| name.ends_with("muzzle flash")),
-        dimming: name
-            .and_then(|name| light_dim(name).or_else(|| LIGHT_DIMMING.iter().find(|(dimmed, _)| dimmed_by(name, dimmed)).map(|&(_, dimming)| dimming)))
-            .unwrap_or(1.0),
+        // (a Covenant door's light at the doors' share over the table's,
+        // COVENANT_DOOR_LIGHTS; `HALO_RT_LIGHT_DIM`'s, a run's whole share,
+        // in place of both)
+        dimming: name.map_or(1.0, |name| {
+            light_dim(name).unwrap_or_else(|| {
+                let tabled = LIGHT_DIMMING.iter().find(|(dimmed, _)| dimmed_by(name, dimmed)).map_or(1.0, |&(_, dimming)| dimming);
+                let door = COVENANT_DOOR_LIGHTS.iter().any(|door| name.eq_ignore_ascii_case(door));
+                if door { tabled * covenant_door_light() } else { tabled }
+            })
+        }),
         small: name.and_then(|name| SMALL_LIGHTS.iter().find(|(small, _)| name.eq_ignore_ascii_case(small))).map(|&(_, size)| size),
         upward: name.and_then(upward_light),
         tune: name.and_then(light_tune),
@@ -2085,6 +2126,17 @@ mod tests {
         let (name, _, _, share) = CONTRAIL_GLOWS[0];
         assert_eq!((name, share), ("characters\\sentinel\\beam", 0.7));
         assert_eq!(light_dim_in(&old, name), Some(1.0));
+    }
+
+    #[test]
+    fn covenant_door_light_halved() {
+        assert_eq!(COVENANT_DOOR_LIGHT, 0.5);
+        let door = "levels\\a50\\devices\\small door\\small door light";
+        // (over its table share, whatever the case; other lights not)
+        assert_eq!(light_tag(Some(door)).dimming, 2.0 * covenant_door_light());
+        assert_eq!(light_tag(Some("LEVELS\\A50\\DEVICES\\SMALL DOOR\\SMALL DOOR LIGHT")).dimming, 2.0 * covenant_door_light());
+        assert_eq!(light_tag(Some("levels\\a10\\devices\\alert_light\\alert_light")).dimming, 0.7);
+        assert_eq!(light_tag(Some("scenery\\emitters\\burning_flame\\flame")).dimming, 1.0);
     }
 
     #[test]

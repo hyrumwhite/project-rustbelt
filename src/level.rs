@@ -3991,6 +3991,12 @@ impl LevelBuilder {
         if color == [255; 3] || info.as_ref().is_some_and(|i| painted(&i.name).is_some()) || info.as_ref().is_some_and(|i| i.name.eq_ignore_ascii_case(VISOR_SHADER)) {
             return base.clone();
         }
+        // (a blue or red Elite's armour colour richer: see elite_color_boost)
+        let sent = color;
+        let color = match elite_color_boost() {
+            Some(boost) if info.as_ref().is_some_and(|i| elite_armour(&i.name)) => boost.apply(color),
+            _ => color,
+        };
         if let Some(surface) = self.coloured_surfaces.get(&(shader, color)) {
             return surface.clone();
         }
@@ -4028,7 +4034,7 @@ impl LevelBuilder {
             }
             _ => base.clone(),
         };
-        debug!("change colour {color:?} on {}", info.as_ref().map_or("", |i| i.name.as_str()));
+        debug!("change colour {color:?} (sent {sent:?}) on {}", info.as_ref().map_or("", |i| i.name.as_str()));
         self.coloured_surfaces.insert((shader, color), surface.clone());
         surface
     }
@@ -5336,6 +5342,124 @@ fn gold_change_colour(color: [u8; 3]) -> bool {
     (30.0..=70.0).contains(&hue)
 }
 
+/// The blue (minor) and red (major) Elites' armour colour made richer. The
+/// user on 8 December 2026: "can we make the base color of blue elites more
+/// 'blue' and red elites more 'red'. they're a bit dull in some scenarios."
+/// Their change colours are dark and greyish tints (the minors' 80,77,136,
+/// saturation 0.43 and value 0.53; the majors' 64,21,22, value 0.25; the
+/// bridge's sixteenths make them 80,80,143 and 64,16,16), multiplied into
+/// the armour's base map, whose plates average a mid grey (about 110 of
+/// 255), so the plates' colour is near black (34,34,61 and 27,7,7), and the
+/// plates are partly metal, whose colour shows only in what they reflect
+/// (the coat is not the cause: `HALO_RT_ELITE_COAT=0` changed next to
+/// nothing on a50's night lift pad, 8 December 2026). The
+/// change colour (on an Elite armour shader, [`elite_armour`], in
+/// `LevelBuilder::coloured_surface`) where it is blue or red
+/// ([`EliteColorBoost::apply`]) takes [`ELITE_COLOR_BOOST`]'s saturation
+/// and value, its hue kept; the gold commanders' (their own rule,
+/// [`gold_elite_mirror`]), the stealth Elites' white, the spec-ops' black
+/// and every other character's colours as they were.
+/// `HALO_RT_ELITE_COLOR_BOOST=0` the old; `=<saturation>[,<value>]` tunes
+/// (see [`EliteColorBoost`]). Read once.
+fn elite_color_boost() -> Option<EliteColorBoost> {
+    static BOOST: std::sync::LazyLock<Option<EliteColorBoost>> =
+        std::sync::LazyLock::new(|| parse_elite_color_boost(std::env::var("HALO_RT_ELITE_COLOR_BOOST").ok().as_deref()));
+    *BOOST
+}
+
+/// See [`elite_color_boost`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EliteColorBoost {
+    /// The share of the saturation a colour lacks that it gains (HSV, 0 to
+    /// 1): `s + (1 - s) * saturation`.
+    saturation: f32,
+    /// The factor on its HSV value (brightness), at most to full.
+    value: f32,
+}
+
+/// [`elite_color_boost`]'s default.
+const ELITE_COLOR_BOOST: EliteColorBoost = EliteColorBoost { saturation: 0.4, value: 1.4 };
+
+/// [`elite_color_boost`]'s variable: unset the default, `0` (or anything
+/// unparsable) none, `<saturation>` (the default value) or
+/// `<saturation>,<value>` (`0,<value>` a value alone). Saturation clamped to 0 to 1, value to 1 to 4;
+/// none where both change nothing.
+fn parse_elite_color_boost(text: Option<&str>) -> Option<EliteColorBoost> {
+    let Some(text) = text else { return Some(ELITE_COLOR_BOOST) };
+    let values: Vec<f32> = text.split(',').map(|v| v.trim().parse::<f32>().ok().filter(|v| v.is_finite())).collect::<Option<_>>()?;
+    let boost = match values[..] {
+        [saturation] if saturation <= 0.0 => return None,
+        [saturation] => EliteColorBoost { saturation, value: ELITE_COLOR_BOOST.value },
+        [saturation, value] => EliteColorBoost { saturation, value },
+        _ => return None,
+    };
+    let boost = EliteColorBoost { saturation: boost.saturation.clamp(0.0, 1.0), value: boost.value.clamp(1.0, 4.0) };
+    (boost.saturation > 0.0 || boost.value > 1.0).then_some(boost)
+}
+
+/// Which rank colour an Elite's change colour (8-bit sRGB) is, by hue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EliteRankColour {
+    /// The minors' blue: hue 200 to 280 degrees.
+    Blue,
+    /// The majors' red: hue 340 to 20 degrees.
+    Red,
+    /// The commanders' gold ([`gold_change_colour`]).
+    Gold,
+    /// Anything else: the stealth Elites' white, the spec-ops' black, greys
+    /// (saturation under 0.2), near black (under 32 of 255), other hues.
+    Other,
+}
+
+fn elite_rank_colour(color: [u8; 3]) -> EliteRankColour {
+    if gold_change_colour(color) {
+        return EliteRankColour::Gold;
+    }
+    let [r, g, b] = color.map(|c| c as f32);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max < 32.0 || (max - min) / max < 0.2 {
+        return EliteRankColour::Other;
+    }
+    let hue = if max == r {
+        (60.0 * (g - b) / (max - min)).rem_euclid(360.0)
+    } else if max == g {
+        60.0 * (2.0 + (b - r) / (max - min))
+    } else {
+        60.0 * (4.0 + (r - g) / (max - min))
+    };
+    if (200.0..=280.0).contains(&hue) {
+        EliteRankColour::Blue
+    } else if hue >= 340.0 || hue <= 20.0 {
+        EliteRankColour::Red
+    } else {
+        EliteRankColour::Other
+    }
+}
+
+impl EliteColorBoost {
+    /// `color` (8-bit sRGB) richer if it is an Elite's blue or red
+    /// ([`elite_rank_colour`]): its HSV saturation and value raised, its
+    /// hue kept; any other colour as it is.
+    fn apply(self, color: [u8; 3]) -> [u8; 3] {
+        if !matches!(elite_rank_colour(color), EliteRankColour::Blue | EliteRankColour::Red) {
+            return color;
+        }
+        let c = color.map(|c| c as f32 / 255.0);
+        let max = c[0].max(c[1]).max(c[2]);
+        let min = c[0].min(c[1]).min(c[2]);
+        let s = (max - min) / max;
+        let s2 = s + (1.0 - s) * self.saturation;
+        let v2 = (max * self.value).min(1.0);
+        // (each channel's place between the minimum and the maximum kept:
+        // the hue)
+        c.map(|x| {
+            let t = (x - min) / (max - min);
+            let lo = v2 * (1.0 - s2);
+            ((lo + (v2 - lo) * t) * 255.0).round().clamp(0.0, 255.0) as u8
+        })
+    }
+}
+
 /// A tuning colour for the Elites' or Chief's armour, in place of an
 /// object's change colour (`HALO_RT_ELITE_COLOR`, `HALO_RT_CHIEF_COLOR=r,g,b`).
 fn painted(shader: &str) -> Option<[u8; 3]> {
@@ -6565,6 +6689,64 @@ mod tests {
         }
         // (and the mirror's own colour is a gold too)
         assert!(gold_change_colour(GOLD_MIRROR_COLOUR));
+    }
+
+    #[test]
+    fn elite_rank_colours_by_hue() {
+        use EliteRankColour::*;
+        // (the actor variants' colours, as tagged and in the bridge's sixteenths)
+        for blue in [[80, 77, 136], [80, 80, 143], [40, 60, 200], [90, 60, 160]] {
+            assert_eq!(elite_rank_colour(blue), Blue, "{blue:?}");
+        }
+        for red in [[64, 21, 22], [64, 16, 16], [200, 30, 60], [120, 40, 20]] {
+            assert_eq!(elite_rank_colour(red), Red, "{red:?}");
+        }
+        assert_eq!(elite_rank_colour([75, 61, 14]), Gold);
+        assert_eq!(elite_rank_colour([80, 64, 16]), Gold);
+        // (stealth white, spec-ops black, greys, near black, other hues)
+        for other in [[255, 255, 255], [0, 0, 0], [128, 128, 128], [80, 80, 90], [20, 4, 4], [10, 10, 30], [40, 120, 30], [40, 160, 160]] {
+            assert_eq!(elite_rank_colour(other), Other, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn elite_color_boost_richer_blue_and_red_alone() {
+        let boost = ELITE_COLOR_BOOST;
+        let hsv = |c: [u8; 3]| {
+            let c = c.map(|c| c as f32);
+            let (max, min) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+            ((max - min) / max, max / 255.0)
+        };
+        for colour in [[80, 80, 143], [64, 16, 16], [80, 77, 136], [64, 21, 22]] {
+            let rich = boost.apply(colour);
+            let ((s0, v0), (s1, v1)) = (hsv(colour), hsv(rich));
+            assert!(s1 > s0 + 0.05 && v1 > v0 * 1.15,"{colour:?} -> {rich:?}");
+            assert_eq!(elite_rank_colour(rich), elite_rank_colour(colour), "{colour:?} -> {rich:?}");
+            // (the hue kept: the channels' order)
+            let order = |c: [u8; 3]| { let mut i = [0, 1, 2]; i.sort_by_key(|&k| c[k]); i };
+            assert_eq!(order(rich)[2], order(colour)[2], "{colour:?} -> {rich:?}");
+        }
+        assert_eq!(boost.apply([80, 80, 143]), [67, 67, 200]);
+        assert_eq!(boost.apply([64, 16, 16]), [90, 13, 13]);
+        // (gold, white, black, grey and other characters' hues untouched;
+        // gold keeps its own rule)
+        for other in [[75, 61, 14], [80, 64, 16], [255, 255, 255], [0, 0, 0], [128, 128, 128], [40, 120, 30]] {
+            assert_eq!(boost.apply(other), other, "{other:?}");
+        }
+        assert!(gold_change_colour(boost.apply([75, 61, 14])));
+    }
+
+    #[test]
+    fn elite_color_boost_parses_its_variable() {
+        assert_eq!(parse_elite_color_boost(None), Some(ELITE_COLOR_BOOST));
+        assert_eq!(parse_elite_color_boost(Some("0")), None);
+        assert_eq!(parse_elite_color_boost(Some("0,1")), None);
+        assert_eq!(parse_elite_color_boost(Some("off")), None);
+        assert_eq!(parse_elite_color_boost(Some("0.6")), Some(EliteColorBoost { saturation: 0.6, value: ELITE_COLOR_BOOST.value }));
+        assert_eq!(parse_elite_color_boost(Some(" 0.7 , 1.5 ")), Some(EliteColorBoost { saturation: 0.7, value: 1.5 }));
+        assert_eq!(parse_elite_color_boost(Some("2,9")), Some(EliteColorBoost { saturation: 1.0, value: 4.0 }));
+        assert_eq!(parse_elite_color_boost(Some("0,1.3")), Some(EliteColorBoost { saturation: 0.0, value: 1.3 }));
+        assert_eq!(parse_elite_color_boost(Some("0.5,1,2")), None);
     }
 
     #[test]

@@ -149,8 +149,10 @@ static void delta_time_read_switches(
 		return;
 	delta_time_globals.read = TRUE;
 
+	/* (on unless HALO_DELTA_TIME=0: the default since 10 December 2026, played
+	and accepted, docs/delta-time-plan.md's Phase 8) */
 	value = getenv("HALO_DELTA_TIME");
-	delta_time_globals.enabled = value && value[0] && strcmp(value, "0") != 0;
+	delta_time_globals.enabled = !(value && strcmp(value, "0") == 0);
 
 	value = getenv("HALO_DELTA_TIME_FIXED");
 	if (value && value[0])

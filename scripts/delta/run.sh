@@ -3,7 +3,7 @@
 # trace (docs/delta-time-plan.md, "Harness"; scripts/delta/README.md).
 #
 #   <map>   a10, b30, ... (levels\<map>\<map>)
-#   <rate>  old    HALO_DELTA_TIME unset: the old 30 Hz path
+#   <rate>  old    HALO_DELTA_TIME=0: the old 30 Hz path
 #           clock  delta mode stepped by the clock
 #           <hz>   delta mode, every frame one step of 30/<hz> ticks (HALO_DELTA_TIME_FIXED)
 #   <label> the run's folder under $DELTA_OUT (default: the temporary folder's halo_delta)
@@ -49,7 +49,7 @@ export HALO_DELTA_TIME_TRACE="$(winpath "$out")\\trace.txt"
 export HALO_DELTA_TIME_TRACE_TICKS=${TICKS:-900}
 unset HALO_DELTA_TIME HALO_DELTA_TIME_FIXED HALO_DELTA_TIME_SYSTEMS
 case "$rate" in
-    old) ;;
+    old) export HALO_DELTA_TIME=0 ;;
     clock) export HALO_DELTA_TIME=1 ;;
     *) export HALO_DELTA_TIME=1 HALO_DELTA_TIME_FIXED="$rate" ;;
 esac

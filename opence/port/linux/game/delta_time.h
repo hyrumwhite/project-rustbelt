@@ -9,7 +9,8 @@ game.h); this file holds the switches, the registry of systems that run
 every step ("continuous") rather than only in a step that crosses a tick
 ("boundary"), the shared step helpers and the trace.
 
-HALO_DELTA_TIME=1                stepping on (off: the old 30 Hz path, untouched)
+HALO_DELTA_TIME=0                stepping off: the old 30 Hz path, untouched (on by default
+                                 since 10 December 2026; a network game and a film keep the old path)
 HALO_DELTA_TIME_FIXED=<hz>       every frame one step of 30/hz ticks, whatever the clock (hz >= 30)
 HALO_DELTA_TIME_SYSTEMS=<list>   the systems that run continuous ("all", "none", or names
                                  separated by commas; unset: every system that has moved)

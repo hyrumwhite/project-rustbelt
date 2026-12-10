@@ -80,8 +80,8 @@ The camera follows the player, so the two move together in Phase 1.
 
 ## Switches
 
-- `HALO_DELTA_TIME=1` turns the stepping on (off by default until played and
-  accepted; off is the untouched old path).
+- `HALO_DELTA_TIME=0` turns the stepping off: the untouched old path. On by
+  default since 10 December 2026 (Phase 8); before that `=1` turned it on.
 - `HALO_DELTA_TIME_FIXED=<hz>` steps at exactly `30/hz` ticks regardless of the
   clock, for repeatable runs. `=30` must reproduce the old game bit for bit.
 - `HALO_DELTA_TIME_SYSTEMS=<list>` names the systems that run continuous
@@ -184,6 +184,12 @@ stamped in ticks.
 ### Phase 8: default
 
 `HALO_DELTA_TIME` on by default only after it has been played and accepted.
+
+Done 10 December 2026, at the user's word after the plays of 2 to 10 December
+(the Results sections below): on unless `HALO_DELTA_TIME=0`. A network game and
+a film still step the old way. `scripts/delta/run.sh <map> old` sets `=0`.
+Scripted game runs that set nothing now run stepped by the clock; `bridge_probe`
+still replays a whole tick, so run it with `HALO_DELTA_TIME=0`.
 
 ## Harness
 

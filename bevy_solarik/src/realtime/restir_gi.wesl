@@ -59,6 +59,9 @@ import bevy_solarik::realtime::realtime_bindings::Reservoir;
 import bevy_solarik::realtime::specular_gi::DIFFUSE_GI_REUSE_ROUGHNESS_THRESHOLD;
 @if((REGIONAL_HISTORY)) import bevy_solarik::scene::raytracing_scene_bindings::scene_support_is_valid;
 @if((REGIONAL_HISTORY)) import bevy_solarik::realtime::world_cache_query::query_two_sided_world_cache_with_support;
+@if((CACHE_MISS_CONTINUE)) import bevy_solarik::realtime::world_cache_estimate::continue_world_cache_miss;
+@if((CACHE_MISS_CONTINUE)) import bevy_solarik::realtime::world_cache_estimate::world_cache_estimate_tile;
+@if((CACHE_MISS_CONTINUE)) import bevy_solarik::realtime::tuning::CACHE_MISS_SITES;
 @if((NRC)) import bevy_solarik::scene::raytracing_scene_bindings::ResolvedRayHitFull;
 @if((NRC)) import bevy_solarik::realtime::nrc::nrc_constants;
 @if((NRC)) import bevy_solarik::realtime::nrc::NrcPackedQueryPathInfo;
@@ -204,6 +207,11 @@ fn initial_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let gpixel = textureLoad(gbuffer, global_id.xy, 0);
     let surface = gpixel_resolve(gpixel, depth, global_id.xy, view.main_pass_viewport.zw, view.world_from_clip);
     near_rays_mark_pixel(gpixel.a);
+@if(CACHE_MISS_CONTINUE) {
+    // (CACHE_MISS_CONTINUE: the light tile a continued miss's estimate draws
+    // its light sample from, the pixel's 8x8 tile's)
+    world_cache_estimate_tile = global_id.xy / 8u;
+}
     if surface.material.metallic > 0.9999 && surface.material.roughness <= DIFFUSE_GI_REUSE_ROUGHNESS_THRESHOLD {
 @if(NRC) {
         write_nrc_query_path_info(pixel_index);
@@ -740,9 +748,24 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
     // Cache entries are incident hemisphere irradiance; only the endpoint
     // consumes material weights, before the existing albedo / PI below.
 @if(REGIONAL_HISTORY) {
+@if(!(CACHE_MISS_CONTINUE)) {
     let cached = query_two_sided_world_cache_with_support(sample_point.world_position,
         cell_key_normal(sample_point.geometric_world_normal, sample_point.triangle_world_normal), sample_point.material.diffuse_transmission,
         view.world_position, ray.t, WORLD_CACHE_CELL_LIFETIME, rng);
+}
+@if(CACHE_MISS_CONTINUE) {
+    var cached = query_two_sided_world_cache_with_support(sample_point.world_position,
+        cell_key_normal(sample_point.geometric_world_normal, sample_point.triangle_world_normal), sample_point.material.diffuse_transmission,
+        view.world_position, ray.t, WORLD_CACHE_CELL_LIFETIME, rng);
+    // (CACHE_MISS_CONTINUE with CACHE_MISS_SITES bit 1: a miss at the
+    // sample point continued one bounce, world_cache_estimate's
+    // continue_world_cache_miss)
+    if (CACHE_MISS_SITES & 1u) != 0u {
+        cached = continue_world_cache_miss(cached, sample_point.world_position,
+            cell_key_normal(sample_point.geometric_world_normal, sample_point.triangle_world_normal), sample_point.material.diffuse_transmission,
+            WORLD_CACHE_CELL_LIFETIME, rng);
+    }
+}
     reservoir.radiance = cached.rgb;
     reservoir.support_radius = max(ray.t + ray_offset, cached.w) * 1.00001 + 0.01;
 }
@@ -750,6 +773,16 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
     reservoir.radiance = query_two_sided_world_cache(sample_point.world_position,
         cell_key_normal(sample_point.geometric_world_normal, sample_point.triangle_world_normal), sample_point.material.diffuse_transmission,
         view.world_position, ray.t, WORLD_CACHE_CELL_LIFETIME, rng);
+@if(CACHE_MISS_CONTINUE) {
+    // (CACHE_MISS_CONTINUE with CACHE_MISS_SITES bit 1: a miss at the
+    // sample point continued one bounce, world_cache_estimate's
+    // continue_world_cache_miss)
+    if (CACHE_MISS_SITES & 1u) != 0u {
+        reservoir.radiance = continue_world_cache_miss(vec4(reservoir.radiance, 0.0), sample_point.world_position,
+            cell_key_normal(sample_point.geometric_world_normal, sample_point.triangle_world_normal), sample_point.material.diffuse_transmission,
+            WORLD_CACHE_CELL_LIFETIME, rng).rgb;
+    }
+}
 }
     reservoir.unbiased_contribution_weight = direction_sample.inverse_pdf;
 }

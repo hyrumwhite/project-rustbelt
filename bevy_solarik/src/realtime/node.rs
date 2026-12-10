@@ -1406,6 +1406,14 @@ pub fn init_solari_lighting_pipelines(
             ("LIT_FOG_NOISE_STILL", "SOLARIK_LIT_FOG_NOISE_STILL", 20u32),
             ("LIT_FOG_DEPTH", "SOLARIK_LIT_FOG_DEPTH", 50u32),
             ("LIT_FOG_CANDIDATES", "SOLARIK_LIT_FOG_CANDIDATES", 16u32),
+            // (SOLARIK_CACHE_MISS_CONTINUE's tunables, read only with it
+            // (below): a query counts as a miss when its cell has fewer than
+            // this many samples, 4 taking in warm-started births; the sites
+            // that continue, a bit mask, 1 ReSTIR GI's sample point, 2
+            // specular GI's rough hits, 4 the cache's own GI ray;
+            // tuning.wesl)
+            ("CACHE_MISS_SAMPLES", "SOLARIK_CACHE_MISS_SAMPLES", 1u32),
+            ("CACHE_MISS_SITES", "SOLARIK_CACHE_MISS_SITES", 7u32),
         ] {
             let value = std::env::var(env).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
             if name == "LIT_FOG_REACH" && value == 0 {
@@ -1488,6 +1496,15 @@ pub fn init_solari_lighting_pipelines(
         // update (on by default; SOLARIK_CACHE_SHADE_SECOND_RAY=0 as before).
         if !std::env::var("SOLARIK_CACHE_SHADE_SECOND_RAY").is_ok_and(|v| v == "0") {
             shader_defs.push("CACHE_SHADE_SECOND_RAY".into());
+        }
+        // An idea from NVIDIA's SHaRC for the world cache, opt-in
+        // (docs/nrc-integration.md, "Plan B"; world_cache_estimate.wesl):
+        // SOLARIK_CACHE_MISS_CONTINUE=1, a query that finds no cell or one
+        // with too few samples (SOLARIK_CACHE_MISS_SAMPLES) has its path
+        // continued one bounce by a path-traced estimate at the point, at the
+        // sites SOLARIK_CACHE_MISS_SITES names.
+        if std::env::var("SOLARIK_CACHE_MISS_CONTINUE").is_ok_and(|v| v == "1") {
+            shader_defs.push("CACHE_MISS_CONTINUE".into());
         }
         // A failed cell lookup probes the six keys one normal component off
         // (on by default; SOLARIK_CELL_LOOKUP_NEIGHBOURS=0 as before).

@@ -55,6 +55,11 @@ import bevy_solarik::realtime::realtime_bindings::world_cache_geometry_data;
 import bevy_solarik::realtime::realtime_bindings::world_cache_radiance;
 import bevy_solarik::realtime::realtime_bindings::world_cache_luminance_deltas;
 import bevy_solarik::realtime::realtime_bindings::world_cache_active_cells_new_radiance;
+import bevy_solarik::realtime::world_cache_estimate::trace_cache_gi_bounce;
+import bevy_solarik::realtime::world_cache_estimate::cache_gi_bounce_sample;
+import bevy_solarik::realtime::world_cache_estimate::world_cache_sun_irradiance;
+@if((CACHE_MISS_CONTINUE)) import bevy_solarik::realtime::world_cache_estimate::extend_cache_gi_ray;
+@if((CACHE_MISS_CONTINUE)) import bevy_solarik::realtime::world_cache_estimate::world_cache_estimate_tile;
 
 import bevy_solarik::scene::raytracing_scene_bindings::near_rays_mark_away;
 
@@ -107,18 +112,11 @@ fn sample_di(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
     new_radiance = vec4(new_radiance.rgb / f32(WORLD_CACHE_DIRECT_LIGHT_SAMPLES_PER_UPDATE), new_radiance.w);
     // The sun by itself, one shadow-tested sample an update (the tiles hold
     // none, presample_light_tiles: indoors, behind the hull, the sun's
-    // fixed share of them took half the candidates and lit nothing)
+    // fixed share of them took half the candidates and lit nothing;
+    // world_cache_estimate's world_cache_sun_irradiance, which
+    // CACHE_MISS_CONTINUE's estimate shares)
     if has_sun() {
-        let light_id = directional_lights[0].light_source_index;
-        let resolved = resolve_light_sample(LightSample(light_id << 16u, rand_u(&rng)), light_sources[light_id]);
-        let sun = calculate_resolved_light_contribution(resolved, geometry_data.world_position, geometry_data.world_normal);
-        let contribution = sun.radiance * saturate(dot(sun.wi, geometry_data.world_normal)) * sun.inverse_pdf;
-        if any(contribution > vec3(0.0)) {
-            // (from HIT_RAY_T_MIN: a cell made at a wall's foot took the sun
-            // through the floor, raytracing_scene_bindings' HIT_RAY_T_MIN)
-            let shadow = trace_hit_light_transmission_with_support(geometry_data.world_position + (geometry_data.world_normal * ray_epsilon(geometry_data.world_position)), resolved.world_position);
-            new_radiance = vec4(new_radiance.rgb + contribution * shadow.energy.rgb, new_radiance.w);
-        }
+        new_radiance = vec4(new_radiance.rgb + world_cache_sun_irradiance(geometry_data.world_position, geometry_data.world_normal, &rng), new_radiance.w);
     }
 
     world_cache_active_cells_new_radiance[active_cell_id.x] = new_radiance;
@@ -137,6 +135,11 @@ fn sample_gi(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
     near_rays_mark_away();
 }
 
+@if(CACHE_MISS_CONTINUE) {
+    // (the light tile the GI ray's estimate draws its light sample from, if
+    // it makes one: the workgroup's, a tile past sample_di's four)
+    world_cache_estimate_tile = workgroup_id.xy + vec2(0u, WORLD_CACHE_DIRECT_LIGHT_SAMPLES_PER_UPDATE * 7919u);
+}
     var pending = world_cache_active_cells_new_radiance[active_cell_id.x];
     var rays = 1u;
 @if(CACHE_SHADE_SECOND_RAY) {
@@ -156,41 +159,22 @@ fn sample_gi(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
 }
 
 // One cosine-weighted bounce ray from a cell: its radiance (sky or the cache
-// at the hit, through any thin panes) and the support distance it saw.
+// at the hit, through any thin panes) and the support distance it saw. (The
+// ray traced and resolved by world_cache_estimate's trace_cache_gi_bounce,
+// which CACHE_MISS_CONTINUE's estimate shares.)
 fn sample_gi_ray(cell_index: u32, world_position: vec3<f32>, world_normal: vec3<f32>, rng: ptr<function, u32>) -> vec4<f32> {
-    let ray_direction = sample_cosine_hemisphere(world_normal, rng);
-    // Traced to the end of the world so that geometry beyond the GI ray
-    // distance is not mistaken for sky; such far hits contribute nothing, as
-    // upstream's shorter ray had them.
-    let offset = ray_epsilon(world_position);
-    let origin = world_position + world_normal * offset;
-    let ray = trace_ray(origin, ray_direction, HIT_RAY_T_MIN, ray_max_distance(), RAY_FLAG_NONE);
-    // trace_ray skips thin panes when finding the endpoint. Apply their energy
-    // to this new cache sample once, excluding the endpoint itself (stopped
-    // the hit's ray_epsilon short of it; the support, w, is the way from the
-    // cell to the hit: the origin's offset and the ray's t)
-    let margin = select(ray_epsilon(origin + ray_direction * ray.t), offset, scene_hit_is_miss(ray));
-    let connection_distance = select(ray.t - margin, ray_max_distance(), scene_hit_is_miss(ray));
-    var sample = vec4(0.0, 0.0, 0.0, connection_distance + (margin + offset));
-    let transmission = trace_shadow_transmission_impl(origin, ray_direction, connection_distance, false).rgb;
-    if scene_hit_is_miss(ray) {
-        // Escaped to the sky: cosine sampling turns radiance into irradiance
-        // with a factor of pi, the same units the cached direct light is in.
-        sample = vec4(transmission * PI * sample_sky(ray_direction), sample.w);
-    } else if ray.t <= WORLD_CACHE_MAX_GI_RAY_DISTANCE {
-@if(RAY_MATERIAL_FOOTPRINTS) {
-        let cone = primary_ray_cone(view.clip_from_view, view.main_pass_viewport.zw, distance(world_position, view.world_position) + ray.t);
-        let ray_hit = resolve_ray_hit_filtered(ray, ray_direction, cone);
-}
-@if(!(RAY_MATERIAL_FOOTPRINTS)) {
-        let ray_hit = resolve_ray_hit_full(ray);
-}
-        let cell_life = atomicLoad(&world_cache_life[cell_index]);
-        let radiance = query_two_sided_world_cache_with_support(ray_hit.world_position, cell_key_normal(ray_hit.geometric_world_normal, ray_hit.triangle_world_normal), ray_hit.material.diffuse_transmission, view.world_position, ray.t, cell_life, rng);
-        sample = vec4(transmission * ray_hit.material.base_color * radiance.rgb,
-            max(sample.w, distance(world_position, ray_hit.world_position) + radiance.w));
+    let bounce = trace_cache_gi_bounce(world_position, world_normal, rng);
+    if !bounce.reads_cache {
+        return bounce.sample;
     }
-    return sample;
+    let cell_life = atomicLoad(&world_cache_life[cell_index]);
+    var radiance = query_two_sided_world_cache_with_support(bounce.hit_position, bounce.hit_key_normal, bounce.hit_diffuse_transmission, view.world_position, bounce.ray_t, cell_life, rng);
+@if(CACHE_MISS_CONTINUE) {
+    // (CACHE_MISS_CONTINUE with CACHE_MISS_SITES bit 4: a miss at the hit
+    // continued one bounce, world_cache_estimate's extend_cache_gi_ray)
+    radiance = extend_cache_gi_ray(radiance, bounce, cell_life, rng);
+}
+    return cache_gi_bounce_sample(bounce, radiance);
 }
 
 @compute @workgroup_size(64, 1, 1)

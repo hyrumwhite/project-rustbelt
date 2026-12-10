@@ -287,6 +287,116 @@ fn scene_consumers_compose_across_production_feature_variants() {
     }
 }
 
+/// The world cache's miss continuation (opt-in in node.rs by
+/// SOLARIK_CACHE_MISS_CONTINUE=1, world_cache_estimate.wesl) in every pass it
+/// reaches: the cache's update, the diffuse and specular GI passes, the
+/// panes' pass that imports specular_gi; with the loop's switches all off and
+/// all on, the tunables at their defaults, away from them and missing, and
+/// NRC's GI passes (the warm-up fallback).
+#[test]
+fn world_cache_miss_continue_composes() {
+    let mut graph = shader_graph::Graph::load();
+    let base = vec![
+        ShaderDefVal::UInt("WORLD_CACHE_SIZE".into(), 1 << 20),
+        ShaderDefVal::UInt("RASTER_SUBPIXEL_BITS".into(), 8),
+        ShaderDefVal::UInt("DI_TILE_CANDIDATES".into(), 16),
+        ShaderDefVal::UInt("DI_CELL_CANDIDATES".into(), 16),
+        ShaderDefVal::UInt("DI_CONFIDENCE_CAP".into(), 8),
+        ShaderDefVal::UInt("GI_CONFIDENCE_CAP".into(), 8),
+        ShaderDefVal::UInt("CACHE_TILE_CANDIDATES".into(), 128),
+        ShaderDefVal::UInt("GI_ADAPTIVE_CONFIDENCE".into(), 4),
+        ShaderDefVal::UInt("SPECULAR_REUSE_ROUGHNESS".into(), 30),
+        ShaderDefVal::UInt("SPECULAR_SHARP_ROUGHNESS".into(), 25),
+        ShaderDefVal::UInt("SPECULAR_SHARP_COATS".into(), 0),
+        ShaderDefVal::UInt("CACHE_HISTORY_CLAMP".into(), 1),
+        ShaderDefVal::UInt("CACHE_DROP_DETECT".into(), 1),
+        ShaderDefVal::UInt("CACHE_DROP_THRESHOLD".into(), 60),
+        ShaderDefVal::UInt("CACHE_DROP_FLOOR".into(), 4),
+        ShaderDefVal::UInt("LIGHT_NEAR_DISTANCE".into(), 100),
+        ShaderDefVal::UInt("GI_GUIDE_SHARE".into(), 50),
+        ShaderDefVal::UInt("GI_GUIDE_CONE".into(), 10),
+        ShaderDefVal::UInt("GI_GUIDE_WIDE".into(), 100),
+        ShaderDefVal::UInt("RAY_OFFSET_SCALE".into(), 16),
+        ShaderDefVal::UInt("GI_SPATIAL_RADIUS".into(), 30),
+        ShaderDefVal::UInt("GI_SPATIAL_COUNT".into(), 1),
+        ShaderDefVal::UInt("GI_GUIDE_NEIGHBOURS".into(), 8),
+        ShaderDefVal::UInt("GI_GUIDE_RADIUS".into(), 30),
+        "BINDLESS_SURFACE_DETAIL".into(),
+        // (on by default in node.rs)
+        "GI_GUIDE".into(),
+        "CACHE_WARM_START".into(),
+        "GI_ADAPTIVE_SPATIAL".into(),
+        "CELL_LOOKUP_NEIGHBOURS".into(),
+        "CACHE_SHADE_SECOND_RAY".into(),
+    ];
+    let tunables = |samples: u32, sites: u32| -> Vec<ShaderDefVal> {
+        vec![
+            ShaderDefVal::UInt("CACHE_MISS_SAMPLES".into(), samples),
+            ShaderDefVal::UInt("CACHE_MISS_SITES".into(), sites),
+        ]
+    };
+    // (each consumer with the defs node.rs's pipelines give it)
+    let consumers: [(&str, &[&str]); 5] = [
+        ("realtime::world_cache_update", &["WORLD_CACHE_PRIORITY_ATOMIC_BUFFER"]),
+        (
+            "realtime::world_cache_update",
+            &["WORLD_CACHE_PRIORITY_ATOMIC_BUFFER", "WORLD_CACHE_QUERY_ATOMIC_MAX_LIFETIME", "FOLIAGE_TRANSMISSION"],
+        ),
+        ("realtime::restir_gi", &["WORLD_CACHE_FIRST_BOUNCE_LIGHT_LEAK_PREVENTION"]),
+        ("realtime::specular_gi", &[]),
+        ("realtime::primary_glass", &[]),
+    ];
+    for switches in [
+        &[][..],
+        &["RAY_MATERIAL_FOOTPRINTS", "REGIONAL_HISTORY", "DLSS_RR_GUIDE_BUFFERS", "FOLIAGE_TRANSMISSION"],
+    ] {
+        // (the tunables at their defaults, away from them, and missing:
+        // tuning.wesl's fallbacks)
+        for values in [tunables(1, 7), tunables(4, 3), vec![]] {
+            for (consumer, stage) in consumers {
+                let module = format!("bevy_solarik::{consumer}");
+                let mut definitions = base.clone();
+                definitions.extend(values.iter().cloned());
+                definitions.push("CACHE_MISS_CONTINUE".into());
+                definitions.extend(switches.iter().map(|name| ShaderDefVal::from(*name)));
+                definitions.extend(stage.iter().map(|name| ShaderDefVal::from(*name)));
+                graph.validate(&module, &definitions);
+            }
+        }
+    }
+    // (NRC's GI passes: the diffuse pass's warm-up falls back on the cache
+    // path, the specular pass with NRC_SPECULAR)
+    for (consumer, stage) in [
+        ("realtime::restir_gi", &["NRC"][..]),
+        ("realtime::restir_gi", &["NRC", "REGIONAL_HISTORY", "FOLIAGE_TRANSMISSION"]),
+        ("realtime::specular_gi", &["NRC", "NRC_SPECULAR"]),
+    ] {
+        let module = format!("bevy_solarik::{consumer}");
+        let mut definitions = base.clone();
+        definitions.extend(tunables(1, 7));
+        definitions.push("CACHE_MISS_CONTINUE".into());
+        definitions.extend(stage.iter().map(|name| ShaderDefVal::from(*name)));
+        graph.validate(&module, &definitions);
+    }
+    // (with it off, none of its code is in any pass; with it on, the
+    // estimate reaches the passes that ask for it)
+    for (consumer, stage) in consumers {
+        let module = format!("bevy_solarik::{consumer}");
+        let mut definitions = base.clone();
+        definitions.extend(tunables(1, 7));
+        definitions.extend(stage.iter().map(|name| ShaderDefVal::from(*name)));
+        let source = graph.compile(&module, &definitions).unwrap();
+        for name in ["world_cache_query_samples", "estimate_point_irradiance", "world_cache_estimate_tile"] {
+            assert!(!source.contains(name), "{consumer} holds {name} with the continuation off");
+        }
+        if consumer != "realtime::primary_glass" {
+            definitions.push("CACHE_MISS_CONTINUE".into());
+            let source = graph.compile(&module, &definitions).unwrap();
+            assert!(source.contains("estimate_point_irradiance"), "{consumer} lacks the estimate with the continuation on");
+        }
+    }
+}
+
 /// The DLSS-RR guides' fade by the fog (RR_FOG_GUIDE, opt-in in node.rs by
 /// SOLARIK_RR_FOG_GUIDE=1): the guide pass and the two
 /// primary passes that resolve guides, with and without it, validated; the

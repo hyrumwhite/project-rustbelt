@@ -75,6 +75,9 @@ import bevy_solarik::realtime::world_cache_query::WORLD_CACHE_NO_LIGHT;
 import bevy_solarik::realtime::realtime_bindings::world_cache_light_slots;
 import bevy_solarik::realtime::world_cache_query::get_cell_size;
 import bevy_solarik::realtime::world_cache_query::WORLD_CACHE_CELL_LIFETIME;
+@if((CACHE_MISS_CONTINUE)) import bevy_solarik::realtime::world_cache_estimate::continue_world_cache_miss;
+@if((CACHE_MISS_CONTINUE)) import bevy_solarik::realtime::world_cache_estimate::world_cache_estimate_tile;
+@if((CACHE_MISS_CONTINUE)) import bevy_solarik::realtime::tuning::CACHE_MISS_SITES;
 import bevy_solarik::realtime::realtime_bindings::world_cache_geometry_data;
 import bevy_solarik::scene::sampling::trace_point_visibility;
 import bevy_solarik::realtime::realtime_bindings::view_output;
@@ -695,6 +698,16 @@ fn trace_unfogged_glossy_path(pixel_id: vec2<u32>, primary_surface: ResolvedGPix
                 cache_irradiance = query_world_cache_spread(ray_hit.world_position, cache_normal, view.world_position, ray.t, WORLD_CACHE_CELL_LIFETIME, rng);
             } else {
                 cache_irradiance = query_world_cache(ray_hit.world_position, cache_normal, view.world_position, ray.t, WORLD_CACHE_CELL_LIFETIME, rng);
+            }
+}
+@if(CACHE_MISS_CONTINUE) {
+            // (CACHE_MISS_CONTINUE with CACHE_MISS_SITES bit 2: a miss at a
+            // rough hit's single cell read continued one bounce,
+            // world_cache_estimate's continue_world_cache_miss; a pane's
+            // reflection, read spread, is left as it is)
+            if (CACHE_MISS_SITES & 2u) != 0u && !pane_reflection {
+                world_cache_estimate_tile = pixel_id / 8u;
+                cache_irradiance = continue_world_cache_miss(vec4(cache_irradiance, 0.0), ray_hit.world_position, cache_normal, 0.0, WORLD_CACHE_CELL_LIFETIME, rng).rgb;
             }
 }
             radiance += throughput * diffuse_brdf * cache_irradiance;

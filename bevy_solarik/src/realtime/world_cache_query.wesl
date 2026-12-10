@@ -81,7 +81,21 @@ fn query_two_sided_world_cache(world_position: vec3<f32>, world_normal: vec3<f32
     if diffuse_transmission < 1.0 {
         irradiance = (1.0 - diffuse_transmission) * query_world_cache(world_position, world_normal, view_position, ray_t, cell_lifetime, rng);
     }
+@if(CACHE_MISS_CONTINUE) {
+    // (the query side channel reports the front side's cell, the back's
+    // query below would overwrite it)
+    let front_samples = world_cache_query_samples;
+    let front_cell = world_cache_query_cell;
+    let front_irradiance = world_cache_query_irradiance;
+    let back = query_world_cache(world_position, -world_normal, view_position, ray_t, cell_lifetime, rng);
+    world_cache_query_samples = front_samples;
+    world_cache_query_cell = front_cell;
+    world_cache_query_irradiance = front_irradiance;
+    return irradiance + diffuse_transmission * back;
+}
+@if(!(CACHE_MISS_CONTINUE)) {
     return irradiance + diffuse_transmission * query_world_cache(world_position, -world_normal, view_position, ray_t, cell_lifetime, rng);
+}
 }
 
 // Radius is relative to the requested endpoint, including cache quantization
@@ -96,7 +110,18 @@ fn query_two_sided_world_cache_with_support(world_position: vec3<f32>, world_nor
         front = query_world_cache_with_support(world_position, world_normal, view_position, ray_t, cell_lifetime, rng);
         front = vec4((1.0 - diffuse_transmission) * front.rgb, front.w);
     }
+@if(CACHE_MISS_CONTINUE) {
+    // (the query side channel reports the front side's cell, as above)
+    let front_samples = world_cache_query_samples;
+    let front_cell = world_cache_query_cell;
+    let front_irradiance = world_cache_query_irradiance;
+}
     let back = query_world_cache_with_support(world_position, -world_normal, view_position, ray_t, cell_lifetime, rng);
+@if(CACHE_MISS_CONTINUE) {
+    world_cache_query_samples = front_samples;
+    world_cache_query_cell = front_cell;
+    world_cache_query_irradiance = front_irradiance;
+}
     return vec4(front.rgb + diffuse_transmission * back.rgb, max(front.w, back.w));
 }
 
@@ -162,10 +187,27 @@ fn query_world_cache_spread(world_position: vec3<f32>, world_normal: vec3<f32>, 
 var<private> world_cache_debug_samples: f32;
 }
 
+// (CACHE_MISS_CONTINUE: the query side channel, what the
+// last query answered from, for world_cache_estimate.wesl: the samples in its
+// cell, -1 for no cell (the probes ran out), 0 for a cell just made without a
+// warm start or one never updated, WORLD_CACHE_WARM_START_MARK for a
+// warm-started birth; the cell's index, -1 for none; and the irradiance it
+// returned. A two-sided query reports its front side's.)
+@if(CACHE_MISS_CONTINUE) {
+var<private> world_cache_query_samples: f32;
+var<private> world_cache_query_cell: i32;
+var<private> world_cache_query_irradiance: vec3<f32>;
+}
+
 @if((!WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER))
 fn query_world_cache_with_support(world_position_in: vec3<f32>, world_normal: vec3<f32>, view_position: vec3<f32>, ray_t: f32, cell_lifetime: u32, rng: ptr<function, u32>) -> vec4<f32> {
 @if(VISUALIZE_CACHE_AGE) {
     world_cache_debug_samples = -1.0;
+}
+@if(CACHE_MISS_CONTINUE) {
+    world_cache_query_samples = -1.0;
+    world_cache_query_cell = -1;
+    world_cache_query_irradiance = vec3(0.0);
 }
     var world_position = world_position_in;
     var cell_size = get_cell_size(world_position, view_position, rng);
@@ -210,12 +252,21 @@ fn query_world_cache_with_support(world_position_in: vec3<f32>, world_normal: ve
 @if(VISUALIZE_CACHE_AGE) {
             world_cache_debug_samples = world_cache_radiance[key].a;
 }
+@if(CACHE_MISS_CONTINUE) {
+            world_cache_query_samples = world_cache_radiance[key].a;
+            world_cache_query_cell = i32(key);
+            world_cache_query_irradiance = world_cache_radiance[key].rgb;
+}
             return vec4(world_cache_radiance[key].rgb,
                 geometry.support_radius + distance(world_position_in, geometry.world_position));
         } else if existing_checksum == WORLD_CACHE_EMPTY_CELL {
             // Cell is empty - initialize it
 @if(VISUALIZE_CACHE_AGE) {
             world_cache_debug_samples = 0.0;
+}
+@if(CACHE_MISS_CONTINUE) {
+            world_cache_query_samples = 0.0;
+            world_cache_query_cell = i32(key);
 }
             // (CACHE_CELL_UNJITTERED: the cell keeps the query's own point,
             // on its surface; the jittered point, half a cell off in the
@@ -250,6 +301,10 @@ fn query_world_cache_with_support(world_position_in: vec3<f32>, world_normal: ve
                     world_cache_geometry_data[key].support_radius = support;
 @if(VISUALIZE_CACHE_AGE) {
                     world_cache_debug_samples = WORLD_CACHE_WARM_START_MARK;
+}
+@if(CACHE_MISS_CONTINUE) {
+                    world_cache_query_samples = WORLD_CACHE_WARM_START_MARK;
+                    world_cache_query_irradiance = parent_radiance.rgb;
 }
                     return vec4(parent_radiance.rgb, support + distance(world_position_in, cell_position));
                 }

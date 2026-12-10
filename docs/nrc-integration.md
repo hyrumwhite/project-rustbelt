@@ -174,6 +174,24 @@ RTXGI's other library, SHaRC, is a spatial hash radiance cache: structurally wha
 - 32-bit compact keys (`HASH_GRID_COMPACT`) for a cheaper probe.
 These do not remove cells, so they do not address birth noise in motion the way NRC does, but they cost nothing to ship.
 
+### Tried, 10 December 2026
+
+Two of SHaRC's ideas (v1.8.3 read; the library itself is HLSL headers under the RTX SDK licence, stores no light slots and updates from camera paths, so it was not taken), measured with the boil tables and a cold-cache test (the viewer's camera sent to the void for 60 frames, `HALO_RT_TEST_CAMERA`, then back; each frame's linear mean against the settled picture's):
+
+- **The path continued on a miss** (`SOLARIK_CACHE_MISS_CONTINUE=1`, opt-in; `SOLARIK_CACHE_MISS_SITES` bits 1 the ReSTIR GI sample point, 2 specular GI's rough hits, 4 the cache's own ray, default 7; `SOLARIK_CACHE_MISS_SAMPLES` 1): a read that lands on a cell just made or never updated, or finds no slot, takes one light sample, the sun and one more bounce into the cache (`world_cache_estimate.wesl`) in place of black. First frame back at a10's corridor 0.84 to 0.95 of the settled level (within 5% from frame 1, not 20), all of it from site 1; c20's hall 0.46 to 0.50, b40's shaft 0.61 to 0.66. Boil columns and settled level unchanged. Cost with site 1: +0.2 ms at the corridor, +1.8 ms at b40's canyon (diffuse GI 1.65 to 3.47 ms).
+- **Backpropagation along the cache's GI ray** (the ray extended a vertex on half the updates, the estimate deposited in the hit's cell): no gain in the cold-cache test or the boil columns, +0.3 to 0.5 ms. Removed.
+
+Why reads miss (`VISUALIZE_CACHE_AGE` shares, `HALO_RT_CACHE_LOG`, camera still):
+
+| | a10 corridor | b40 canyon |
+|---|---|---|
+| GI reads that find no slot (magenta) | 0.0% | 1.5% |
+| GI reads of a cell with no sample yet (blue) | 0.1% | 0.7% |
+| live cells of 1,048,576 | 123k | 629k |
+| cells without a sample each frame | 7.7k | 16.6k |
+
+So misses are rare in the steady state, and the continuation's cost is not their number (2% of pixels' extra rays would be about 0.1 ms): most likely scattered misses make most waves take the branch (not isolated). At the canyon the table is 60% full and a lookup gives up after 3 steps: 1.5% of reads return black for good. And cells die 10 frames after their last read, so thousands are born again every frame under a still camera, 19 to 42% of the 40,000 updates.
+
 ## Probe script
 
 `scripts/nrc/probe.py` downloads nothing: the four DLLs from `NVIDIA-RTX/NRC` (LFS, `Bin/x64`) go in `scripts/nrc/bin/` (ignored by git; they are there now) and `python scripts/nrc/probe.py` prints the extension and feature lists, `ComputeIdealTrainingDimensions`, `GetBuffersAllocationInfo` per buffer, and the `Initialize` status on the installed driver. `Initialize` needs all four DLLs, not just the library and `cudart`.

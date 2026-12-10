@@ -133,3 +133,18 @@ const LIT_FOG_DEPTH: u32 = 50u;
 const LIT_FOG_CANDIDATES: u32 = constants::LIT_FOG_CANDIDATES;
 @if((!(LIT_FOG_CANDIDATES)))
 const LIT_FOG_CANDIDATES: u32 = 16u;
+// (CACHE_MISS_CONTINUE, world_cache_estimate.wesl: a query counts as a miss,
+// its path continued one bounce, when the cell it answered from has fewer
+// than CACHE_MISS_SAMPLES samples (no cell and a cell never updated always
+// do; 4 takes in a warm-started birth too); and the sites that continue, a
+// bit mask: 1 ReSTIR GI's initial sample point, 2 specular GI's cache reads
+// at rough hits, 4 the cache's own GI ray. 1 and 7 by default, and for a
+// pipeline built without the definitions)
+@if((CACHE_MISS_SAMPLES))
+const CACHE_MISS_SAMPLES: u32 = constants::CACHE_MISS_SAMPLES;
+@if((!(CACHE_MISS_SAMPLES)))
+const CACHE_MISS_SAMPLES: u32 = 1u;
+@if((CACHE_MISS_SITES))
+const CACHE_MISS_SITES: u32 = constants::CACHE_MISS_SITES;
+@if((!(CACHE_MISS_SITES)))
+const CACHE_MISS_SITES: u32 = 7u;

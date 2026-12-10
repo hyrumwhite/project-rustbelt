@@ -226,6 +226,13 @@ impl Plugin for BridgePlugin {
             .add_systems(First, read_frame.in_set(ReadFrame))
             .add_systems(PreUpdate, (grab_cursor, forward_input, forward_gamepads).chain().after(bevy::input::InputSystems))
             .add_systems(Update, (toggle_follow, sync_objects.in_set(SyncObjects), sync_camera, sync_active_bsp, sync_breakable_surfaces).chain())
+            .add_systems(
+                PostUpdate,
+                trace_drawn
+                    .after(TransformSystems::Propagate)
+                    .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+                    .run_if(|| std::env::var_os("HALO_RT_DRAWN_TRACE").is_some()),
+            )
             .add_systems(Update, poll_texture_bakes.after(sync_objects))
             .add_systems(Update, crate::level::follow_reflected_glows.after(sync_objects).after(crate::level::animate_transparent))
             .add_systems(Startup, spawn_game_banner)
@@ -462,13 +469,48 @@ pub struct BridgeObjects {
     /// Definitions without a model (nothing to draw).
     modelless: HashMap<(u32, [u8; 8]), ()>,
     /// Models made again, still drawn until their replacements are ready
-    /// (each with the frames it has left).
-    retiring: Vec<(Entity, u8)>,
+    /// (each with the frames it has left, its object and its root node's
+    /// entity, for [`trace_drawn`]). The old path's alone
+    /// (`HALO_RT_REMADE_HANDOVER=0`).
+    retiring: Vec<(Entity, u8, u32, Option<Entity>)>,
+    /// With [`remade_handover`]: the replacements made this frame, hidden and
+    /// posed, each taking its object's place the next frame (the old model
+    /// still drawn and posed this one).
+    pending: HashMap<u32, Tracked>,
 }
 
 /// How many frames a model made again stays drawn: its replacement takes
 /// its transforms the next frame and its new materials a frame or two later.
+/// (`HALO_RT_REMADE_HANDOVER=0`, the old path, alone.)
 const RETIRING_FRAMES: u8 = 2;
+
+/// Whether a model made again (an object's permutations, definition,
+/// camouflage changed) hands over to its replacement in one frame: the
+/// replacement is made hidden, its nodes given the frame's pose at once, the
+/// old model posed and drawn as before; the next frame the replacement is
+/// shown at that frame's pose and the old one is gone in the same frame. So
+/// every frame draws one model of the object at the frame's pose, and the
+/// replacement's first drawn frame has the frame before as its previous
+/// transform (motion vectors as any moving object's). The old path left the
+/// old model unposed but drawn two frames ([`RETIRING_FRAMES`]) and the
+/// replacement at its spawn transforms (the level's origin) the first: a
+/// moving object was drawn a frame behind, then doubled with a copy two
+/// frames behind; b30's Warthog "jumped" each time its tyres changed between
+/// treaded and blurred, about a second after the throttle went on and two
+/// ticks after it was let go (video of 10 December 2026, delta time on or
+/// off). The retiring frames were for a recoloured model missing a frame
+/// (14 October 2026: the replacement had no transforms yet), which the hidden
+/// frame keeps from coming back. A replacement's pieces with a non-opaque
+/// material are asked of Solarik as such while hidden
+/// (`AnimatedModel::non_opaque_meshes`): built opaque with no instance, they
+/// were dropped and built again the frame they showed, the replacement absent
+/// from the rays that frame (no shadow, its underside lit, the first time a
+/// permutation was made); `HALO_RT_REMADE_HANDOVER=2` the handover without
+/// asking. `HALO_RT_REMADE_HANDOVER=0` the old. Read once.
+fn remade_handover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("HALO_RT_REMADE_HANDOVER").is_ok_and(|v| v.trim() == "0"))
+}
 
 /// An object's change colours in steps of 1/16: some follow the object's
 /// functions (the plasma rifle's heat, the cyborg's shield), and each change
@@ -487,6 +529,7 @@ impl BridgeObjects {
         self.tracked.clear();
         self.modelless.clear();
         self.retiring.clear();
+        self.pending.clear();
     }
 }
 
@@ -540,7 +583,7 @@ fn sync_objects(
     mut images: ResMut<Assets<Image>>,
     mut inverse_bindposes: ResMut<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
     neutral_detail: Res<NeutralDetail>,
-    (recolourable, mut animated, children, follow, mut visibility_data, (mut camera_sky, mut game_fog), mut drawn_bsp, mut drawn_rule, mut lights_in_solid, mut deformable, mut pearl_coats, mut glass_grime, mut plain_coats, mut skin_jobs, mut ray_marks, masks): (
+    (recolourable, mut animated, children, follow, mut visibility_data, (mut camera_sky, mut game_fog), mut drawn_bsp, mut drawn_rule, mut lights_in_solid, mut deformable, mut pearl_coats, mut glass_grime, mut plain_coats, mut skin_jobs, mut ray_marks, (masks, readiness)): (
         Query<(Entity, &crate::level::Recolourable)>,
         Query<&mut crate::level::AnimatedSelfIllumination>,
         Query<&Children>,
@@ -556,7 +599,7 @@ fn sync_objects(
         ResMut<bevy_solarik::lommel::PlainCoatMaterials>,
         ResMut<crate::rt_skinning::RtSkinJobs>,
         ResMut<bevy_solarik::material_marks::RayMaterialMarks>,
-        Query<&bevy_solarik::scene::RaytracingMask>,
+        (Query<&bevy_solarik::scene::RaytracingMask>, Res<bevy::render::scene_readiness::SceneGeometryReadiness>),
     ),
     mut flat_normal: Local<Option<Handle<Image>>>,
     mut timing: Local<SyncTiming>,
@@ -592,7 +635,7 @@ fn sync_objects(
     }
 
     // (models made again, gone once their replacements are drawn)
-    objects.retiring.retain_mut(|(entity, frames)| {
+    objects.retiring.retain_mut(|(entity, frames, _, _)| {
         *frames -= 1;
         if *frames == 0 {
             commands.entity(*entity).despawn();
@@ -733,6 +776,20 @@ fn sync_objects(
     for object in &snapshot.objects {
         seen.insert(object.object_index, ());
         let change_colors = change_color_steps(&object.change_colors);
+        // (a replacement made the frame before, hidden and posed: it takes
+        // its object's place now, shown at this frame's pose below, the old
+        // model gone in the same frame; one the object no longer wants goes.
+        // Its colours, as any model's, follow in place below.)
+        if let Some(replacement) = objects.pending.remove(&object.object_index) {
+            let wanted = replacement.definition == object.definition_index
+                && replacement.permutations == object.region_permutations
+                && replacement.camouflaged == camouflaged(object);
+            if !wanted {
+                commands.entity(replacement.root).despawn();
+            } else if let Some(old) = objects.tracked.insert(object.object_index, replacement) {
+                commands.entity(old.root).despawn();
+            }
+        }
         // its self-illumination's animation takes its change colours as they
         // are, every frame
         if let Some(tracked) = objects.tracked.get(&object.object_index)
@@ -758,14 +815,16 @@ fn sync_objects(
             builder.recolour(&mut commands, recolourable.iter().filter(|(_, r)| r.root == root), &change_colors, animation, assets);
         }
         // an object whose definition or permutations changed is made again
+        // (with remade_handover, its replacement made hidden and posed, the
+        // old model posed and drawn this frame as before)
         let current = objects.tracked.get(&object.object_index);
-        if current.is_some_and(|t| {
-            t.definition != object.definition_index
-                || t.permutations != object.region_permutations
-                || t.change_colors != change_colors
-                || t.camouflaged != camouflaged(object)
-        }) {
-            let old = objects.tracked.remove(&object.object_index).unwrap();
+        let mut replacing = false;
+        if let Some(old) = current
+            && (old.definition != object.definition_index
+                || old.permutations != object.region_permutations
+                || old.change_colors != change_colors
+                || old.camouflaged != camouflaged(object))
+        {
             if std::env::var_os("HALO_RT_HIDE_LOG").is_some() {
                 info!(
                     "frame {}: {} {:#x} made again (definition {}, permutations {}, colours {:?} to {:?}, camouflage {})",
@@ -779,11 +838,23 @@ fn sync_objects(
                     old.camouflaged != camouflaged(object)
                 );
             }
-            objects.retiring.push((old.root, RETIRING_FRAMES));
+            if remade_handover() {
+                replacing = true;
+            } else {
+                let old = objects.tracked.remove(&object.object_index).unwrap();
+                objects.retiring.push((old.root, RETIRING_FRAMES, object.object_index, old.nodes.first().copied().flatten()));
+            }
         }
-        if !objects.tracked.contains_key(&object.object_index) {
+        if replacing || !objects.tracked.contains_key(&object.object_index) {
             let key = (object.definition_index, object.region_permutations);
+            // (a replacement with no model: the old one goes at once)
+            let drop_old = |objects: &mut BridgeObjects, commands: &mut Commands| {
+                if replacing && let Some(old) = objects.tracked.remove(&object.object_index) {
+                    commands.entity(old.root).despawn();
+                }
+            };
             if objects.modelless.contains_key(&key) {
+                drop_old(&mut objects, &mut commands);
                 continue;
             }
             // (a model the game draws by itself names its model tag directly)
@@ -796,6 +867,7 @@ fn sync_objects(
             let model = model_datum.and_then(|m| builder.animated_model(m, object.region_permutations, assets));
             let Some(model) = model else {
                 objects.modelless.insert(key, ());
+                drop_old(&mut objects, &mut commands);
                 continue;
             };
             builder.first_person = object.flags & OBJECT_MODEL != 0;
@@ -820,25 +892,47 @@ fn sync_objects(
                 ray_marks.reflected_glow.extend(builder.reflected_glow_materials.drain(..));
             }
             commands.entity(root).insert(object_functions(object));
-            objects.tracked.insert(
-                object.object_index,
-                Tracked {
-                    root,
-                    definition: object.definition_index,
-                    permutations: object.region_permutations,
-                    change_colors,
-                    camouflaged: camouflaged(object),
-                    model,
-                    nodes,
-                    skins,
-                    skin_meshes: Vec::new(),
-                    skinned_to: Vec::new(),
-                    body: false,
-                    functions: object_functions(object),
-                },
-            );
-            // newly spawned entities take their transforms next frame
-            continue;
+            let made = Tracked {
+                root,
+                definition: object.definition_index,
+                permutations: object.region_permutations,
+                change_colors,
+                camouflaged: camouflaged(object),
+                model,
+                nodes,
+                skins,
+                skin_meshes: Vec::new(),
+                skinned_to: Vec::new(),
+                body: false,
+                functions: object_functions(object),
+            };
+            if !replacing {
+                objects.tracked.insert(object.object_index, made);
+                // newly spawned entities take their transforms next frame
+                continue;
+            }
+            // a replacement: hidden this frame, its nodes at this frame's
+            // pose already (its first drawn frame, the next, then has this
+            // one's as its previous transform); its rays' skinned copies made
+            // the frame it is shown, as any new model's
+            commands.entity(made.root).insert(Visibility::Hidden);
+            let nodes = snapshot.object_nodes(object);
+            for (index, entity) in made.nodes.iter().enumerate() {
+                if let (Some(entity), Some(node), Some(default_inverse)) = (entity, nodes.get(index), made.model.default_inverses.get(index)) {
+                    commands.entity(*entity).insert(Transform::from_matrix(node_matrix(node, default_inverse, &to_bevy, &from_bevy)));
+                }
+            }
+            // (its pieces whose rays' material isn't opaque built so before
+            // their instances show: see AnimatedModel::non_opaque_meshes)
+            // (`HALO_RT_REMADE_HANDOVER=2`: not asked, to see what it is for)
+            let non_opaque = if std::env::var("HALO_RT_REMADE_HANDOVER").is_ok_and(|v| v.trim() == "2") { Vec::new() } else { made.model.non_opaque_meshes(assets.materials) };
+            for mesh in &non_opaque {
+                readiness.request_alpha(mesh.untyped());
+            }
+            if std::env::var_os("HALO_RT_HIDE_LOG").is_some() {
+                info!("frame {}: {:#x} replacement made hidden, {} non-opaque meshes asked for", snapshot.frame_index, object.object_index, non_opaque.len());
+            }
+            objects.pending.insert(object.object_index, made);
         }
         let Some(tracked) = objects.tracked.get_mut(&object.object_index) else { continue };
         // its functions and colours, for its shaders' animations
@@ -1006,6 +1100,13 @@ fn sync_objects(
         }
         keep
     });
+    objects.pending.retain(|index, replacement| {
+        let keep = seen.contains_key(index);
+        if !keep {
+            commands.entity(replacement.root).despawn();
+        }
+        keep
+    });
     // (and their deformable meshes, once gone)
     if deformable.0.iter().any(|id| !assets.meshes.contains(*id)) {
         let meshes = &assets.meshes;
@@ -1013,6 +1114,96 @@ fn sync_objects(
     }
     timing.busy += started.elapsed();
     timing.report();
+}
+
+/// `HALO_RT_DRAWN_TRACE=<path>`: a line a frame, after the transforms and
+/// visibility are propagated (what the frame draws): the performance counter
+/// (microseconds), the game frame, the vehicle nearest the game's camera
+/// (as the frame trace picks it, `HALO_RT_FRAME_TRACE`), `vf` the viewer's
+/// frame count (`--screenshot-from`'s, to aim captures), the camera's place
+/// and forward and vertical field of view (Bevy space), the place the
+/// snapshot's root node puts the model's origin (`exp`), then each model of
+/// that object: `T` its tracked one, `P` a replacement waiting
+/// ([`remade_handover`]), `R` a retiring one (the old path), with whether it
+/// is drawn (its root's inherited visibility) and where its root node's
+/// entity puts the model's origin, and `mv` its first unskinned camera mesh's
+/// step from its previous transform (thousandths; `none`, none such or no
+/// previous transform; a skinned mesh, as the Warthog's, moves by its joints).
+/// A model drawn a frame behind, or two
+/// drawn at once, shows in the numbers (b30's Warthog as its tyres change).
+fn trace_drawn(
+    link: Res<BridgeLink>,
+    objects: Res<BridgeObjects>,
+    globals: Query<(&GlobalTransform, Option<&InheritedVisibility>)>,
+    camera: Query<(&GlobalTransform, &Projection), With<Camera3d>>,
+    capture_frames: Option<Res<crate::CaptureFrames>>,
+    (children, meshes): (Query<&Children>, Query<(&GlobalTransform, Option<&bevy::pbr::PreviousGlobalTransform>), (With<Mesh3d>, Without<bevy::mesh::skinning::SkinnedMesh>)>),
+    mut file: Local<Option<Option<std::io::BufWriter<std::fs::File>>>>,
+) {
+    use std::io::Write;
+    let file = file.get_or_insert_with(|| Some(std::io::BufWriter::new(std::fs::File::create(std::env::var_os("HALO_RT_DRAWN_TRACE")?).ok()?)));
+    let (Some(file), Some(snapshot), Some(now)) = (file.as_mut(), link.latest.as_ref(), halo_bridge::performance_microseconds()) else { return };
+    let position = snapshot.camera.map(|c| c.position).unwrap_or_default();
+    let distance = |p: [f32; 3]| (0..3).map(|i| (p[i] - position[i]) * (p[i] - position[i])).sum::<f32>();
+    let Some(object) = snapshot
+        .objects
+        .iter()
+        .filter(|o| o.kind == 1 && o.flags & OBJECT_MODEL == 0 && !snapshot.object_nodes(o).is_empty())
+        .min_by(|a, b| distance(a.bounding_center).total_cmp(&distance(b.bounding_center)))
+    else {
+        return;
+    };
+    let to_bevy = halo_to_bevy_affine();
+    let from_bevy = to_bevy.inverse();
+    let index = object.object_index;
+    let model = objects.tracked.get(&index).or_else(|| objects.pending.get(&index)).map(|t| t.model.clone());
+    let expected = match (snapshot.object_nodes(object).first(), model.as_ref().and_then(|m| m.default_inverses.first())) {
+        (Some(node), Some(default_inverse)) => node_matrix(node, default_inverse, &to_bevy, &from_bevy).w_axis.truncate(),
+        _ => return,
+    };
+    let (cam, fwd, fov) = camera.iter().next().map_or((Vec3::ZERO, Vec3::ZERO, 0.0), |(g, p)| {
+        let fov = match p {
+            Projection::Perspective(p) => p.fov,
+            _ => 0.0,
+        };
+        (g.translation(), g.forward().as_vec3(), fov)
+    });
+    let mut line = format!(
+        "D {now} {} {index:x} vf {} cam {:.4} {:.4} {:.4} fwd {:.5} {:.5} {:.5} fov {fov:.5} exp {:.4} {:.4} {:.4}",
+        snapshot.frame_index,
+        capture_frames.map_or(0, |f| f.0),
+        cam.x, cam.y, cam.z, fwd.x, fwd.y, fwd.z, expected.x, expected.y, expected.z
+    );
+    let mut model_text = |role: &str, root: Entity, node: Option<Entity>| {
+        let drawn = globals.get(root).ok().and_then(|(_, v)| v).is_some_and(|v| v.get());
+        let place = node.and_then(|n| globals.get(n).ok()).map(|(g, _)| g.translation());
+        match place {
+            Some(p) => line.push_str(&format!(" | {role} {} {:.4} {:.4} {:.4}", drawn as u8, p.x, p.y, p.z)),
+            None => line.push_str(&format!(" | {role} {} none", drawn as u8)),
+        }
+        // (its first unskinned camera mesh's step from its previous
+        // transform, the motion vectors' source: `mv none` without one; a
+        // skinned mesh's motion is its joints', not shown)
+        let step = children.iter_descendants(root).find_map(|e| meshes.get(e).ok()).map(|(g, previous)| {
+            previous.map(|previous| (g.translation() - Vec3::from(previous.0.translation)).length())
+        });
+        match step {
+            Some(Some(step)) => line.push_str(&format!(" mv {:.2}", step * 1000.0)),
+            _ => line.push_str(" mv none"),
+        }
+    };
+    if let Some(t) = objects.tracked.get(&index) {
+        model_text("T", t.root, t.nodes.first().copied().flatten());
+    }
+    if let Some(t) = objects.pending.get(&index) {
+        model_text("P", t.root, t.nodes.first().copied().flatten());
+    }
+    for (root, _, object_index, node) in &objects.retiring {
+        if *object_index == index {
+            model_text("R", *root, *node);
+        }
+    }
+    let _ = writeln!(file, "{line}");
 }
 
 fn no_refit() -> bool {

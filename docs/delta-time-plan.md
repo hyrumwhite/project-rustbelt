@@ -2096,3 +2096,83 @@ SIM=check hogstart.sh 144`: all 63 checked systems agree, 0 left out. The new
 C checked for implicit declarations (a planted call fires). Viewer tests: 86
 pass. Not run: a play session, b40, a Ghost or tank, the impulse fix with the
 camera pitch moving on flat ground (it needs a slope or a pitching jeep).
+
+### The Warthog's jump: a viewer fault at the tyres' change (10 December 2026)
+
+**The jump was not delta time.** The user's screen recording of the jump
+(`C:\Users\hyrum\Videos\Captures\Halo RT - b30 2026-12-10 07-47-42.mp4`),
+lined up frame by frame with its play trace (trace_1796906724762; the
+scripts are `fit.py`, `cmp.py`, `shift.py` and `tyre.py` in the session's
+scratchpad `vid\`), shows the Warthog's body drawn one viewer frame (about
+11 ms) behind the camera and the world at three instants, 4 to 8 px, the way
+a vehicle one frame stale would sit, while the game's data is smooth and the
+riders are current. Each instant is the frame where the tyres change between
+the treaded and the blurred look: a change of the vehicle's region
+permutations, blurred about 0.95 s after the throttle goes on (at about 1.2
+units/s) and treaded again about two ticks after it is let go. Delta time on
+or off alike.
+
+**Mechanism** (src/bridge.rs `sync_objects`). An object whose permutations
+(or definition, camouflage) change has its model made again. The old model
+went to `retiring`, no longer posed but still drawn for `RETIRING_FRAMES` (2),
+and the new one was spawned at its spawn transforms ("newly spawned entities
+take their transforms next frame": the level's origin, out of sight). So at
+the change the vehicle was drawn where it was a frame before, and the next
+frame doubled, the new model at the frame's pose with the old one two frames
+behind. The retiring frames came from 14 October 2026 (e7e0ee19: a recoloured
+model missing a frame while its replacement had no transforms); recolouring
+is done in place since 4afb5517, which left permutation changes on this path.
+
+**Measured** with the new `HALO_RT_DRAWN_TRACE=<path>` (a line a viewer frame
+after transform and visibility propagation: each model of the vehicle nearest
+the camera, tracked / waiting / retiring, whether drawn and where its root
+node puts it, against the snapshot's root), b30's drive (`hogplay.sh old`,
+`TICKS=1900`, `HALO_RT_HIDE_LOG=1`), drawn minus snapshot root in thousandths
+and screen px at the chase camera (2560x1440):
+
+| Change (tick) | after the throttle | old path, change frame (stale model alone in view) | next frame (doubled: stale model + current) | handover |
+|---|---|---|---|---|
+| 1431 | on 1.02 s | 48 / 1.5 px | 96 / 3.1 px | 0, one model |
+| 1507 | off 0.55 s | 159 / 3.3 px | 309 / 6.4 px | 0, one model |
+| 1581 | on 1.02 s (reverse) | 28 / 2.2 px | 56 / 4.4 px | 0, one model |
+| 1617 | on 2.22 s | 75 / 3.0 px | 141 / 5.6 px | 0, one model |
+| 1643 | off 0.07 s | 80 / 3.2 px | 158 / 6.3 px | 0, one model |
+| 1731 | on 1.02 s | 43 / 1.9 px | 90 / 3.9 px | 0, one model |
+| 1757 | on 1.89 s | 109 / 3.8 px | 221 / 7.7 px | 0, one model |
+| 1807 | off 0.55 s | 179 / 9.1 px | 344 / 17.6 px | 0, one model |
+| 1847 | off 1.88 s | 15 / 0.9 px | 30 / 1.9 px | 0, one model |
+| 1881 | on 1.03 s (reverse) | 34 / 1.9 px | 70 / 3.9 px | 0, one model |
+
+Old path: at each of the 11 changes (the first, tick 1379, at rest) a frame
+with only the stale model in view (the new one drawn at the origin) and a
+frame with two models drawn, 22 doubled frames in all; with the handover none
+of either, every drawn model within a thousandth of the snapshot (9 changes
+in that run, the drive parting a little run to run).
+
+**Fixed** (`HALO_RT_REMADE_HANDOVER`, =0 the old). The replacement is made
+hidden with its nodes given the frame's pose at once; the old model is posed
+and drawn that frame as before; the next frame the replacement is shown at
+that frame's pose and the old model is despawned in the same frame (a
+replacement the object no longer wants, or an object deleted, is dropped).
+The tyres change a frame later than before (one viewer frame). The
+replacement's raster meshes have the frame before as their previous transform
+when first drawn. Their skinned joints (the Warthog's camera meshes are
+skinned) get no history before they are first visible: Bevy allocates a skin
+the frame it becomes visible, as for any skinned model coming into view, and
+the old path's replacement was in the same state; no artefact seen in the
+captures. **A second fault the handover first showed**: the first time a
+permutation's model is made, its meshes with alpha-tested or blended
+materials, extracted while hidden (no ray instance), were built opaque, and
+Solarik dropped and built them again the frame they showed, so the Warthog
+was missing from the rays for that frame (no shadow under it, its underside
+lit purple by the gunner's glow; undercarriage mean 115,90,77 against
+87,72,52 the frames after). The replacement now asks for them as non-opaque
+while hidden (`SceneGeometryReadiness::request_alpha`, 19 meshes on the
+Warthog; `HALO_RT_REMADE_HANDOVER=2` the handover without asking): captures
+of every frame at the first blurred change show the replacement shaded and
+shadowed from its first frame (87,73,53, as after), and at a later change to
+an already-made model likewise.
+
+Checks: viewer tests 86 pass. Not checked: other remade objects (a damaged
+or camouflaged biped, a Ghost; the same code path, nothing scripted), the
+delta path (the fault is the viewer's and the drives ran the old path).

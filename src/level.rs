@@ -3340,7 +3340,32 @@ impl LevelBuilder {
             assets.inverse_bindposes.add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY; default_inverses.len().max(1)]));
         Ok(AnimatedModel { name: model.name, pieces, traced_skins, skinned, inverse_bindposes, default_inverses })
     }
+}
 
+impl AnimatedModel {
+    /// The model's rigid pieces whose rays' material isn't opaque (alpha
+    /// tested or blended): a new mesh with no instance in the rays' scene (its
+    /// model hidden) is built opaque, and Solarik drops and builds it again the
+    /// frame its instance shows (absent from the rays that frame) unless asked
+    /// beforehand (`SceneGeometryReadiness::request_alpha`; crate::bridge's
+    /// replacements, `remade_handover`).
+    pub fn non_opaque_meshes(&self, materials: &Assets<StandardMaterial>) -> Vec<AssetId<Mesh>> {
+        self.pieces
+            .iter()
+            .filter(|piece| {
+                let material = match &piece.surface {
+                    Surface::Solid(solid) => &solid.standard,
+                    Surface::Blended(material) => material,
+                    Surface::Transparent(_) => return false,
+                };
+                materials.get(material).is_some_and(|m| m.alpha_mode != AlphaMode::Opaque)
+            })
+            .map(|piece| piece.mesh.id())
+            .collect()
+    }
+}
+
+impl LevelBuilder {
     /// Spawns an animated model: a root, an entity per node it draws (whose
     /// transforms the caller sets each frame) and its pieces under them.
     pub fn spawn_animated_model(

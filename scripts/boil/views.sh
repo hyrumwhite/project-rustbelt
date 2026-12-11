@@ -9,7 +9,9 @@
 #                          contribution, green = share of the cell candidates,
 #                          blue = the pick was shadow-tested dark
 #   VISUALIZE_CACHE_AGE:   the samples in the cell the diffuse bounce reads,
-#                          red one to green full; magenta no cell; black sky
+#                          red one to green full; blue a cell with none;
+#                          magenta no cell; cyan answered by a coarser cell
+#                          (SOLARIK_CACHE_MISS_COARSER=1); black sky
 #   VISUALIZE_CELL_LEAK:   red = the cell's position is out of the surface's
 #                          sight (behind a wall, inside a rock); green in sight
 #   VISUALIZE_CELL_LIGHTS: the lights the pixel's cell offers, a colour each

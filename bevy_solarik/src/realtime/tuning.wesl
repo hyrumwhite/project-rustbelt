@@ -144,6 +144,26 @@ const LIT_FOG_CANDIDATES: u32 = 16u;
 const CACHE_MISS_SAMPLES: u32 = constants::CACHE_MISS_SAMPLES;
 @if((!(CACHE_MISS_SAMPLES)))
 const CACHE_MISS_SAMPLES: u32 = 1u;
+// (CACHE_MISS_COARSER, world_cache_query.wesl: how many levels of detail
+// coarser a read that would be black looks for a cell with a sample; 2 by
+// default, and for a pipeline built without the definition; 0 none)
+@if((CACHE_MISS_COARSER_LEVELS))
+const CACHE_MISS_COARSER_LEVELS: u32 = constants::CACHE_MISS_COARSER_LEVELS;
+@if((!(CACHE_MISS_COARSER_LEVELS)))
+const CACHE_MISS_COARSER_LEVELS: u32 = 2u;
+// (the world cache's probe steps after a hash collision, at least 1, and the
+// frames a cell lives unread, at least 1: world_cache_query.wesl's
+// WORLD_CACHE_MAX_SEARCH_STEPS and WORLD_CACHE_CELL_LIFETIME; 3 and 10 by
+// default, as the constants were, and for a pipeline built without the
+// definitions)
+@if((CACHE_SEARCH_STEPS))
+const CACHE_SEARCH_STEPS: u32 = constants::CACHE_SEARCH_STEPS;
+@if((!(CACHE_SEARCH_STEPS)))
+const CACHE_SEARCH_STEPS: u32 = 3u;
+@if((CACHE_CELL_LIFETIME))
+const CACHE_CELL_LIFETIME: u32 = constants::CACHE_CELL_LIFETIME;
+@if((!(CACHE_CELL_LIFETIME)))
+const CACHE_CELL_LIFETIME: u32 = 10u;
 @if((CACHE_MISS_SITES))
 const CACHE_MISS_SITES: u32 = constants::CACHE_MISS_SITES;
 @if((!(CACHE_MISS_SITES)))

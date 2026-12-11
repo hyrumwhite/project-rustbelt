@@ -1,5 +1,8 @@
 import bevy_pbr::render::utils::rand_f;
 import bevy_solarik::realtime::tuning::CACHE_TILE_CANDIDATES;
+import bevy_solarik::realtime::tuning::CACHE_SEARCH_STEPS;
+import bevy_solarik::realtime::tuning::CACHE_CELL_LIFETIME;
+@if((CACHE_MISS_COARSER)) import bevy_solarik::realtime::tuning::CACHE_MISS_COARSER_LEVELS;
 import bevy_pbr::render::utils::rand_vec2f;
 import bevy_render::maths::orthonormalize;
 import bevy_solarik::realtime::realtime_bindings::world_cache_life;
@@ -33,9 +36,11 @@ const WORLD_CACHE_MAX_GI_RAY_DISTANCE: f32 = 50.0;
 const WORLD_CACHE_CELL_UPDATES_SOFT_CAP: u32 = 40000u;
 
 /// Maximum amount of frames a cell can live for without being queried
-const WORLD_CACHE_CELL_LIFETIME: u32 = 10u;
+/// (SOLARIK_CACHE_CELL_LIFETIME, tuning.wesl, 10 by default; at least 1)
+const WORLD_CACHE_CELL_LIFETIME: u32 = max(CACHE_CELL_LIFETIME, 1u);
 /// Maximum amount of attempts to find a cache entry after a hash collision
-const WORLD_CACHE_MAX_SEARCH_STEPS: u32 = 3u;
+/// (SOLARIK_CACHE_SEARCH_STEPS, tuning.wesl, 3 by default; at least 1)
+const WORLD_CACHE_MAX_SEARCH_STEPS: u32 = max(CACHE_SEARCH_STEPS, 1u);
 
 /// Size of a cache cell at the lowest LOD in meters
 const WORLD_CACHE_POSITION_BASE_CELL_SIZE: f32 = 0.15;
@@ -182,7 +187,8 @@ fn query_world_cache_spread(world_position: vec3<f32>, world_normal: vec3<f32>, 
 }
 
 // (VISUALIZE_CACHE_AGE: the samples in the cell the last query found, 0 for
-// one it made, -1 for none)
+// one it made, -1 for none, -3 for a read CACHE_MISS_COARSER answered from a
+// coarser cell)
 @if(VISUALIZE_CACHE_AGE) {
 var<private> world_cache_debug_samples: f32;
 }
@@ -257,6 +263,16 @@ fn query_world_cache_with_support(world_position_in: vec3<f32>, world_normal: ve
             world_cache_query_cell = i32(key);
             world_cache_query_irradiance = world_cache_radiance[key].rgb;
 }
+@if(CACHE_MISS_COARSER) {
+            // (CACHE_MISS_COARSER: a cell with no sample yet answers from a
+            // coarser level's cell, find_world_cache_coarser)
+            if world_cache_radiance[key].a == 0.0 {
+                let coarser = find_world_cache_coarser(world_position, geometry.world_position, cell_size, world_normal_quantized, 1u);
+                if coarser >= 0 {
+                    return world_cache_coarser_answer(u32(coarser), geometry.world_position, world_position_in);
+                }
+            }
+}
             return vec4(world_cache_radiance[key].rgb,
                 geometry.support_radius + distance(world_position_in, geometry.world_position));
         } else if existing_checksum == WORLD_CACHE_EMPTY_CELL {
@@ -310,6 +326,26 @@ fn query_world_cache_with_support(world_position_in: vec3<f32>, world_normal: ve
                 }
             }
 }
+@if(CACHE_MISS_COARSER) {
+            // (CACHE_MISS_COARSER: a cell made with no warm start answers
+            // from a coarser level's cell, find_world_cache_coarser. With
+            // CACHE_WARM_START the warm start's parent lookup was the first
+            // level's: its cell, if it has a sample and is near, answers, and
+            // the search goes on from the second level)
+            let made_position = world_cache_geometry_data[key].world_position;
+@if(CACHE_WARM_START) {
+            if CACHE_MISS_COARSER_LEVELS >= 1u && world_cache_coarser_usable(parent, made_position, cell_size * 2.0) {
+                return world_cache_coarser_answer(u32(parent), made_position, world_position_in);
+            }
+            let coarser = find_world_cache_coarser(world_position, made_position, cell_size, world_normal_quantized, 2u);
+}
+@if(!CACHE_WARM_START) {
+            let coarser = find_world_cache_coarser(world_position, made_position, cell_size, world_normal_quantized, 1u);
+}
+            if coarser >= 0 {
+                return world_cache_coarser_answer(u32(coarser), made_position, world_position_in);
+            }
+}
             return vec4(0.0);
         } else {
             // Collision - linear probe to next entry
@@ -317,6 +353,14 @@ fn query_world_cache_with_support(world_position_in: vec3<f32>, world_normal: ve
         }
     }
 
+@if(CACHE_MISS_COARSER) {
+    // (CACHE_MISS_COARSER: the probes found no slot; a coarser level's cell
+    // answers, find_world_cache_coarser)
+    let coarser = find_world_cache_coarser(world_position, world_position_in, cell_size, world_normal_quantized, 1u);
+    if coarser >= 0 {
+        return world_cache_coarser_answer(u32(coarser), world_position_in, world_position_in);
+    }
+}
     return vec4(0.0);
 }
 
@@ -335,6 +379,68 @@ fn find_world_cache_parent(world_position: vec3<f32>, cell_size: f32, world_norm
         key = wrap_key(key + 1u);
     }
     return -1;
+}
+
+// (CACHE_MISS_COARSER) A read that would be black (the probes found no slot;
+// a cell just made that the warm start did not fill; a cell with no sample
+// yet) answers instead from the same point's cell 1, 2, ... up to
+// CACHE_MISS_COARSER_LEVELS levels of detail coarser under the same
+// quantised normal (cell_size * 2^k), read only as find_world_cache_parent:
+// the first found with at least one sample and within three of its own
+// cells of the missed cell's point (`near`: the warm start's guard, six of
+// the missed level's cells for the parent, scaled with the level), found by
+// the same probe steps. Its value is only returned, never written into the
+// missed cell (the warm start keeps its own rule, four samples, one level,
+// the mark written); -1 for none.
+@if(CACHE_MISS_COARSER)
+fn find_world_cache_coarser(world_position: vec3<f32>, near: vec3<f32>, cell_size: f32, world_normal_quantized: vec3<u32>, first_level: u32) -> i32 {
+    for (var level = first_level; level <= CACHE_MISS_COARSER_LEVELS; level++) {
+        let coarser_size = cell_size * exp2(f32(level));
+        let coarser_position_quantized = bitcast<vec3<u32>>(quantize_position(world_position, coarser_size));
+        var key = compute_key(coarser_position_quantized, world_normal_quantized);
+        let checksum = compute_checksum(coarser_position_quantized, world_normal_quantized);
+        for (var i = 0u; i < WORLD_CACHE_MAX_SEARCH_STEPS; i++) {
+            let existing_checksum = atomicLoad(&world_cache_checksums[key]);
+            if existing_checksum == checksum {
+                if world_cache_coarser_usable(i32(key), near, coarser_size) { return i32(key); }
+                break;
+            }
+            if existing_checksum == WORLD_CACHE_EMPTY_CELL { break; }
+            key = wrap_key(key + 1u);
+        }
+    }
+    return -1;
+}
+
+// (CACHE_MISS_COARSER) Whether cell `cell` (-1 none), of size
+// `coarser_size`, may answer for a missed read at `near`: a sample at least,
+// and stored within three of its cells of the point.
+@if(CACHE_MISS_COARSER)
+fn world_cache_coarser_usable(cell: i32, near: vec3<f32>, coarser_size: f32) -> bool {
+    if cell < 0 { return false; }
+    return world_cache_radiance[cell].a >= 1.0
+        && distance(world_cache_geometry_data[cell].world_position, near) < coarser_size * 3.0;
+}
+
+// (CACHE_MISS_COARSER) A missed read's answer from coarser cell `cell`: its
+// irradiance, the support as the warm start's (the coarser cell's support,
+// out to the missed cell's point `near`, out to the query's point). The
+// query side channel takes the coarser cell's sample count and irradiance
+// (with CACHE_MISS_CONTINUE such a read is no miss; its cell stays the
+// missed one, or -1), VISUALIZE_CACHE_AGE's debug value -3.
+@if(CACHE_MISS_COARSER)
+fn world_cache_coarser_answer(cell: u32, near: vec3<f32>, world_position_in: vec3<f32>) -> vec4<f32> {
+    let radiance = world_cache_radiance[cell];
+    let geometry = world_cache_geometry_data[cell];
+@if(VISUALIZE_CACHE_AGE) {
+    world_cache_debug_samples = -3.0;
+}
+@if(CACHE_MISS_CONTINUE) {
+    world_cache_query_samples = radiance.a;
+    world_cache_query_irradiance = radiance.rgb;
+}
+    let support = geometry.support_radius + distance(geometry.world_position, near);
+    return vec4(radiance.rgb, support + distance(world_position_in, near));
 }
 
 // The normal a ray hit's cache cell is keyed by: its smoothed vertex normal

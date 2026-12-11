@@ -397,6 +397,125 @@ fn world_cache_miss_continue_composes() {
     }
 }
 
+/// The world cache's coarser-level answer for a read that would be black
+/// (opt-in in node.rs by SOLARIK_CACHE_MISS_COARSER=1, world_cache_query.wesl)
+/// and the table's tunables (SOLARIK_CACHE_SEARCH_STEPS,
+/// SOLARIK_CACHE_CELL_LIFETIME), in every pass that reads or keeps the cells:
+/// alone, with the warm start off, with the miss continuation, with
+/// VISUALIZE_CACHE_AGE, with the loop's switches on, the tunables away from
+/// their defaults and missing.
+#[test]
+fn world_cache_coarser_and_table_tunables_compose() {
+    let mut graph = shader_graph::Graph::load();
+    let base = vec![
+        ShaderDefVal::UInt("WORLD_CACHE_SIZE".into(), 1 << 20),
+        ShaderDefVal::UInt("RASTER_SUBPIXEL_BITS".into(), 8),
+        ShaderDefVal::UInt("DI_TILE_CANDIDATES".into(), 16),
+        ShaderDefVal::UInt("DI_CELL_CANDIDATES".into(), 16),
+        ShaderDefVal::UInt("DI_CONFIDENCE_CAP".into(), 8),
+        ShaderDefVal::UInt("GI_CONFIDENCE_CAP".into(), 8),
+        ShaderDefVal::UInt("CACHE_TILE_CANDIDATES".into(), 128),
+        ShaderDefVal::UInt("GI_ADAPTIVE_CONFIDENCE".into(), 4),
+        ShaderDefVal::UInt("SPECULAR_REUSE_ROUGHNESS".into(), 30),
+        ShaderDefVal::UInt("SPECULAR_SHARP_ROUGHNESS".into(), 25),
+        ShaderDefVal::UInt("SPECULAR_SHARP_COATS".into(), 0),
+        ShaderDefVal::UInt("CACHE_HISTORY_CLAMP".into(), 1),
+        ShaderDefVal::UInt("CACHE_DROP_DETECT".into(), 1),
+        ShaderDefVal::UInt("CACHE_DROP_THRESHOLD".into(), 60),
+        ShaderDefVal::UInt("CACHE_DROP_FLOOR".into(), 4),
+        ShaderDefVal::UInt("LIGHT_NEAR_DISTANCE".into(), 100),
+        ShaderDefVal::UInt("GI_GUIDE_SHARE".into(), 50),
+        ShaderDefVal::UInt("GI_GUIDE_CONE".into(), 10),
+        ShaderDefVal::UInt("GI_GUIDE_WIDE".into(), 100),
+        ShaderDefVal::UInt("RAY_OFFSET_SCALE".into(), 16),
+        ShaderDefVal::UInt("GI_SPATIAL_RADIUS".into(), 30),
+        ShaderDefVal::UInt("GI_SPATIAL_COUNT".into(), 1),
+        ShaderDefVal::UInt("GI_GUIDE_NEIGHBOURS".into(), 8),
+        ShaderDefVal::UInt("GI_GUIDE_RADIUS".into(), 30),
+        "BINDLESS_SURFACE_DETAIL".into(),
+        "GI_GUIDE".into(),
+        "GI_ADAPTIVE_SPATIAL".into(),
+        "CELL_LOOKUP_NEIGHBOURS".into(),
+        "CACHE_SHADE_SECOND_RAY".into(),
+    ];
+    let tunables = |levels: u32, steps: u32, lifetime: u32| -> Vec<ShaderDefVal> {
+        vec![
+            ShaderDefVal::UInt("CACHE_MISS_SAMPLES".into(), 1),
+            ShaderDefVal::UInt("CACHE_MISS_SITES".into(), 7),
+            ShaderDefVal::UInt("CACHE_MISS_COARSER_LEVELS".into(), levels),
+            ShaderDefVal::UInt("CACHE_SEARCH_STEPS".into(), steps),
+            ShaderDefVal::UInt("CACHE_CELL_LIFETIME".into(), lifetime),
+        ]
+    };
+    // (each consumer with the defs node.rs's pipelines give it)
+    let consumers: [(&str, &[&str]); 9] = [
+        ("realtime::world_cache_update", &["WORLD_CACHE_PRIORITY_ATOMIC_BUFFER"]),
+        (
+            "realtime::world_cache_update",
+            &["WORLD_CACHE_PRIORITY_ATOMIC_BUFFER", "WORLD_CACHE_QUERY_ATOMIC_MAX_LIFETIME", "FOLIAGE_TRANSMISSION"],
+        ),
+        ("realtime::world_cache_compact", &["WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER"]),
+        ("realtime::world_cache_compact", &[]),
+        ("realtime::world_cache_priority", &["WORLD_CACHE_PRIORITY_ATOMIC_BUFFER"]),
+        ("realtime::restir_di", &[]),
+        ("realtime::restir_gi", &["WORLD_CACHE_FIRST_BOUNCE_LIGHT_LEAK_PREVENTION"]),
+        ("realtime::specular_gi", &[]),
+        ("realtime::primary_glass", &[]),
+    ];
+    for (warm, extra) in [
+        (true, &[][..]),
+        (true, &["CACHE_MISS_COARSER"]),
+        (false, &["CACHE_MISS_COARSER"]),
+        (true, &["CACHE_MISS_COARSER", "CACHE_MISS_CONTINUE"]),
+        (false, &["CACHE_MISS_COARSER", "CACHE_MISS_CONTINUE"]),
+        (true, &["CACHE_MISS_COARSER", "VISUALIZE_CACHE_AGE"]),
+        (true, &["CACHE_MISS_COARSER", "CACHE_MISS_CONTINUE", "VISUALIZE_CACHE_AGE"]),
+        (true, &["CACHE_MISS_COARSER", "RAY_MATERIAL_FOOTPRINTS", "REGIONAL_HISTORY", "DLSS_RR_GUIDE_BUFFERS", "FOLIAGE_TRANSMISSION"]),
+    ] {
+        for values in [tunables(2, 3, 10), tunables(0, 1, 1), tunables(4, 8, 30), vec![]] {
+            for (consumer, stage) in consumers {
+                let module = format!("bevy_solarik::{consumer}");
+                let mut definitions = base.clone();
+                if warm {
+                    definitions.push("CACHE_WARM_START".into());
+                }
+                definitions.extend(values.iter().cloned());
+                definitions.extend(extra.iter().map(|name| ShaderDefVal::from(*name)));
+                definitions.extend(stage.iter().map(|name| ShaderDefVal::from(*name)));
+                graph.validate(&module, &definitions);
+            }
+        }
+    }
+    // (NRC's GI passes with it)
+    for (consumer, stage) in [
+        ("realtime::restir_gi", &["NRC", "CACHE_MISS_COARSER"][..]),
+        ("realtime::specular_gi", &["NRC", "NRC_SPECULAR", "CACHE_MISS_COARSER"]),
+        ("realtime::nrc_training", &["NRC", "FOLIAGE_TRANSMISSION", "CACHE_MISS_COARSER"]),
+    ] {
+        let module = format!("bevy_solarik::{consumer}");
+        let mut definitions = base.clone();
+        definitions.push("CACHE_WARM_START".into());
+        definitions.extend(tunables(2, 3, 10));
+        definitions.extend(stage.iter().map(|name| ShaderDefVal::from(*name)));
+        graph.validate(&module, &definitions);
+    }
+    // (off, none of its code in the passes; on, in the cache's reads)
+    for (consumer, stage) in consumers {
+        let module = format!("bevy_solarik::{consumer}");
+        let mut definitions = base.clone();
+        definitions.push("CACHE_WARM_START".into());
+        definitions.extend(tunables(2, 3, 10));
+        definitions.extend(stage.iter().map(|name| ShaderDefVal::from(*name)));
+        let source = graph.compile(&module, &definitions).unwrap();
+        assert!(!source.contains("find_world_cache_coarser"), "{consumer} holds the coarser answer with it off");
+        if consumer == "realtime::world_cache_update" || consumer == "realtime::restir_gi" || consumer == "realtime::specular_gi" {
+            definitions.push("CACHE_MISS_COARSER".into());
+            let source = graph.compile(&module, &definitions).unwrap();
+            assert!(source.contains("find_world_cache_coarser"), "{consumer} lacks the coarser answer with it on");
+        }
+    }
+}
+
 /// The DLSS-RR guides' fade by the fog (RR_FOG_GUIDE, opt-in in node.rs by
 /// SOLARIK_RR_FOG_GUIDE=1): the guide pass and the two
 /// primary passes that resolve guides, with and without it, validated; the

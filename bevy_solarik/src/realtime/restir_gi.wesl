@@ -272,12 +272,16 @@ fn initial_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>) {
 // (SOLARIK_SHADER_DEFS=VISUALIZE_CACHE_AGE, with HALO_RT_NO_DLSS=1: the
 // samples in the cache cell this pixel's diffuse bounce read, red at one to
 // green at the full history, blue for a cell made just now; magenta where
-// the bounce's point found no cell; black for a bounce that read no cell,
-// to the sky, an emitter, or none. The later passes leave the view.)
+// the bounce's point found no cell; cyan where CACHE_MISS_COARSER answered a
+// read that would be black from a coarser level's cell; black for a bounce
+// that read no cell, to the sky, an emitter, or none. The later passes leave
+// the view.)
 @if(VISUALIZE_CACHE_AGE) {
     var debug_colour = vec3(0.0);
     if world_cache_debug_samples == -1.0 {
         debug_colour = vec3(1.0, 0.0, 1.0);
+    } else if world_cache_debug_samples == -3.0 {
+        debug_colour = vec3(0.0, 1.0, 1.0);
     } else if world_cache_debug_samples == 0.0 {
         debug_colour = vec3(0.0, 0.0, 1.0);
     } else if world_cache_debug_samples > 0.0 {

@@ -1,5 +1,5 @@
 """view_shares.py <png>...: the share of each colour class in a diagnostic view
-(red, green, blue, magenta, black, other), over the view without the HUD."""
+(red, green, blue, magenta, black, cyan, other), over the view without the HUD."""
 import sys
 import numpy as np
 from PIL import Image
@@ -15,6 +15,7 @@ for path in sys.argv[1:]:
         'green': (g > hi) & (r < lo) & (b < lo),
         'blue': (b > hi) & (r < lo) & (g < lo),
         'black': (r < lo) & (g < lo) & (b < lo),
+        'cyan': (g > hi) & (b > hi) & (r < lo),
     }
     named = np.zeros(r.shape, dtype=bool)
     parts = []

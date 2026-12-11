@@ -192,6 +192,20 @@ Why reads miss (`VISUALIZE_CACHE_AGE` shares, `HALO_RT_CACHE_LOG`, camera still)
 
 So misses are rare in the steady state, and the continuation's cost is not their number (2% of pixels' extra rays would be about 0.1 ms): most likely scattered misses make most waves take the branch (not isolated). At the canyon the table is 60% full and a lookup gives up after 3 steps: 1.5% of reads return black for good. And cells die 10 frames after their last read, so thousands are born again every frame under a still camera, 19 to 42% of the 40,000 updates.
 
+Three switches against those misses, all off or at the old value by default (`world_cache_query.wesl`): `SOLARIK_CACHE_SEARCH_STEPS` (3, the probe steps), `SOLARIK_CACHE_CELL_LIFETIME` (10, frames a cell outlives its last read), `SOLARIK_CACHE_MISS_COARSER=1` (a read that would be black takes a coarser level's cell at the same place, read-only, `SOLARIK_CACHE_MISS_COARSER_LEVELS` 2 levels up; cyan in `VISUALIZE_CACHE_AGE`). Camera still:
+
+| | canyon: no slot | canyon: fallback read | canyon: live cells | canyon: born a frame | corridor: live cells | corridor: born a frame |
+|---|---|---|---|---|---|---|
+| base | 1.5% | | 629k | 16.7k | 122k | 7.6k |
+| 8 steps | 0.3% | | 691k | 21.7k | 122k | 7.6k |
+| 16 steps | 0.1% | | 713k | 24.1k | 122k | 7.7k |
+| coarser | 0.6% | 1.1% | 629k | 16.7k | 122k | 7.7k |
+| coarser, 8 steps | 0.2% | 0.4% | 691k | 21.7k | 123k | 7.7k |
+| lifetime 20 | 1.7% | | 713k | 6.9k | 168k | 5.5k |
+| lifetime 40 | 2.1% | | 782k | 2.9k | 230k | 5.3k |
+
+Each does what it was built for, and none shows in the picture: the boil table's steadiness and noise columns at b40's shaft, c20's hall, a10's corridor and b40's canyon are the same to the last digit or one off for 8 steps, coarser, lifetime 20 and lifetime 20 with either, for 0.0 to 0.15 ms more. After a cold cache the coarser fallback brings c20's hall back at 0.49 of its level, not 0.46 (the corridor the same 0.84). So the misses and the churn are real but ReSTIR GI's reuse hides them, and the defaults stay. (Lifetime 40's corridor view came out with no green and an oldest age of 239, not explained.)
+
 ## Probe script
 
 `scripts/nrc/probe.py` downloads nothing: the four DLLs from `NVIDIA-RTX/NRC` (LFS, `Bin/x64`) go in `scripts/nrc/bin/` (ignored by git; they are there now) and `python scripts/nrc/probe.py` prints the extension and feature lists, `ComputeIdealTrainingDimensions`, `GetBuffersAllocationInfo` per buffer, and the `Initialize` status on the installed driver. `Initialize` needs all four DLLs, not just the library and `cudart`.

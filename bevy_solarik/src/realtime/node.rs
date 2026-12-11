@@ -1414,6 +1414,17 @@ pub fn init_solari_lighting_pipelines(
             // tuning.wesl)
             ("CACHE_MISS_SAMPLES", "SOLARIK_CACHE_MISS_SAMPLES", 1u32),
             ("CACHE_MISS_SITES", "SOLARIK_CACHE_MISS_SITES", 7u32),
+            // (SOLARIK_CACHE_MISS_COARSER's: how many levels of detail
+            // coarser a read that would be black looks for a cell with a
+            // sample, 0 none; tuning.wesl)
+            ("CACHE_MISS_COARSER_LEVELS", "SOLARIK_CACHE_MISS_COARSER_LEVELS", 2u32),
+            // (the world cache's probe steps after a hash collision and the
+            // frames a cell lives unread, each held to at least 1 in the
+            // shader; 3 and 10 as the constants were: at b40's canyon, the
+            // table 60% full, 1.5% of ReSTIR GI's reads ran out of steps and
+            // read black; world_cache_query.wesl)
+            ("CACHE_SEARCH_STEPS", "SOLARIK_CACHE_SEARCH_STEPS", 3u32),
+            ("CACHE_CELL_LIFETIME", "SOLARIK_CACHE_CELL_LIFETIME", 10u32),
         ] {
             let value = std::env::var(env).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
             if name == "LIT_FOG_REACH" && value == 0 {
@@ -1505,6 +1516,15 @@ pub fn init_solari_lighting_pipelines(
         // sites SOLARIK_CACHE_MISS_SITES names.
         if std::env::var("SOLARIK_CACHE_MISS_CONTINUE").is_ok_and(|v| v == "1") {
             shader_defs.push("CACHE_MISS_CONTINUE".into());
+        }
+        // A cache read that would be black (no slot found, a cell just made
+        // with no warm start, a cell with no sample yet) answers from the
+        // same point's cell up to SOLARIK_CACHE_MISS_COARSER_LEVELS levels of
+        // detail coarser, read only (SOLARIK_CACHE_MISS_COARSER=1, opt-in;
+        // world_cache_query.wesl's find_world_cache_coarser; cyan in
+        // VISUALIZE_CACHE_AGE).
+        if std::env::var("SOLARIK_CACHE_MISS_COARSER").is_ok_and(|v| v == "1") {
+            shader_defs.push("CACHE_MISS_COARSER".into());
         }
         // A failed cell lookup probes the six keys one normal component off
         // (on by default; SOLARIK_CELL_LOOKUP_NEIGHBOURS=0 as before).

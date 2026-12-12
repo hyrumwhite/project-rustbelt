@@ -59,6 +59,17 @@ To find anything still left to the game's picture, run with `HALO_RT_OVERLAY_DEB
   - the sky present right after the first cut of a10's opening (since 25 November; `HALO_RT_SOLID_CAMERA_FOG=0` the old); look for: a far view fogged wrongly in another level's cutscene
   - NRC as a row of F10's panel with its state in words (since 26 November, off by default; it starts after the loading screen)
   - a30's tall tree by the first clearing stands on the slope (since 29 November; `HALO_RT_PLACEMENT_FIXES=0` the old)
+  - the game stepped by the frame's time (the default since 10 December; `HALO_DELTA_TIME=0` the old 30 Hz path): look for: anything that jumps or stutters once a tick (a rider, a turret, a door, a dropped weapon, a reload), a script or a conversation that stalls, anything faster or slower than before
+  - smoother frames (since 9 and 10 December): no hitch after an F9 capture (`HALO_RT_CAPTURE_SYNC=1` the old), the Warthog steady when its tyres change at throttle on and off (`HALO_RT_REMADE_HANDOVER=0` the old)
+  - no thin white lines through walls on c10 and c40 (since 8 and 9 December; `HALO_RT_STRUCTURE_DEPTH_BIAS_CLAMP=0` the old); look for: a transparent surface or a decal flickering against the wall it lies on
+  - no circle of different shading on a wall you stand close to (since 7 December; `HALO_RT_NEAR_RAYS_BY_SURFACE=0` the old)
+  - decals fade into the fog (since 8 December; `HALO_RT_DECAL_FOG=0` the old)
+  - lights (since 5 to 9 December): a50's gravity lift lit inside its column (`HALO_RT_GRAV_LIFT_INSIDE=0` the old), d20's ship interior dimmer (`HALO_RT_LAMPS=d20:1` the old), landing beacons casting a pulsing light (`HALO_RT_STATIC_LIGHT_FUNCTIONS=0` the old), the small Covenant doors' light at half (`HALO_RT_COVENANT_DOOR_LIGHT=1` the old)
+  - Jackal shields and the glows of plasma bolts and grenades in mirrors and the visor (since 8 and 9 December; `HALO_RT_REFLECTED_SHIELDS=0`, `HALO_RT_REFLECTED_PROJECTILES=0` the old)
+  - gold Elites in polished gold, blue and red Elites richer in colour (since 8 and 9 December; `HALO_RT_GOLD_ELITE_MIRROR=0`, `HALO_RT_ELITE_COLOR_BOOST=0` the old)
+  - no bright lines along the wall tops in d40's tubes (since 10 December; `SOLARIK_SHADER_DEFS=SURFACE_RAY_ALONG_NORMAL` the old); look for: such lines on other levels, a30's bushes darker from their lit back
+  - no sky through a model's seam in a place without a sky, d40's blast door (since 10 December; `HALO_RT_SKYLESS_DOME=1` the old); look for: a black sky from an interior that looks out through an opening
+  - Spark's panels cast his light (since 10 December; `HALO_RT_SPARK_PANELS=0` the old sphere light); look for: boiling around him in flight, his eye too bright, c40's control room
   - a glow that trails a moving light or hangs after a light goes out (it should not: the history is clamped to each frame's light)
   - a soft mottle while firing in thick fog (known: a muzzle flash is one frame's light)
   - glows that look too strong right in front of glowing surfaces

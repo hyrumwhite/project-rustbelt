@@ -454,13 +454,35 @@ fn surface_ray_origin(position: vec3<f32>, normal: vec3<f32>, camera_position: v
 // too; a cosine threshold on the normal's lean still left 2200).
 // (SOLARIK_SHADER_DEFS=SURFACE_RAY_AWAY_KEPT the old: the offset along the
 // normal whichever way it faces)
+// Where it faces the camera the origin is on the camera's ray too, by the
+// offset and the pull together, divided by how squarely the normal faces
+// the camera (at least a third: up to three times as far at a glancing
+// look, where the ray leaves the surface slowly): d40's Jefferies tubes had
+// a pale line one pixel wide along the top of each wall, under the 15 cm
+// ceiling strip that roofs it (10 December 2026). Their normal map leans
+// the wall's normal up by about half, so the offset along it lifted the
+// origin faster than the pull, drawn back along a camera ray climbing
+// gently to the seam, lowered it; at the pixels within about 0.1 mm of the
+// strip the origin ended a tenth of a millimetre above the strip, the sun
+// overhead (the level viewer draws no rock above it) reached the wall top,
+// and the upscaler joined those single pixels into a line. Every point of
+// the camera's ray short of the pixel is in front of every surface.
+// (SOLARIK_SHADER_DEFS=SURFACE_RAY_ALONG_NORMAL the old: the offset along
+// the normal, then the pull)
 fn pull_toward_camera(origin: vec3<f32>, position: vec3<f32>, normal: vec3<f32>, camera_position: vec3<f32>, keep_side: bool) -> vec3<f32> {
     let to_camera = camera_position - position;
     let camera_distance = length(to_camera);
     if !(camera_distance > 0.0) { return origin; }
     let offset_distance = length(origin - position);
-    if dot(normal, to_camera) > 0.0 {
+    let facing = dot(normal, to_camera) / camera_distance;
+    if facing > 0.0 {
+@if(SURFACE_RAY_ALONG_NORMAL) {
         return origin + to_camera * (min(SURFACE_RAY_PULL * offset_distance, 0.5 * camera_distance) / camera_distance);
+}
+@if((!(SURFACE_RAY_ALONG_NORMAL))) {
+        let along = (1.0 + SURFACE_RAY_PULL) * offset_distance / max(facing, 1.0 / (1.0 + SURFACE_RAY_PULL));
+        return position + to_camera * (min(along, 0.5 * camera_distance) / camera_distance);
+}
     }
 @if((!(SURFACE_RAY_AWAY_KEPT))) {
     if !keep_side {

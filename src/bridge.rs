@@ -686,6 +686,9 @@ fn sync_objects(
     };
     game_fog.take(&builder.stats.map_name, snapshot.frame_index, snapshot.fog, camera_in_solid);
     let fogged_out = game_fog.fog.as_ref().is_some_and(|fog| fog.atmospheric_maximum_density >= 1.0 && fog.atmospheric_maximum_distance > 0.0);
+    if camera_sky.skyless != skyless {
+        camera_sky.skyless = skyless;
+    }
     if camera_sky.none != (skyless || fogged_out) {
         camera_sky.none = skyless || fogged_out;
     }
@@ -1318,6 +1321,9 @@ pub struct CameraSky {
     /// nothing opaque beyond, had been painted over with the fog's colour,
     /// the stand-in skybox under it (`HALO_RT_SKY_CLEAR_OVER=1` the old)
     pub clear: bool,
+    /// the camera's cluster names no sky alone (not the opaque fog):
+    /// the game draws no sky model (`crate::hide_skyless_dome`)
+    pub skyless: bool,
 }
 
 /// The atmospheric fog the viewer takes for a frame (`sync_objects`; read by

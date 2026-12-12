@@ -295,7 +295,9 @@ const LIGHT_DIMMING: [(&str, f32); 19] = [
     // from the console, whose top was 96% clipped at 0.15, 43% at half and
     // 29% at this. His own shell, a white ball since the light's sphere
     // lights what is inside it (14 November), is `HOLLOW_LIGHTS`' matter:
-    // no share of his light shows his insides)
+    // no share of his light shows his insides. Since 11 December 2026 his
+    // panels cast it, this light left out: crate::level::PANEL_LIGHTS,
+    // `HALO_RT_SPARK_PANELS=0` this light again)
     ("characters\\monitor\\monitor dynamic", 0.06),
     // (the grenades' glow in flight, reaching 10, the frag's 50% less and
     // the plasma's 20% less by play feedback of 15 November 2026, and their
@@ -676,8 +678,13 @@ fn light_tag(name: Option<&str>) -> LightTag {
         // (a Covenant door's light at the doors' share over the table's,
         // COVENANT_DOOR_LIGHTS; `HALO_RT_LIGHT_DIM`'s, a run's whole share,
         // in place of both)
+        // (and one whose model's panels cast its light, left out:
+        // crate::level::PANEL_LIGHTS, unless HALO_RT_LIGHT_DIM names it)
         dimming: name.map_or(1.0, |name| {
             light_dim(name).unwrap_or_else(|| {
+                if crate::level::replaced_by_panels(name) {
+                    return 0.0;
+                }
                 let tabled = LIGHT_DIMMING.iter().find(|(dimmed, _)| dimmed_by(name, dimmed)).map_or(1.0, |&(_, dimming)| dimming);
                 let door = COVENANT_DOOR_LIGHTS.iter().any(|door| name.eq_ignore_ascii_case(door));
                 if door { tabled * covenant_door_light() } else { tabled }

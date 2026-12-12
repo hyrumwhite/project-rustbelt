@@ -1132,6 +1132,195 @@ fn emitter_look(shader: &str) -> Option<(f32, Option<[f32; 3]>)> {
     EMITTER_LOOKS.iter().find(|(name, ..)| shader.eq_ignore_ascii_case(name)).map(|&(_, gain, tint)| (gain, tint))
 }
 
+/// A model whose glowing panels cast the light a game light tag gave it (see
+/// [`PANEL_LIGHTS`]).
+pub(crate) struct PanelLightRow {
+    /// The model shader whose self-illuminated texels cast the light.
+    shader: &'static str,
+    /// The game's light tag it replaces, left out while the panels cast.
+    pub light: &'static str,
+    /// The light's luminous power to match (lumens, before the emissive
+    /// scale): the replaced light's as it was cast, by luminance.
+    lumens: f32,
+    /// The replaced light's colour, the cast light's hue (unless
+    /// `HALO_RT_SPARK_PANELS_TINT=panels`).
+    tag_color: [f32; 3],
+}
+
+/// Models whose light comes from their glowing panels: 343 Guilty Spark,
+/// at the user's request of 10 December 2026 ("would it be possible to make
+/// the blue panels on his sides be emitters for a more 'accurate' look?").
+/// His light was the game's dynamic light `characters\monitor\monitor
+/// dynamic`, a sphere at his centre (dimmed to 0.06 and hollow, see
+/// `crate::lights`' `LIGHT_DIMMING` and `HOLLOW_LIGHTS`). Now a light-only
+/// copy of his model's lit triangles (since 11 December 2026; those whose
+/// self-illumination reaches [`EMITTER_DARK`] of its peak; of rigid parts
+/// alone, a bending part's left out; and of those, the ones facing out from
+/// his model's middle alone: lit, the eye ring's inner faces blew his core
+/// out, 52% of the eye clipped in the tag's hue against 5% with the old
+/// light, 19% without them; his eye, the ball in his middle, holds most of
+/// his lit texels' light, see `HALO_RT_SPARK_PANELS_NO_CORE`) casts it, met
+/// by no ray, so his shell looks as before and pulses as before; the cast
+/// light is steady, in the old light's hue (0.122, 0.024, 1.0; the user's
+/// "blue panels": the shader's upper colour, his cyan, turned the room teal
+/// and the console's red keys green), its power matched by luminance to the
+/// old light's (4083, 790, 33588 lm at 0.06: 3858 lm) over the triangles
+/// kept, and not at the level's lamps' share, as the game's lights (see
+/// [`GameLightEmitter`]); the old light is left out unless
+/// `HALO_RT_LIGHT_DIM` names it.
+/// `HALO_RT_SPARK_PANELS=0` the old (the sphere light, no copy);
+/// `HALO_RT_SPARK_PANELS=<gain>` the gain over self-illumination's radiance
+/// in place of the matched one (`HALO_RT_GLOW_LOG=1` logs the matched
+/// gain and the triangles kept); `HALO_RT_SPARK_PANELS_TINT=panels` casts
+/// the panels' own colour (his cyan, the first cut of 11 December) in place
+/// of the old light's hue; `HALO_RT_SPARK_PANELS_INNER=1` keeps the inward
+/// facing lit triangles too (the first cut). Each read once.
+pub(crate) const PANEL_LIGHTS: [PanelLightRow; 1] = [PanelLightRow {
+    shader: "characters\\monitor\\shaders\\monitor",
+    light: "characters\\monitor\\monitor dynamic",
+    lumens: 3858.0,
+    tag_color: [0.122, 0.024, 1.0],
+}];
+
+/// `HALO_RT_SPARK_PANELS`: None off (`0`), else the gain given in place of
+/// the matched one (`Some(None)` the matched). Read once.
+fn spark_panels_setting() -> Option<Option<f32>> {
+    static SETTING: std::sync::OnceLock<Option<Option<f32>>> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| match std::env::var("HALO_RT_SPARK_PANELS") {
+        Err(_) => Some(None),
+        Ok(text) => match text.trim().parse::<f32>() {
+            Ok(gain) if gain == 0.0 => None,
+            Ok(gain) if gain.is_finite() && gain > 0.0 => Some(Some(gain)),
+            _ if text.trim().is_empty() => Some(None),
+            _ => {
+                warn!("HALO_RT_SPARK_PANELS: {text:?} is not 0 or a gain; the matched gain");
+                Some(None)
+            }
+        },
+    })
+}
+
+/// Whether the light tag `name` is one a model's panels cast in its place
+/// ([`PANEL_LIGHTS`], with `HALO_RT_SPARK_PANELS` not 0).
+pub(crate) fn replaced_by_panels(name: &str) -> bool {
+    spark_panels_setting().is_some() && PANEL_LIGHTS.iter().any(|row| name.eq_ignore_ascii_case(row.light))
+}
+
+/// Whether the panels cast their light tag's hue (the default), not their
+/// own (`HALO_RT_SPARK_PANELS_TINT=panels`). Read once.
+fn spark_panels_tag_tint() -> bool {
+    static TAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TAG.get_or_init(|| !std::env::var("HALO_RT_SPARK_PANELS_TINT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("panels")))
+}
+
+/// `HALO_RT_SPARK_PANELS_INNER=1`: a panel light keeps its inward facing
+/// lit triangles too (see [`PANEL_LIGHTS`]). Read once.
+fn spark_panels_inner() -> bool {
+    static INNER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INNER.get_or_init(|| std::env::var("HALO_RT_SPARK_PANELS_INNER").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The share of a panel light's model's reach (its bounds' half size from
+/// its middle) within which its lit triangles are its core, not its panels
+/// (see [`PANEL_LIGHTS`]): Guilty Spark's eye, a ball half his size in the
+/// middle of his shell, holds four fifths of his lit texels' light.
+const PANEL_CORE_SHARE: f32 = 0.75;
+
+/// `HALO_RT_SPARK_PANELS_NO_CORE=1`: a panel light leaves out its core's
+/// lit triangles too ([`PANEL_CORE_SHARE`]), the shell's panels alone
+/// casting. Tried for the eye's glare on 11 December 2026 and not the
+/// default: at d40's console his eye was no longer clipped (0% of it, 5%
+/// with the old light), but his 30 panel triangles left, at twelve times
+/// the gain, lit the console face 95% clipped and the room round it dark.
+/// Read once.
+fn spark_panels_no_core() -> bool {
+    static NO_CORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_CORE.get_or_init(|| std::env::var("HALO_RT_SPARK_PANELS_NO_CORE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether a triangle's centre is within [`PANEL_CORE_SHARE`] of `reach`
+/// from `middle`.
+fn within_core(corners: [Vec3; 3], middle: Vec3, reach: f32) -> bool {
+    ((corners[0] + corners[1] + corners[2]) / 3.0).distance(middle) < PANEL_CORE_SHARE * reach
+}
+
+/// Whether a triangle faces in toward `middle` (its corners' normals
+/// summed, against the way from `middle` to its centre).
+fn faces_inward(corners: [Vec3; 3], normals: [Vec3; 3], middle: Vec3) -> bool {
+    let centre = (corners[0] + corners[1] + corners[2]) / 3.0;
+    (normals[0] + normals[1] + normals[2]).dot(centre - middle) < 0.0
+}
+
+/// Linear luminance.
+fn luminance_of(color: Vec3) -> f32 {
+    color.dot(Vec3::new(0.2126, 0.7152, 0.0722))
+}
+
+/// A panel light's radiance (the copy's emissive before the emissive
+/// scale, times its texture): `lumens` of luminous power from a surface
+/// whose texture under it sums to `energy` (square metres times linear
+/// colour; a one-sided Lambertian emitter's power is pi times its radiance
+/// times its area), in `color`'s hue or, with `tag` given, in that hue over
+/// the whole (each channel its own); with `gain` given, that gain over
+/// self-illumination's radiance in `color` instead, the tag's hue scaled
+/// alike. With the matched gain. None where nothing shows.
+fn panel_radiance(lumens: f32, energy: Vec3, color: Vec3, tag: Option<Vec3>, gain: Option<f32>) -> Option<(Vec3, f32)> {
+    let own = luminance_of(color * energy);
+    if !(own > 0.0) || !(lumens > 0.0) {
+        return None;
+    }
+    let matched = lumens / (std::f32::consts::PI * SELF_ILLUMINATION_RADIANCE * own);
+    let share = gain.map_or(1.0, |gain| gain / matched);
+    let radiance = match tag {
+        None => color * SELF_ILLUMINATION_RADIANCE * matched,
+        Some(hue) => {
+            let per = |h: f32, e: f32| if e > 0.0 { h / e } else { 0.0 };
+            let shape = Vec3::new(per(hue.x, energy.x), per(hue.y, energy.y), per(hue.z, energy.z));
+            let made = luminance_of(shape * energy);
+            if !(made > 0.0) {
+                return None;
+            }
+            shape * (lumens / (std::f32::consts::PI * made))
+        }
+    };
+    Some((radiance * share, matched))
+}
+
+/// A light-only copy of a model's lit triangles (see [`PANEL_LIGHTS`]).
+pub(crate) struct PanelLight {
+    node: usize,
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+    radiance: Vec3,
+}
+
+/// A panel light's shader: its row in [`PANEL_LIGHTS`], its baked
+/// self-illumination (the camera's emissive texture) and that bake's texels,
+/// and the colour its light takes (the shader's upper colour).
+struct PanelCard {
+    row: usize,
+    bake: crate::textures::Bake,
+    grids: [LuminanceGrid; 3],
+    color: Vec3,
+}
+
+/// A model shader's panel light card, for one listed in [`PANEL_LIGHTS`]
+/// with a model self-illumination.
+fn panel_card(cache: &CacheFile, datum: u32, permutation: u16) -> Option<PanelCard> {
+    let info = shader::shader_info(cache, TagRef { group: 0, datum: Some(datum) }).ok().flatten()?;
+    let row = PANEL_LIGHTS.iter().position(|row| info.name.eq_ignore_ascii_case(row.shader))?;
+    let Some(shader::SelfIllumination::Model { multipurpose_map, color_upper, .. }) = info.self_illumination else { return None };
+    let bake = crate::textures::Bake::ModelSelfIllumination { base: info.base_map.and_then(|b| b.datum), multipurpose: multipurpose_map.datum? };
+    let grids = crate::textures::baked_color_grids(cache, bake, permutation)?;
+    Some(PanelCard { row, bake, grids, color: Vec3::from(color_upper) })
+}
+
+/// An emitter standing in for a game light (see [`PANEL_LIGHTS`]): its
+/// emissive at the lighting's emissive scale alone, as the game's lights,
+/// not at the level's lamps' share (`apply_lighting`).
+#[derive(Component)]
+pub struct GameLightEmitter;
+
 /// What a loaded level contains, for the overlay.
 #[derive(Resource, Default, Clone)]
 pub struct LevelStats {
@@ -1249,6 +1438,9 @@ pub struct AnimatedModel {
     inverse_bindposes: Handle<SkinnedMeshInverseBindposes>,
     /// Per node, its default inverse matrix (Halo space).
     pub default_inverses: Vec<Affine3A>,
+    /// Light-only copies of its lit triangles casting its light (see
+    /// [`PANEL_LIGHTS`]).
+    panel_lights: Vec<PanelLight>,
 }
 
 struct ModelPiece {
@@ -3141,6 +3333,14 @@ impl LevelBuilder {
         let mut pieces = Vec::new();
         let mut traced_skins = Vec::new();
         let mut skinned = Vec::new();
+        // (its panels' light, by shader: see PANEL_LIGHTS)
+        let mut panel_cards: HashMap<u32, Option<Arc<PanelCard>>> = HashMap::default();
+        let mut panel_meshes: Vec<(u32, usize, Handle<Mesh>)> = Vec::new();
+        // (by shader: its kept triangles' energy, kept and looked-at
+        // triangles, and those of bending parts left out)
+        let mut panel_tally: HashMap<u32, (Vec3, usize, usize, usize)> = HashMap::default();
+        // (and the lit ones left out facing inward)
+        let mut panel_inward: HashMap<u32, usize> = HashMap::default();
         for geometry in model.geometries_for(permutations, model.finest_played_detail()) {
             for part in model.geometry(geometry)? {
                 if part.indices.is_empty() {
@@ -3277,6 +3477,64 @@ impl LevelBuilder {
                     position: std::array::from_fn(|i| v.position[i] - v.normal[i] * depth),
                     ..v
                 };
+                // (a panel light's lit triangles, a light-only copy by
+                // node: see PANEL_LIGHTS; a bending part's left out)
+                let panel_card = match (shader_ref.datum, &surface) {
+                    (Some(datum), Surface::Solid(_)) if spark_panels_setting().is_some() => {
+                        let permutation = self.permutation;
+                        panel_cards.entry(datum).or_insert_with(|| panel_card(&cache, datum, permutation).map(Arc::new)).clone()
+                    }
+                    _ => None,
+                };
+                if let (Some(card), Some(datum)) = (&panel_card, shader_ref.datum) {
+                    let tally = panel_tally.entry(datum).or_insert((Vec3::ZERO, 0, 0, 0));
+                    if !rigid {
+                        tally.3 += part.indices.len() / 3;
+                    }
+                    let [w, h] = [card.grids[0].width as f32, card.grids[0].height as f32];
+                    let peak = card.grids.iter().map(|g| g.peak).fold(0.0f32, f32::max);
+                    // (the part's middle, its bounds' centre, for the
+                    // inward facing triangles left out: see PANEL_LIGHTS)
+                    let (lo, hi) = part.vertices.iter().fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), v| {
+                        (lo.min(Vec3::from(v.position)), hi.max(Vec3::from(v.position)))
+                    });
+                    let middle = (lo + hi) / 2.0;
+                    let reach = ((hi - lo) / 2.0).max_element();
+                    for (&node, indices) in &by_node {
+                        let mut kept = Vec::new();
+                        for t in indices.chunks_exact(3) {
+                            let (Some(a), Some(b), Some(c)) =
+                                (part.vertices.get(t[0] as usize), part.vertices.get(t[1] as usize), part.vertices.get(t[2] as usize))
+                            else {
+                                continue;
+                            };
+                            let corners = [a, b, c];
+                            tally.2 += 1;
+                            let texels = corners.map(|v| Vec2::new(v.texcoord[0] * shader.uv_scale[0] * w, v.texcoord[1] * shader.uv_scale[1] * h));
+                            let under = card.grids.each_ref().map(|grid| card_under(grid, texels));
+                            let most = under.iter().map(|&(_, most)| most).fold(0.0f32, f32::max);
+                            if !(peak > 0.0 && most >= EMITTER_DARK * peak) {
+                                continue;
+                            }
+                            if !spark_panels_inner()
+                                && (faces_inward(corners.map(|v| Vec3::from(v.position)), corners.map(|v| Vec3::from(v.normal)), middle)
+                                    || (spark_panels_no_core() && within_core(corners.map(|v| Vec3::from(v.position)), middle, reach)))
+                            {
+                                *panel_inward.entry(datum).or_insert(0) += 1;
+                                continue;
+                            }
+                            let [p, q, r] = corners.map(|v| Vec3::from(v.position) * METERS_PER_WORLD_UNIT);
+                            let area = (q - p).cross(r - p).length() / 2.0;
+                            tally.0 += area * Vec3::new(under[0].0, under[1].0, under[2].0);
+                            tally.1 += 1;
+                            kept.extend_from_slice(t);
+                        }
+                        if !kept.is_empty() {
+                            let mesh = assets.meshes.add(build_model_mesh(source(), &kept, shader.uv_scale));
+                            panel_meshes.push((datum, node, mesh));
+                        }
+                    }
+                }
                 for (node, indices) in by_node {
                     let built = build_model_mesh(source().map(inset), &indices, shader.uv_scale);
                     // (a crystal's, for its shadow: see ShadowPane)
@@ -3338,7 +3596,38 @@ impl LevelBuilder {
         let default_inverses: Vec<Affine3A> = model.nodes.iter().map(|n| halo_affine(&n.default_inverse)).collect();
         let inverse_bindposes =
             assets.inverse_bindposes.add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY; default_inverses.len().max(1)]));
-        Ok(AnimatedModel { name: model.name, pieces, traced_skins, skinned, inverse_bindposes, default_inverses })
+        // (its panels' light, each shader's power matched over all of its
+        // kept triangles: see PANEL_LIGHTS)
+        let mut panel_lights = Vec::new();
+        for (datum, &(energy, kept, looked, bending)) in &panel_tally {
+            let Some(Some(card)) = panel_cards.get(datum) else { continue };
+            let row = &PANEL_LIGHTS[card.row];
+            let tag = spark_panels_tag_tint().then(|| Vec3::from(row.tag_color));
+            let made = panel_radiance(row.lumens, energy, card.color, tag, spark_panels_setting().flatten());
+            if std::env::var_os("HALO_RT_GLOW_LOG").is_some() {
+                info!(
+                    "panel light {} ({}): {kept} of {looked} triangles kept, {} lit facing inward (or in the core) left out, {bending} of bending parts left out, energy {energy:.5?} m², matched gain {:?}, radiance {:?}{}",
+                    row.shader,
+                    model.name,
+                    panel_inward.get(datum).copied().unwrap_or(0),
+                    made.map(|(_, matched)| matched),
+                    made.map(|(radiance, _)| radiance),
+                    if tag.is_some() { ", the tag's hue" } else { "" },
+                );
+            }
+            let Some((radiance, _)) = made else { continue };
+            let emissive_texture = self.textures.baked(&cache, card.bake, self.permutation, assets.images);
+            let material = assets.materials.add(StandardMaterial {
+                base_color: Color::BLACK,
+                perceptual_roughness: 1.0,
+                emissive_texture,
+                ..default()
+            });
+            for (_, node, mesh) in panel_meshes.iter().filter(|(of, ..)| of == datum) {
+                panel_lights.push(PanelLight { node: *node, mesh: mesh.clone(), material: material.clone(), radiance });
+            }
+        }
+        Ok(AnimatedModel { name: model.name, pieces, traced_skins, skinned, inverse_bindposes, default_inverses, panel_lights })
     }
 }
 
@@ -3579,6 +3868,24 @@ impl LevelBuilder {
             // (a crystal's shadow: see ShadowPane)
             if let Some(source) = piece.pane.as_ref().filter(|_| !self.first_person) {
                 self.spawn_shadow_pane(commands, root, nodes[piece.node], &model.name, source, assets);
+            }
+        }
+        // its panels casting its light, met by no ray (see PANEL_LIGHTS);
+        // its emissive set by apply_lighting, at the emissive scale alone
+        if !self.first_person {
+            for panel in &model.panel_lights {
+                commands.spawn((
+                    Name::new(format!("{} (panel light)", model.name)),
+                    RaytracingMesh3d(panel.mesh.clone()),
+                    TracedMesh(panel.mesh.clone()),
+                    bevy_solarik::scene::RaytracingMask::LIGHT_ONLY,
+                    Visibility::Inherited,
+                    MeshMaterial3d(panel.material.clone()),
+                    EmissiveSurface { radiance: panel.radiance },
+                    GameLightEmitter,
+                    Transform::default(),
+                    ChildOf(nodes[panel.node.min(nodes.len() - 1)]),
+                ));
             }
         }
         // the bending parts, under the model's root node, given a mesh
@@ -6651,6 +6958,43 @@ mod tests {
         assert_eq!(card_light_in(&[], "b40"), (1.0, 1.0));
         // (c20:1, the old)
         assert_eq!(card_light_in(&parse_card_light("c20:1"), "c20"), (1.0, 1.0));
+    }
+
+    #[test]
+    fn panel_radiance_matches_the_lights_luminance() {
+        let pi = std::f32::consts::PI;
+        let energy = Vec3::new(0.01, 0.02, 0.04);
+        let cyan = Vec3::new(0.0, 1.0, 1.0);
+        // (its own hue: the power's luminance the lumens asked)
+        let (radiance, matched) = panel_radiance(3858.0, energy, cyan, None, None).unwrap();
+        assert!((luminance_of(pi * radiance * energy) - 3858.0).abs() < 0.5);
+        assert!((radiance - cyan * SELF_ILLUMINATION_RADIANCE * matched).length() < 1e-2);
+        assert_eq!(radiance.x, 0.0);
+        // (the tag's hue: the same luminance, the power in that hue)
+        let hue = Vec3::new(0.122, 0.024, 1.0);
+        let (tinted, same) = panel_radiance(3858.0, energy, cyan, Some(hue), None).unwrap();
+        assert_eq!(same, matched);
+        let power = pi * tinted * energy;
+        assert!((luminance_of(power) - 3858.0).abs() < 0.5);
+        assert!((power / power.z - hue / hue.z).length() < 1e-4);
+        // (a gain given: that over self-illumination's radiance)
+        let (given, _) = panel_radiance(3858.0, energy, cyan, None, Some(100.0)).unwrap();
+        assert!((given - cyan * SELF_ILLUMINATION_RADIANCE * 100.0).length() < 1e-2);
+        // (nothing lit, nothing cast)
+        assert!(panel_radiance(3858.0, Vec3::ZERO, cyan, None, None).is_none());
+    }
+
+    #[test]
+    fn panel_triangles_facing_in_are_told() {
+        let middle = Vec3::ZERO;
+        let corners = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 1.0)];
+        // (an outer face, its normals away from the middle)
+        assert!(!faces_inward(corners, [Vec3::X; 3], middle));
+        // (a ring's inner face, toward it)
+        assert!(faces_inward(corners, [Vec3::NEG_X; 3], middle));
+        // (by its place: the shell's at the reach, the eye's at half of it)
+        assert!(!within_core(corners, middle, 1.0));
+        assert!(within_core(corners.map(|c| c * 0.5), middle, 1.0));
     }
 
     #[test]

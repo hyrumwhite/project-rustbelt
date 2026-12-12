@@ -78,6 +78,24 @@ impl LuminanceGrid {
     }
 }
 
+/// A bake's texels as three grids of linear colour (red, green, blue; gamma
+/// 2.2, as [`TextureCache::luminance`]), for measuring what an emitter shows
+/// under each of its triangles (`crate::level`'s panel lights). None where
+/// the bake fails.
+pub fn baked_color_grids(cache: &CacheFile, bake: Bake, permutation: u16) -> Option<[LuminanceGrid; 3]> {
+    let (width, height, data, srgb) = bake_rgba(cache, bake, permutation).ok()?;
+    let (width, height) = (width as usize, height as usize);
+    if width == 0 || height == 0 || data.len() < width * height * 4 {
+        return None;
+    }
+    let linear = |c: u8| if srgb { (c as f32 / 255.0).powf(2.2) } else { c as f32 / 255.0 };
+    Some(std::array::from_fn(|channel| {
+        let texels: Vec<f32> = data.chunks_exact(4).take(width * height).map(|t| linear(t[channel])).collect();
+        let peak = texels.iter().copied().fold(0.0f32, f32::max);
+        LuminanceGrid { width, height, texels, peak }
+    }))
+}
+
 /// A bake under way on a worker: the placeholder's handle and the task.
 struct PendingBake {
     handle: Handle<Image>,

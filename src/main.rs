@@ -559,7 +559,7 @@ fn main() -> AppExit {
             .add_plugins((bridge::BridgePlugin, lights::DynamicLightsPlugin))
             .add_plugins(bevy::diagnostic::SystemInformationDiagnosticsPlugin)
             .add_systems(PreUpdate, follow_level)
-            .add_systems(Update, (follow_bsp_sky, follow_active_bsp))
+            .add_systems(Update, ((follow_bsp_sky, hide_skyless_dome).chain(), follow_active_bsp))
             .add_systems(Last, log_heartbeat);
         if args.camera.is_some() {
             app.insert_resource(bridge::FollowGame(false));
@@ -1084,6 +1084,36 @@ fn follow_bsp_sky(
     commands.insert_resource(cubemap);
 }
 
+/// Bridged: the sky model hidden while the game's camera is in a cluster
+/// with no sky ([`bridge::CameraSky::skyless`]), as the game draws none there
+/// (structure_visibility.c: `visible_sky_model` only from the camera
+/// cluster's sky; its picture is the clear). It was drawn on from the BSP
+/// before, and showed through any hole in what is opaque: d40's blast door
+/// (`levels\a10\devices\doors\door blast closed`) has a wedge 6 mm wide
+/// between its halves at one diagonal of their middle seam, hollow behind,
+/// and from BSP 3's corridor, which names no sky, the user saw a short pale
+/// line of the Maw's sky model along it (10 December 2026). Now the skybox,
+/// dark there already (`follow_camera_sky`), is all that is behind: black,
+/// as an interior's windows onto nothing were. Only a hidden or restored
+/// dome is written; the sky's light and the rays' sky are not changed.
+/// `HALO_RT_SKYLESS_DOME=1` keeps the dome drawn there, the old.
+fn hide_skyless_dome(
+    selection: Option<Res<SkySelection>>,
+    camera_sky: Option<Res<bridge::CameraSky>>,
+    mut domes: Query<(&level::SkyIndex, &mut Visibility)>,
+) {
+    static OLD: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("HALO_RT_SKYLESS_DOME").is_ok_and(|v| v.trim() == "1"));
+    let Some(shown) = selection.and_then(|s| s.shown) else { return };
+    let skyless = !*OLD && camera_sky.is_some_and(|sky| sky.skyless);
+    for (index, mut visibility) in &mut domes {
+        let wanted = if index.0 == shown && !skyless { Visibility::Inherited } else { Visibility::Hidden };
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
+    }
+}
+
 fn bsp_overview(cache: &CacheFile, index: usize) -> Option<Transform> {
     let reference = halo_map::bsp::references(cache).ok()?.into_iter().find(|r| r.index == index)?;
     let [x, y, z] = halo_map::bsp::Bsp::load(cache, &reference).ok()?.world_bounds().ok()?;
@@ -1543,7 +1573,7 @@ fn apply_lighting(
     stats: Res<LevelStats>,
     active_bsp: Res<ActiveBsp>,
     level_sky: Res<LevelSky>,
-    surfaces: Query<(Ref<EmissiveSurface>, &MeshMaterial3d<StandardMaterial>)>,
+    surfaces: Query<(Ref<EmissiveSurface>, &MeshMaterial3d<StandardMaterial>, Has<level::GameLightEmitter>)>,
     environment_surfaces: Query<(Ref<EmissiveSurface>, &MeshMaterial3d<HaloEnvironmentMaterial>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut environment_materials: ResMut<Assets<HaloEnvironmentMaterial>>,
@@ -1574,9 +1604,16 @@ fn apply_lighting(
     // (and the surfaces made since: the game's objects, spawned as they
     // appear, whose shaders the level doesn't share kept no emission and lit
     // nothing, c20's holograms)
-    for (surface, material) in &surfaces {
+    // (a game light's stand-in at the emissive scale alone, as the game's
+    // lights: level::GameLightEmitter)
+    for (surface, material, game_light) in &surfaces {
         if (changed || surface.is_added()) && let Some(mut material) = materials.get_mut(&material.0) {
-            material.emissive = emissive(&surface);
+            material.emissive = if game_light {
+                let radiance = surface.radiance * settings.emissive_scale;
+                LinearRgba::rgb(radiance.x, radiance.y, radiance.z)
+            } else {
+                emissive(&surface)
+            };
         }
     }
     for (surface, material) in &environment_surfaces {

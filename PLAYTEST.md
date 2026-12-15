@@ -70,6 +70,10 @@ To find anything still left to the game's picture, run with `HALO_RT_OVERLAY_DEB
   - no bright lines along the wall tops in d40's tubes (since 10 December; `SOLARIK_SHADER_DEFS=SURFACE_RAY_ALONG_NORMAL` the old); look for: such lines on other levels, a30's bushes darker from their lit back
   - no sky through a model's seam in a place without a sky, d40's blast door (since 10 December; `HALO_RT_SKYLESS_DOME=1` the old); look for: a black sky from an interior that looks out through an opening
   - Spark's panels cast his light (since 10 December; `HALO_RT_SPARK_PANELS=0` the old sphere light); look for: boiling around him in flight, his eye too bright, c40's control room
+  - the Autumn's hull with a sheen that moves with the view, and elsewhere glossier walls: a blue cast on Forerunner metal, sharper highlights inside the Autumn on a10 and d40 (since 13 and 14 December; `HALO_RT_SHEEN=0` and `HALO_RT_GLOSS=0` the old); look for: walls that sparkle or boil in motion, a wall tinted too blue, a level whose walls turned glossy that should be matt, a drop in frame rate inside the Autumn
+  - scanlines moving on the bridge's crew stations (since 13 December; `HALO_RT_SEEN_SELF_ILLUMINATION=0`, `HALO_RT_GLOW_RATIO_GAMMA=0` the old); look for: another level's small animated panel too bright, c20's plasma panels
+  - the Autumn's alarm lights dimmer and redder (since 13 December; `HALO_RT_LIGHT_TINT="alert_light=1,1,1"` with `HALO_RT_LIGHT_DIM="alert_light\alert_light=0.7"` the old)
+  - each of the Warthog's four lamps casting its own light (since 13 December; `HALO_RT_HOG_LAMPS=0` the old single spot); known: the upper pair lights the bonnet white
   - a glow that trails a moving light or hangs after a light goes out (it should not: the history is clamped to each frame's light)
   - a soft mottle while firing in thick fog (known: a muzzle flash is one frame's light)
   - glows that look too strong right in front of glowing surfaces

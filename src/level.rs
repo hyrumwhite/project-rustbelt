@@ -1388,6 +1388,9 @@ struct SolidSurface {
     raster: Option<Handle<HaloEnvironmentMaterial>>,
     /// Emitted light (see [`EmissiveSurface`]).
     radiance: Option<Vec3>,
+    /// The camera's emission where it is not `radiance` (its `raster`
+    /// material's alone; see [`seen_self_illumination`]).
+    seen_radiance: Option<Vec3>,
     /// The rays' emission times this, where the camera has its own
     /// material (`raster` or `seen_standard`): light cast, not looks (see
     /// [`EMITTER_LIGHT_GAINS`]).
@@ -1955,6 +1958,15 @@ pub struct LevelBuilder {
     /// The first person's glass for each shader, cut out as an alpha-tested
     /// shader's surface is (see [`LevelBuilder::camouflage_glass_for`]).
     camouflage_cut_outs: HashMap<ShaderUse, Handle<StandardMaterial>>,
+    /// The environment shaders' reflection cube maps, by bitmap, for the
+    /// sheen (see [`sheen`]); None for one that would not decode.
+    sheen_cubes: HashMap<u32, Option<Handle<Image>>>,
+    /// The BSPs' lightmap pages, by (BSP, page), for the sheen's mask (see
+    /// [`sheen_lightmap`]); None for one that would not decode.
+    lightmap_pages: HashMap<(usize, usize), Option<Handle<Image>>>,
+    /// The camera's environment materials with a lightmap page, by (the
+    /// material, BSP, page).
+    lightmapped_rasters: HashMap<(AssetId<HaloEnvironmentMaterial>, usize, usize), Handle<HaloEnvironmentMaterial>>,
     /// Glows reflections alone see, by shader (see [`REFLECTED_GLOWS`]):
     /// their material and radiance, None for a shader that has none.
     reflected_glows: HashMap<ShaderUse, Option<(Handle<StandardMaterial>, Vec3, Option<IlluminationAnimation>)>>,
@@ -2070,6 +2082,9 @@ impl LevelBuilder {
             structure_transparents: HashMap::default(),
             camouflage_glass: [None, None],
             camouflage_cut_outs: HashMap::default(),
+            sheen_cubes: HashMap::default(),
+            lightmap_pages: HashMap::default(),
+            lightmapped_rasters: HashMap::default(),
             reflected_glows: HashMap::default(),
             nearest_layer_panes: Vec::new(),
             reflected_glow_materials: Vec::new(),
@@ -2144,6 +2159,8 @@ impl LevelBuilder {
             self.adopt(commands, level);
             // (its water surfaces, for a skirt: see WATER_SKIRTS)
             let mut seas: Vec<SeaPart> = Vec::new();
+            // (its lightmap pages' bitmap, for the sheen's mask)
+            let lightmap_bitmaps = loaded.lightmap_bitmaps().ok().and_then(|r| r.datum);
             for (material_index, mut material) in loaded.materials()?.into_iter().enumerate() {
                 if material.indices.is_empty() {
                     continue;
@@ -2245,9 +2262,15 @@ impl LevelBuilder {
                     let (vertices, indices) = refined_emitter(sources, indices, card, shader.uv_scale, &mut refine_budget, tally)?;
                     Some(build_mesh(vertices.into_iter(), &indices, shader.uv_scale))
                 };
+                // (the camera's mesh and material with the lightmap, for the
+                // sheen's mask: see sheen_lightmap)
+                let lightmapped = if raster { self.lightmapped_raster(lightmap_bitmaps, reference.index, &material, &surface, shader.uv_scale, assets) } else { None };
                 if chunks.len() > 1 {
                     if raster {
-                        self.spawn_mesh_as(commands, parent, name.clone(), mesh, &surface, MeshUse::Raster(None));
+                        match &lightmapped {
+                            Some((camera_mesh, camera_surface)) => self.spawn_mesh_as(commands, parent, name.clone(), camera_mesh.clone(), camera_surface, MeshUse::Raster(None)),
+                            None => self.spawn_mesh_as(commands, parent, name.clone(), mesh, &surface, MeshUse::Raster(None)),
+                        };
                     }
                     for (cluster, indices) in chunks {
                         let chunk = match refine(&indices, &sources, &mut tally) {
@@ -2270,7 +2293,10 @@ impl LevelBuilder {
                 } else if let Some(refined) = refine(&material.indices, &sources, &mut tally) {
                     // (the camera's card whole, the rays' emitter refined)
                     if raster {
-                        self.spawn_mesh_as(commands, parent, name.clone(), mesh, &surface, MeshUse::Raster(None));
+                        match &lightmapped {
+                            Some((camera_mesh, camera_surface)) => self.spawn_mesh_as(commands, parent, name.clone(), camera_mesh.clone(), camera_surface, MeshUse::Raster(None)),
+                            None => self.spawn_mesh_as(commands, parent, name.clone(), mesh, &surface, MeshUse::Raster(None)),
+                        };
                     }
                     let traced = self.spawn_mesh_as(commands, parent, name.clone(), assets.meshes.add(refined), &surface, MeshUse::Traced);
                     if let (Some(traced), [(cluster, _)]) = (traced, chunks.as_slice()) {
@@ -2287,8 +2313,21 @@ impl LevelBuilder {
                         _ => None,
                     };
                     self.soft_sun_receiver = terrain.is_some();
+                    let terrain_standard = terrain.as_ref().map(|t| t.standard.clone());
                     let surface = terrain.map_or_else(|| surface.clone(), Surface::Solid);
-                    let traced = self.spawn_mesh_as(commands, parent, name.clone(), mesh, &surface, mode);
+                    let traced = match lightmapped {
+                        // (the rays' mesh and the camera's apart, the camera's
+                        // with the lightmap; its terrain copy kept)
+                        Some((camera_mesh, Surface::Solid(mut camera_surface))) => {
+                            if let Some(standard) = terrain_standard {
+                                camera_surface.standard = standard;
+                            }
+                            let traced = self.spawn_mesh_as(commands, parent, name.clone(), mesh, &surface, MeshUse::Traced);
+                            self.spawn_mesh_as(commands, parent, name.clone(), camera_mesh, &Surface::Solid(camera_surface), MeshUse::Raster(None));
+                            traced
+                        }
+                        _ => self.spawn_mesh_as(commands, parent, name.clone(), mesh, &surface, mode),
+                    };
                     self.soft_sun_receiver = false;
                     if let (Some(traced), [(cluster, _)]) = (traced, chunks.as_slice()) {
                         commands.entity(traced).insert(LightPlace { bsp: reference.index, cluster: *cluster });
@@ -2360,6 +2399,7 @@ impl LevelBuilder {
                     standard,
                     raster: None,
                     radiance,
+                    seen_radiance: None,
                     light_gain: 1.0,
                     seen_standard: None,
                     unseen: false,
@@ -3083,6 +3123,61 @@ impl LevelBuilder {
         chunks
     }
 
+    /// A BSP material's camera mesh and surface with its lightmap, where its
+    /// camera material has the sheen and the material a lightmap (see
+    /// [`sheen_lightmap`]): the mesh with the lightmap's coordinates, the
+    /// surface's camera material a copy with the page. None to draw it as
+    /// before.
+    #[allow(clippy::too_many_arguments)]
+    fn lightmapped_raster(
+        &mut self,
+        lightmap_bitmaps: Option<u32>,
+        bsp_index: usize,
+        material: &bsp::Material,
+        surface: &Surface,
+        uv_scale: [f32; 2],
+        assets: &mut LevelAssets,
+    ) -> Option<(Handle<Mesh>, Surface)> {
+        if !sheen_lightmap() {
+            return None;
+        }
+        let Surface::Solid(solid) = surface else { return None };
+        let raster = solid.raster.as_ref()?;
+        let sheen = assets.environment_materials.get(raster)?.extension.params.modes.w & crate::material::ENVIRONMENT_SHEEN != 0;
+        let page = usize::try_from(material.lightmap_bitmap_index).ok()?;
+        if !sheen || material.lightmap_texcoords.len() != material.vertices.len() {
+            return None;
+        }
+        let image = match self.lightmap_pages.get(&(bsp_index, page)) {
+            Some(image) => image.clone(),
+            None => {
+                let image = lightmap_bitmaps.and_then(|datum| lightmap_page_image(&self.cache, datum, page)).map(|image| assets.images.add(image));
+                self.lightmap_pages.insert((bsp_index, page), image.clone());
+                image
+            }
+        }?;
+        let copy = match self.lightmapped_rasters.get(&(raster.id(), bsp_index, page)) {
+            Some(copy) => copy.clone(),
+            None => {
+                let mut copy = assets.environment_materials.get(raster)?.clone();
+                copy.extension.lightmap = image;
+                copy.extension.params.modes.w |= crate::material::SHEEN_LIGHTMAP;
+                let copy = assets.environment_materials.add(copy);
+                self.lightmapped_rasters.insert((raster.id(), bsp_index, page), copy.clone());
+                copy
+            }
+        };
+        let vertices = material.vertices.iter().map(|v| SourceVertex {
+            position: v.position,
+            normal: v.normal,
+            binormal: v.binormal,
+            tangent: v.tangent,
+            texcoord: v.texcoord,
+        });
+        let mesh = build_mesh(vertices, &material.indices, uv_scale).with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, material.lightmap_texcoords.clone());
+        Some((assets.meshes.add(mesh), Surface::Solid(SolidSurface { raster: Some(copy), ..solid.clone() })))
+    }
+
     fn spawn_mesh(
         &mut self,
         commands: &mut Commands,
@@ -3280,7 +3375,7 @@ impl LevelBuilder {
                         Some(material) => drawn.insert(MeshMaterial3d(material.clone())),
                         None => drawn.insert(MeshMaterial3d(surface.seen_standard.clone().unwrap_or_else(|| surface.standard.clone()))),
                     };
-                    if let Some(radiance) = surface.radiance {
+                    if let Some(radiance) = surface.seen_radiance.filter(|_| raster.is_some()).or(surface.radiance) {
                         drawn.insert(EmissiveSurface { radiance });
                     }
                     if let Some((root, base, shader)) = &self.recolour {
@@ -4545,7 +4640,7 @@ impl LevelBuilder {
                 perceptual_roughness: 0.9,
                 ..default()
             });
-            return Some(Surface::Solid(SolidSurface { standard, raster: None, radiance: None, light_gain: 1.0, seen_standard: None, unseen: false, seen_as: None, emitter_map: None }));
+            return Some(Surface::Solid(SolidSurface { standard, raster: None, radiance: None, seen_radiance: None, light_gain: 1.0, seen_standard: None, unseen: false, seen_as: None, emitter_map: None }));
         };
         let base_color_texture = info
             .base_map
@@ -4760,7 +4855,12 @@ impl LevelBuilder {
         if plain_coat(&info.name) && let Some(plain) = assets.plain_coats.as_deref_mut() {
             plain.0.insert(standard.id());
         }
-        Some(Surface::Solid(SolidSurface { standard, raster, radiance, light_gain, seen_standard, unseen, seen_as, emitter_map: emitter_map.map(|(datum, _)| datum) }))
+        // (an animated self-illumination's emitter seen at least as bright as
+        // the game's self-illumination: see seen_self_illumination)
+        let seen_radiance = radiance
+            .filter(|_| emits && raster.is_some() && seen_self_illumination() && animates(info) && faint_emitter(info))
+            .map(|radiance| radiance.max(Vec3::splat(SELF_ILLUMINATION_RADIANCE)));
+        Some(Surface::Solid(SolidSurface { standard, raster, radiance, seen_radiance, light_gain, seen_standard, unseen, seen_as, emitter_map: emitter_map.map(|(datum, _)| datum) }))
     }
 
     /// A `shader_model`'s camera material with its detail map (see
@@ -4819,6 +4919,8 @@ impl LevelBuilder {
                 bump_map: assets.flat_normal.clone(),
                 self_illumination_map: assets.flat_normal.clone(),
                 periodic_tables: crate::material::PERIODIC_TABLES.get().cloned().unwrap_or_default(),
+                sheen_cube: crate::material::neutral_cube(),
+                lightmap: assets.flat_normal.clone(),
             },
         }))
     }
@@ -5404,6 +5506,7 @@ impl LevelBuilder {
         let (secondary, secondary_scale) = layer(environment.secondary_detail);
         let (micro, micro_scale) = layer(environment.micro_detail);
         let bump = self.bump_map(environment, base_size, assets.images);
+        let has_bump = bump.is_some();
         let mut flags = 0;
         if bump.is_some() {
             flags |= crate::material::ENVIRONMENT_HAS_BUMP_MAP;
@@ -5439,10 +5542,67 @@ impl LevelBuilder {
                 params.plasma_band[index] = Vec4::from_slice(samples);
             }
         }
+        if !glow_ratio_old() {
+            flags |= crate::material::ENVIRONMENT_GLOW_GAMMA;
+        }
         if let Some(animation) = info.texture_animation {
             flags |= crate::material::ENVIRONMENT_TEXTURE_ANIMATION;
             params.texture_functions = UVec4::new(animation.functions[0].max(0) as u32, animation.functions[1].max(0) as u32, 0, 0);
             params.texture_animation = Vec4::new(animation.periods[0], animation.periods[1], animation.scales[0], animation.scales[1]);
+        }
+        // the game's reflection pass, as a sheen over the camera's picture
+        // (see sheen)
+        let mut sheen_cube = crate::material::neutral_cube();
+        if let Some(reflection) = info.environment_reflection.filter(|_| !self.matte)
+            && reflection.perpendicular_brightness.max(reflection.parallel_brightness) > 0.0
+            && let Some(gain) = sheen(&info.name)
+            && let Some(datum) = reflection.cube_map.and_then(|c| c.datum)
+            && let Some(cube) = self
+                .sheen_cubes
+                .entry(datum)
+                .or_insert_with(|| crate::material::cube_map_image(&self.cache, datum).map(|image| assets.images.add(image)))
+                .clone()
+        {
+            sheen_cube = cube;
+            flags |= crate::material::ENVIRONMENT_SHEEN;
+            // (the game's bumped types draw flat without a bump map, or with
+            // one that is the specular mask)
+            let mask = reflection.bump_map_is_specular_mask && has_bump;
+            if matches!(reflection.kind, 0 | 2) && has_bump && !reflection.bump_map_is_specular_mask {
+                flags |= crate::material::SHEEN_BUMPED | crate::material::SHEEN_FORWARD;
+            } else if !has_bump {
+                flags |= crate::material::SHEEN_FORWARD;
+            }
+            if mask {
+                flags |= crate::material::SHEEN_BUMP_MASK;
+            }
+            let unit = |c: [f32; 3]| Vec3::from(c).clamp(Vec3::ZERO, Vec3::ONE);
+            params.sheen_perpendicular = unit(reflection.perpendicular_color).extend(reflection.perpendicular_brightness.clamp(0.0, 1.0));
+            params.sheen_parallel = unit(reflection.parallel_color).extend(reflection.parallel_brightness.clamp(0.0, 1.0));
+            params.sheen = Vec4::new(sheen_units(), gain, if sheen_linear() { 1.0 } else { 0.0 }, reflection.lightmap_brightness_scale);
+        }
+        // the game's specular mask as a satin, tinted gloss (see gloss)
+        if let Some(reflection) = info.environment_reflection.filter(|_| !self.matte)
+            && let Some((strength, roughness)) = gloss(&info.name)
+        {
+            let weight = gloss_weight(&reflection);
+            if weight > 0.0 {
+                let shape = gloss_shape();
+                flags |= crate::material::ENVIRONMENT_GLOSS;
+                if reflection.bump_map_is_specular_mask && has_bump {
+                    flags |= crate::material::SHEEN_BUMP_MASK;
+                }
+                params.gloss = Vec4::new(strength * weight, roughness, shape[1], shape[2]);
+                params.gloss_tint = gloss_tint(reflection.perpendicular_color).extend(shape[3]);
+                if let Some(threshold) = gloss_view() {
+                    // (the view in place of the sheen: its params carry the
+                    // emissive's units and the threshold)
+                    flags |= crate::material::GLOSS_VIEW;
+                    flags &= !crate::material::ENVIRONMENT_SHEEN;
+                    params.sheen.x = sheen_units();
+                    params.sheen.y = threshold;
+                }
+            }
         }
         let mut base = standard.clone();
         if flags & crate::material::ENVIRONMENT_ALPHA_TESTED != 0 {
@@ -5455,7 +5615,12 @@ impl LevelBuilder {
                     detail_scales: primary_scale.extend(secondary_scale.x).extend(secondary_scale.y),
                     micro_scale: micro_scale.extend(bump_scale.x).extend(bump_scale.y),
                     modes: UVec4::new(
-                        u32::from(environment.kind != EnvironmentType::Normal),
+                        // (1 blended, 2 blended base specular)
+                        match environment.kind {
+                            EnvironmentType::Normal => 0,
+                            EnvironmentType::Blended => 1,
+                            EnvironmentType::BlendedBaseSpecular => 2,
+                        },
                         function(environment.detail_function),
                         function(environment.micro_detail_function),
                         flags,
@@ -5469,6 +5634,8 @@ impl LevelBuilder {
                 bump_map,
                 self_illumination_map,
                 periodic_tables: crate::material::PERIODIC_TABLES.get().cloned().unwrap_or_default(),
+                sheen_cube,
+                lightmap: assets.flat_normal.clone(),
             },
         })
     }
@@ -5589,7 +5756,421 @@ fn sharp_coat(shader: &str) -> bool {
     !*OFF && elite_armour(shader) && clear_coat(shader).is_some()
 }
 
-/// The gold Elites' armour: a gold mirror, no coat. The user on 8 December
+/// The sheen's gain where nothing else is asked: the game's strength (a
+/// reflection pass of 1, a white cube map texel at full brightness, as
+/// bright as a white self-illumination of 1). With the lightmap's mask
+/// ([`sheen_lightmap`]) it leaves dark rooms dark (b30's dim hall +2%,
+/// a10's bridge wall +12%, a sunlit b30 wall +1%, bluer); 0.5 was chosen
+/// before the mask, when it was an unlit haze.
+const SHEEN_GAIN: f32 = 1.0;
+
+/// The game's environment reflection pass as a sheen over the camera's
+/// picture (`halo_environment.wesl`): the shader's cube map, looked up along
+/// the view reflected about its (bumped) surface, tinted between its specular
+/// colours and scaled between its reflection brightnesses by how squarely the
+/// camera faces it, masked by its specular mask, added to its emissive in
+/// the camera's G-buffer (the rays' scene keeps its materials as they were;
+/// the reflections the rays trace are the real ones). A cube map looked up
+/// by the view reads as light thrown back at the viewer wherever they stand:
+/// the user on 13 December 2026, "The pillar of autumn should be a bit
+/// shiny. It actually has a sort of retroreflector look", and "Forerunner
+/// structures and walls have a sort of blue sheen to them when they're
+/// reflecting white highlights in the original" (the Forerunner shaders'
+/// perpendicular colours are blue-cyan, and where the tint is low only a
+/// highlight's eighth power survives, so white highlights keep a blue halo).
+/// The game adds it to its frame in gamma space; here it is what that adds
+/// over what the game's frame held (the surface's colour times its
+/// lightmap), in linear light, masked by the lightmap as the game masks it
+/// ([`sheen_lightmap`]; without it, over the colour lit at 1, and see
+/// [`sheen_linear`]).
+/// `HALO_RT_SHEEN=0` the old (none, and no cube map bound), a number the gain
+/// ([`SHEEN_GAIN`] unset); `HALO_RT_SHEEN_TUNE=<shader path prefix>=<gain>;...`
+/// a gain by shader (0 none). None for no sheen. Read once.
+///
+/// Its scope: by default only the Pillar of Autumn's exterior hull
+/// ([`SHEEN_SCOPE`]), the user's word of 13 December 2026 ("keep the cubemap
+/// sheen on at least for the exterior hull of the autumn"), everything else
+/// left to the traced reflections ([`gloss`]). `HALO_RT_SHEEN=all` every
+/// environment shader with a reflection (the sheen as first built),
+/// `all,<gain>` with a gain; a number the gain of the shaders in scope; a
+/// `HALO_RT_SHEEN_TUNE` entry overrides the scope for its prefix (a gain
+/// above 0 brings a shader in).
+fn sheen(shader: &str) -> Option<f32> {
+    static SETTING: std::sync::LazyLock<(bool, f32)> = std::sync::LazyLock::new(|| parse_sheen(std::env::var("HALO_RT_SHEEN").ok().as_deref()));
+    static TUNE: std::sync::LazyLock<Vec<(String, f32)>> = std::sync::LazyLock::new(|| parse_prefix_table(std::env::var("HALO_RT_SHEEN_TUNE").ok().as_deref()));
+    sheen_gain(shader, *SETTING, &TUNE)
+}
+
+/// [`sheen`]'s gain for a shader under a setting (everywhere, gain) and the
+/// tuning table.
+fn sheen_gain(shader: &str, (everywhere, gain): (bool, f32), tune: &[(String, f32)]) -> Option<f32> {
+    let shader = shader.to_ascii_lowercase();
+    let scoped = everywhere || SHEEN_SCOPE.iter().any(|prefix| shader.starts_with(prefix));
+    let gain = match tuned(&shader, tune) {
+        Some(gain) => gain,
+        None if scoped => gain,
+        None => 0.0,
+    };
+    (gain > 0.0).then_some(gain)
+}
+
+/// `HALO_RT_SHEEN`: unset the scope at [`SHEEN_GAIN`], `all` (or `all,<gain>`)
+/// everywhere, a number the scope's gain (0 none).
+fn parse_sheen(value: Option<&str>) -> (bool, f32) {
+    let Some(value) = value.map(|v| v.trim().to_ascii_lowercase()) else { return (false, SHEEN_GAIN) };
+    let number = |text: &str| text.trim().parse::<f32>().ok().filter(|g| g.is_finite() && *g >= 0.0);
+    if let Some(rest) = value.strip_prefix("all") {
+        let gain = rest.strip_prefix(',').and_then(number).unwrap_or(SHEEN_GAIN);
+        return (true, gain);
+    }
+    (false, number(&value).unwrap_or(SHEEN_GAIN))
+}
+
+/// A `<shader path prefix>=<value>;...` table (prefixes lowercased).
+fn parse_prefix_table(text: Option<&str>) -> Vec<(String, f32)> {
+    text.map(|text| {
+        text.split(';')
+            .filter_map(|entry| {
+                let (prefix, value) = entry.split_once('=')?;
+                Some((prefix.trim().to_ascii_lowercase(), value.trim().parse().ok()?))
+            })
+            .filter(|(prefix, value): &(String, f32)| !prefix.is_empty() && value.is_finite() && *value >= 0.0)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The value of the longest prefix in a table that a (lowercased) shader
+/// path starts with.
+fn tuned(shader: &str, table: &[(String, f32)]) -> Option<f32> {
+    table.iter().filter(|(prefix, _)| shader.starts_with(prefix.as_str())).max_by_key(|(prefix, _)| prefix.len()).map(|&(_, value)| value)
+}
+
+/// The sheen's default scope ([`sheen`]), shader path prefixes (lowercase):
+/// the Pillar of Autumn's exterior hull. a10's hull round the ship
+/// (`scenery\vehicles\poa\shaders\poa-a` to `-d`, `-tile`, `-marathon`,
+/// `-registry`; BSP 7, the opening cutscene's flight), d40's crashed hull
+/// (the same shaders' `burnt` copies, BSP 8), and the hull plating
+/// `levels\a10\shaders\poaa` (a10's BSP 1 outside the bridge, up to 47
+/// units ahead and 40 up; BSPs 2, 3, 4 and 6, 1262 triangles at BSP 4's
+/// -66,47,2 beside hazard lights alone) and its `poaa-burnt` copy (d40's
+/// BSPs 0, 1 and 7). All are BSP `shader_environment`s.
+/// (`levels\d40\shaders\d40_poaa`, the same plating on the walls of d40's
+/// Warthog run, is not in it: those are walls inside the ship.)
+const SHEEN_SCOPE: [&str; 2] = ["scenery\\vehicles\\poa\\", "levels\\a10\\shaders\\poaa"];
+
+/// The gloss's strength where nothing else is asked (see [`gloss`]).
+const GLOSS_STRENGTH: f32 = 1.5;
+/// The perceptual roughness a full gloss reaches: a satin, just above
+/// Solarik's specular reuse threshold (`SOLARIK_SPECULAR_REUSE_ROUGHNESS`,
+/// 0.30 in roughness, 0.548 perceptual), so a glossed wall's reflection is
+/// still taken from the diffuse GI's reuse, not traced on its own path: at
+/// 0.35 b30's hall wall with a light cost 1.25 ms more in specular indirect
+/// lighting (0.70 to 1.95 ms; 1.3 ms in all) and a10's corridor 0.7 ms in
+/// all, at 0.45 b30's 0.6 ms, at 0.56 nothing, the light's highlight broader and a fifth
+/// fainter (13 December 2026). Far above the sharp rule
+/// (`SOLARIK_SPECULAR_SHARP_ROUGHNESS`, 0.16 perceptual). A surface already
+/// smoother keeps its own. `HALO_RT_GLOSS_SHAPE=0.35` the sharper.
+const GLOSS_ROUGHNESS: f32 = 0.56;
+/// The metallic a full gloss reaches (a surface already more metallic keeps
+/// its own): enough for the tint to colour the reflection. Only on a greyish
+/// base (scaled by how grey it is, and capped where the diffuse's colour
+/// could not be kept under it): a coloured metal's reflection, which Solarik
+/// takes from the diffuse layer per channel, greyed and dimmed a10's yellow
+/// console keys; a coloured base turns a smoother dielectric alone, and the
+/// tint ([`GLOSS_TINT`]) leaves it too.
+const GLOSS_METALLIC: f32 = 0.4;
+/// How far a full gloss filters the base colour by the tint (the tint at a
+/// luminance of 1, so a grey base keeps its luminance and a white tint
+/// changes nothing; the diffuse's brightness kept against the added
+/// metallic). Replacing the hue instead greyed a10's yellow console keys
+/// under the stations' white tints.
+const GLOSS_TINT: f32 = 0.4;
+/// The power the saturated mask is raised to (under 1 a faint mask reaches
+/// further toward the full gloss).
+const GLOSS_POWER: f32 = 1.0;
+
+/// The gloss: the game's specular mask (the base and detail maps' alphas by
+/// the shader's type, times the micro detail's alpha, and the bump map's
+/// colour where it is the mask: the same mask as the sheen's, in
+/// `halo_environment.wesl`), scaled by the shader's weight
+/// ([`gloss_weight`]) and this strength, saturated, moves the camera's
+/// material from what it was (`Self::shininess`) toward a satin
+/// ([`GLOSS_ROUGHNESS`]), partly metallic ([`GLOSS_METALLIC`]) surface whose
+/// base colour is filtered by the shader's specular view-perpendicular
+/// colour ([`GLOSS_TINT`]), so the real lights' highlights and the traced
+/// reflections come back tinted, as the game's specular light pass tints a
+/// dynamic light's highlight by that colour (rasterizer_xbox_environment.c),
+/// where the cube map's sheen faked it. Solarik's G-buffer has no coloured
+/// specular: a metal's reflection takes its base colour, so the tint is had
+/// through the base colour, the diffuse's brightness kept; where the mask
+/// is 0 nothing changes (where it is high the diffuse takes the tint as much
+/// as the reflection does). Only the camera's
+/// G-buffer: the rays' hits read the shader's `StandardMaterial` (its base
+/// map and the base alpha's baked roughness and metallic, one set of
+/// texture coordinates), so a glossed wall seen in a reflection or met by a
+/// bounce is as it was. (In the shipped maps the detail maps carry no alpha:
+/// the mask is the base map's alpha, as the baked one.) The user on 13
+/// December 2026: "lets explore refining materials", with the sheen kept on
+/// the Autumn's hull alone ([`SHEEN_SCOPE`]). `HALO_RT_GLOSS=0` the old (the
+/// material as it was), a number the strength ([`GLOSS_STRENGTH`] unset);
+/// `HALO_RT_GLOSS_TUNE=<shader path prefix>=<strength>[,<roughness>];...` a
+/// strength (0 none) and a perceptual roughness by shader, over the table
+/// ([`GLOSS_SHAPES`], [`gloss_for`]); the build before the Autumn's sharper
+/// interior is `levels\a10\shaders\=1.5,0.56;levels\d40\shaders\=1.5,0.56`.
+/// `HALO_RT_GLOSS_SHAPE=<roughness>,<metallic>,<tint>,<power>` the full
+/// gloss's values for a run (the roughness for the shaders the table leaves
+/// at the default); `HALO_RT_GLOSS_VIEW=1` the gloss shown ([`gloss_view`]).
+/// Returns (strength, roughness); None for no gloss. Read once.
+fn gloss(shader: &str) -> Option<(f32, f32)> {
+    static STRENGTH: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+        std::env::var("HALO_RT_GLOSS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|g| g.is_finite() && *g >= 0.0).unwrap_or(GLOSS_STRENGTH)
+    });
+    static TUNE: std::sync::LazyLock<Vec<GlossTune>> = std::sync::LazyLock::new(|| parse_gloss_tune(std::env::var("HALO_RT_GLOSS_TUNE").ok().as_deref()));
+    gloss_for(shader, *STRENGTH, gloss_shape()[0], &TUNE)
+}
+
+/// A `HALO_RT_GLOSS_TUNE` entry: a shader path prefix (lowercase), its
+/// strength and, if given, its roughness.
+type GlossTune = (String, f32, Option<f32>);
+
+/// `HALO_RT_GLOSS_TUNE=<prefix>=<strength>[,<roughness>];...` (a roughness
+/// clamped to 0.05 to 1).
+fn parse_gloss_tune(text: Option<&str>) -> Vec<GlossTune> {
+    let Some(text) = text else { return Vec::new() };
+    text.split(';')
+        .filter_map(|entry| {
+            let (prefix, values) = entry.split_once('=')?;
+            let prefix = prefix.trim().to_ascii_lowercase();
+            let mut values = values.split(',').map(|v| v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+            let strength = values.next()??;
+            let roughness = values.next().flatten().map(|r| r.clamp(0.05, 1.0));
+            (!prefix.is_empty()).then_some((prefix, strength, roughness))
+        })
+        .collect()
+}
+
+/// The gloss's (strength, roughness) for a shader: a `HALO_RT_GLOSS_TUNE`
+/// entry (its longest matching prefix) first, its roughness the table's when
+/// it gives none; else [`GLOSS_SHAPES`] (its longest matching prefix: the
+/// strength times its factor, its roughness); else the strength and the
+/// default roughness. None for no gloss (a strength of 0).
+fn gloss_for(shader: &str, strength: f32, roughness: f32, tune: &[GlossTune]) -> Option<(f32, f32)> {
+    let shader = shader.to_ascii_lowercase();
+    let shape = GLOSS_SHAPES.iter().filter(|(prefix, ..)| shader.starts_with(prefix)).max_by_key(|(prefix, ..)| prefix.len());
+    let (mut strength, mut roughness) = match shape {
+        Some((_, factor, shaped)) => (strength * factor.unwrap_or(1.0), shaped.unwrap_or(roughness)),
+        None => (strength, roughness),
+    };
+    if let Some((_, tuned, tuned_roughness)) = tune.iter().filter(|(prefix, ..)| shader.starts_with(prefix.as_str())).max_by_key(|(prefix, ..)| prefix.len()) {
+        strength = *tuned;
+        roughness = tuned_roughness.unwrap_or(roughness);
+    }
+    (strength > 0.0).then_some((strength, roughness))
+}
+
+/// The Autumn's interior's sharper gloss: its perceptual roughness (the user
+/// on 13 December 2026, after playing the gloss at 0.56: "lets try sharper
+/// for the autumn interior materials"). Its steel's weight (0.59) at the
+/// default strength left the mask short of the full gloss everywhere (0.0%
+/// of a10's bridge wall's glossed pixels reached it, `HALO_RT_GLOSS_VIEW=0.95`),
+/// so the roughness hardly mattered; with the strength by
+/// [`AUTUMN_GLOSS_STRENGTH`] (2.5) 33% of the wall's, 13% of the bridge's and
+/// 16% of the corridor's reach it. 0.40 against 0.45 and 0.35: the bridge
+/// floor's lamps' reflections and a light's highlight on its wall plain to
+/// see, the step to 0.35 small for its cost.
+const AUTUMN_GLOSS_ROUGHNESS: f32 = 0.40;
+/// The Autumn's interior's strength, a factor on the default's (1.5 to 2.5).
+const AUTUMN_GLOSS_STRENGTH: f32 = 2.5 / GLOSS_STRENGTH;
+
+/// The gloss by shader path prefix (lowercase; the longest that matches):
+/// a factor on the strength (None 1) and a roughness (None the default,
+/// [`GLOSS_ROUGHNESS`]). The Pillar of Autumn's interior: a10's shaders and
+/// d40's own (its ship's corridors, the Warthog run's walls; d40 uses a10's
+/// too) at [`AUTUMN_GLOSS_ROUGHNESS`]; not the hull plating (`poaa`,
+/// `poaa-burnt`: [`SHEEN_SCOPE`]), a10's Covenant boarding craft (`c board`)
+/// or d40's ground and water.
+const GLOSS_SHAPES: [(&str, Option<f32>, Option<f32>); 6] = [
+    ("levels\\a10\\shaders\\", Some(AUTUMN_GLOSS_STRENGTH), Some(AUTUMN_GLOSS_ROUGHNESS)),
+    ("levels\\a10\\shaders\\poaa", None, None),
+    ("levels\\a10\\shaders\\c board", None, None),
+    ("levels\\d40\\shaders\\", Some(AUTUMN_GLOSS_STRENGTH), Some(AUTUMN_GLOSS_ROUGHNESS)),
+    ("levels\\d40\\shaders\\d40_terrain", None, None),
+    ("levels\\d40\\shaders\\d40_water", None, None),
+];
+
+/// A shader's gloss weight: its specular brightness (the game's specular
+/// light pass's scale) times the square root of its brighter reflection
+/// brightness (the strength of its reflection pass), each clamped to 0 to
+/// 1: 1 for the Autumn's hull, 0.59 for its steel walls (0.35), 0.67 for
+/// b30's `metal flat generic` (0.45); 0 for a shader with neither.
+fn gloss_weight(reflection: &shader::EnvironmentReflection) -> f32 {
+    let brightness = reflection.perpendicular_brightness.max(reflection.parallel_brightness).clamp(0.0, 1.0);
+    reflection.specular_brightness.clamp(0.0, 1.0) * brightness.sqrt()
+}
+
+/// The gloss's full roughness, metallic and tint (`HALO_RT_GLOSS_SHAPE`,
+/// [`GLOSS_ROUGHNESS`], [`GLOSS_METALLIC`], [`GLOSS_TINT`] unset). Read once.
+fn gloss_shape() -> [f32; 4] {
+    static SHAPE: std::sync::LazyLock<[f32; 4]> = std::sync::LazyLock::new(|| {
+        let mut shape = [GLOSS_ROUGHNESS, GLOSS_METALLIC, GLOSS_TINT, GLOSS_POWER];
+        if let Ok(text) = std::env::var("HALO_RT_GLOSS_SHAPE") {
+            for (index, value) in text.split(',').take(4).enumerate() {
+                if let Ok(value) = value.trim().parse::<f32>() && value.is_finite() {
+                    shape[index] = if index == 3 { value.clamp(0.1, 4.0) } else { value.clamp(0.0, 1.0) };
+                }
+            }
+        }
+        shape
+    });
+    *SHAPE
+}
+
+/// The gloss's view (`HALO_RT_GLOSS_VIEW=1`): each glossed surface black,
+/// its gloss (the saturated mask, 0 to 1) shown as its emissive, as bright
+/// as a white self-illumination at 1; for finding where it reaches. A value
+/// under 1 a threshold: white where the gloss reaches it, a tenth of the
+/// gloss elsewhere (the share of a surface that reaches its full gloss). The
+/// sheen is left out of the view. Read once.
+fn gloss_view() -> Option<f32> {
+    static VIEW: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
+        let value = std::env::var("HALO_RT_GLOSS_VIEW").ok()?.trim().parse::<f32>().ok()?;
+        (value > 0.0 && value <= 1.0).then_some(value)
+    });
+    *VIEW
+}
+
+/// The gloss's tint: a specular colour (the game's, in its gamma space) in
+/// linear light at a luminance of 1; white for a black one.
+fn gloss_tint(color: [f32; 3]) -> Vec3 {
+    let linear = Vec3::from(color).clamp(Vec3::ZERO, Vec3::ONE).powf(2.2);
+    let luminance = linear.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+    if luminance < 1e-4 { Vec3::ONE } else { linear / luminance }
+}
+
+/// The sheen as the term alone in linear light (`HALO_RT_SHEEN_LINEAR=1`),
+/// not what the game's gamma-space addition adds over the surface's colour
+/// lit at 1: a dim term is its 2.2th power alone, so the panels' faint
+/// reflections all but vanished (a10's bridge wall: +0.5% at a gain of 1,
+/// +5% at 16). Read once.
+fn sheen_linear() -> bool {
+    static LINEAR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HALO_RT_SHEEN_LINEAR").is_ok_and(|v| v.trim() == "1"));
+    *LINEAR
+}
+
+/// The sheen's units, the emissive of a white self-illumination of 1
+/// ([`SELF_ILLUMINATION_RADIANCE`] times the emissive scale and the level's
+/// lamps), as `main.rs`'s `apply_lighting` last set them (f32 bits).
+static SHEEN_UNITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn sheen_units() -> f32 {
+    match SHEEN_UNITS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => SELF_ILLUMINATION_RADIANCE * 400.0,
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// Sets the sheen's units (see [`sheen_units`]) on every environment material
+/// with a sheen, and for those made later.
+pub fn update_sheen_units(emissive_scale: f32, materials: &mut Assets<HaloEnvironmentMaterial>) {
+    let units = SELF_ILLUMINATION_RADIANCE * emissive_scale;
+    SHEEN_UNITS.store(units.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    let stale: Vec<_> = materials
+        .iter()
+        .filter(|(_, m)| m.extension.params.modes.w & crate::material::ENVIRONMENT_SHEEN != 0 && m.extension.params.sheen.x != units)
+        .map(|(id, _)| id)
+        .collect();
+    for id in stale {
+        if let Some(mut material) = materials.get_mut(id) {
+            material.extension.params.sheen.x = units;
+        }
+    }
+}
+
+/// The animated self-illumination of environment shaders (a10's bridge
+/// stations, its monitors, the flickering lights) as the game's lightmap
+/// pass gives it: its sum saturated, as the game's combiners saturate it
+/// (the bake of the emissive already was), and the ratio of the animated to
+/// the baked taken to linear light, the bake being the base map times the
+/// self-illumination in gamma space; before, a station screen's plasma band
+/// (the scanline sweeping it each second) lifted it 2.8 times over the rest,
+/// where the game lifts it 5.8 times. The user on 13 December 2026: "the
+/// monitors on the pillar of autumn bridge have a scanline effect in the
+/// original game that is not present in the port". `HALO_RT_GLOW_RATIO_GAMMA=0`
+/// the old (the ratio unsaturated, in gamma space). Read once.
+fn glow_ratio_old() -> bool {
+    static OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HALO_RT_GLOW_RATIO_GAMMA").is_ok_and(|v| v.trim() == "0"));
+    *OLD
+}
+
+/// Whether a `shader_environment`'s self-illumination animates: a primary or
+/// secondary colour whose "on" and "off" differ, or a plasma with an "on"
+/// colour, by a periodic function that is not the constant one (0).
+fn animates(info: &ShaderInfo) -> bool {
+    let Some(animation) = info.self_illumination_animation else { return false };
+    (0..3).any(|channel| {
+        let changes = if channel == 2 {
+            animation.on_colors[2].iter().any(|&c| c > 0.0)
+        } else {
+            animation.on_colors[channel] != animation.off_colors[channel]
+        };
+        changes && animation.functions[channel] > 0
+    })
+}
+
+/// An environment shader whose self-illumination animates and which also
+/// lit the lightmaps (a radiosity emitter) seen by the camera at least as
+/// bright as the game's self-illumination ([`SELF_ILLUMINATION_RADIANCE`],
+/// white), the rays' light kept at its radiosity emission. Such a surface's
+/// emission was its radiosity's alone, the light it gave the lightmaps: for
+/// a10's bridge stations (`levels\a10\shaders\tech rack mount`, 0.35, 0.48,
+/// 0.28 at a power of 1) a sixth of the game's self-illumination, buried
+/// under the light the stations receive, so their screens' scanline (the
+/// plasma's band sweeping each screen once a second) and flickering lamps
+/// did not show (the monitors, at a power of 2.5, showed theirs). The user on
+/// 13 December 2026: "the monitors on the pillar of autumn bridge have a
+/// scanline effect in the original game that is not present in the port ...
+/// the ones at the crew stations". Only for the faint emitters
+/// ([`faint_emitter`]): the monitors, at 1.3 to 2.1, keep their own.
+/// `HALO_RT_SEEN_SELF_ILLUMINATION=0` the old (the radiosity's emission for
+/// the camera too). Read once.
+fn seen_self_illumination() -> bool {
+    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HALO_RT_SEEN_SELF_ILLUMINATION").is_ok_and(|v| v.trim() == "0"));
+    !*OFF
+}
+
+/// The radiosity emission's brightest channel under which an animated
+/// self-illumination is lifted for the camera ([`seen_self_illumination`]):
+/// one, where the stations' 0.48 left their screens near invisible.
+const FAINT_EMITTER: f32 = 1.0;
+
+/// Whether a shader's radiosity emission (`color_of_emitted_light` times its
+/// power) is faint: its brightest channel under [`FAINT_EMITTER`].
+fn faint_emitter(info: &ShaderInfo) -> bool {
+    (Vec3::from(info.emitted_light) * info.emitted_power).max_element() < FAINT_EMITTER
+}
+
+/// The sheen ([`sheen`]) masked by the BSP's lightmap as the game masks its
+/// reflection (its `reflection_lightmap_mask` pass: the frame's alpha times
+/// `mix(lightmap_brightness_scale, 1, L)`, L the lightmap's
+/// `saturate(dot(rgb, (0.50, 0.69, 0.31)))`, where that scale is under 1),
+/// and laid over what the game's frame held there, the surface's colour
+/// times the lightmap in gamma space (the diffuse pass multiplies the
+/// lightmap pass's colour by the texture's, once), not over the colour lit
+/// at 1. The raster meshes of the surfaces that have a sheen and a lightmap
+/// get the lightmap's coordinates (`Mesh::ATTRIBUTE_UV_1`, a mesh of their
+/// own: the rays' keep theirs) and their material a copy with the lightmap's
+/// page. Without it the sheen was an unlit haze: b30's dim hall twice as
+/// bright, a pillar's shadow on the floor gone (the user's report of 13
+/// December 2026, the "retroreflector look" asked for under light). As in
+/// the game, the baked lightmap knows nothing of the dynamic lights (the
+/// flashlight, a10's alarm lights, the game's light objects): the sheen does
+/// not follow them. `HALO_RT_SHEEN_LIGHTMAP=0` the old (no mask, over the
+/// colour lit at 1, the meshes shared). Read once.
+fn sheen_lightmap() -> bool {
+    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("HALO_RT_SHEEN_LIGHTMAP").is_ok_and(|v| v.trim() == "0"));
+    !*OFF
+}/// The gold Elites' armour: a gold mirror, no coat. The user on 8 December
 /// 2026: "gold elites are special enemies, I'd like to remove their coating
 /// and leave just a mirror finish gold texture for their armor, without
 /// affecting other elite appearances." Halo gives every Elite the same
@@ -6661,6 +7242,29 @@ fn fit_texcoords(positions: &[[f32; 3]], texcoords: &[[f32; 2]]) -> Option<([[f3
 
 /// Halo triangles as a Solari-compatible mesh: positions, normals, UV0 and
 /// tangents, u32 indices, no UV1.
+/// A BSP's lightmap page as a texture: its stored values (Rgba8Unorm, read
+/// as the game's combiners read them), linear filtered, clamped at its
+/// edges, no mips (the game's lightmaps have none).
+fn lightmap_page_image(cache: &CacheFile, datum: u32, page: usize) -> Option<Image> {
+    let bitmap = halo_map::bitmap::bitmaps(cache, datum).ok()?.into_iter().nth(page)?;
+    let decoded = bitmap.decode_rgba8(cache).ok()?;
+    let mut image = Image::new(
+        bevy::render::render_resource::Extent3d { width: decoded.width, height: decoded.height, depth_or_array_layers: 1 },
+        bevy::render::render_resource::TextureDimension::D2,
+        decoded.data,
+        bevy::render::render_resource::TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.sampler = bevy::image::ImageSampler::Descriptor(bevy::image::ImageSamplerDescriptor {
+        address_mode_u: bevy::image::ImageAddressMode::ClampToEdge,
+        address_mode_v: bevy::image::ImageAddressMode::ClampToEdge,
+        mag_filter: bevy::image::ImageFilterMode::Linear,
+        min_filter: bevy::image::ImageFilterMode::Linear,
+        ..default()
+    });
+    Some(image)
+}
+
 fn build_mesh(vertices: impl Iterator<Item = SourceVertex>, indices: &[u32], uv_scale: [f32; 2]) -> Mesh {
     build_mesh_oriented(vertices, indices, uv_scale, false)
 }
@@ -6726,6 +7330,63 @@ fn build_mesh_oriented(vertices: impl Iterator<Item = SourceVertex>, indices: &[
 mod tests {
     use super::*;
     use halo_map::objects::ObjectKind;
+
+    /// The sheen's scope: the hull's shaders by default, everything with
+    /// `all`, a tuned prefix in or out of it.
+    #[test]
+    fn sheen_scope() {
+        let hull = "scenery\\vehicles\\poa\\shaders\\poa-a";
+        let bridge = "levels\\a10\\shaders\\poaa-burnt";
+        let wall = "levels\\b30\\shaders\\metal flat generic";
+        let none: Vec<(String, f32)> = Vec::new();
+        let default = parse_sheen(None);
+        assert_eq!(sheen_gain(hull, default, &none), Some(SHEEN_GAIN));
+        assert_eq!(sheen_gain(bridge, default, &none), Some(SHEEN_GAIN));
+        assert_eq!(sheen_gain(wall, default, &none), None);
+        assert_eq!(sheen_gain(wall, parse_sheen(Some("all")), &none), Some(SHEEN_GAIN));
+        assert_eq!(sheen_gain(wall, parse_sheen(Some("ALL,2")), &none), Some(2.0));
+        assert_eq!(sheen_gain(hull, parse_sheen(Some("0")), &none), None);
+        assert_eq!(sheen_gain(hull, parse_sheen(Some("0.5")), &none), Some(0.5));
+        assert_eq!(sheen_gain(wall, parse_sheen(Some("0.5")), &none), None);
+        let tune = parse_prefix_table(Some("levels\\b30\\=0.7; Scenery\\Vehicles\\poa\\=0"));
+        assert_eq!(sheen_gain(wall, default, &tune), Some(0.7));
+        assert_eq!(sheen_gain(hull, default, &tune), None);
+        assert_eq!(sheen_gain(bridge, default, &tune), Some(SHEEN_GAIN));
+    }
+
+    /// The gloss's tuning: `<prefix>=<strength>[,<roughness>]`, over the
+    /// Autumn's table; the "previous" string gives 0.56 back.
+    #[test]
+    fn gloss_tuning() {
+        let tune = parse_gloss_tune(Some("Levels\\A10\\shaders\\=2,0.3; levels\\d40\\=1 ;bad; =1,0.2;x=,0.4;y=0.5,9"));
+        assert_eq!(tune.len(), 3);
+        assert_eq!(tune[0], ("levels\\a10\\shaders\\".to_string(), 2.0, Some(0.3)));
+        assert_eq!(tune[1], ("levels\\d40\\".to_string(), 1.0, None));
+        assert_eq!(tune[2], ("y".to_string(), 0.5, Some(1.0)));
+        let none: Vec<GlossTune> = Vec::new();
+        let steel = "levels\\a10\\shaders\\steel";
+        let d40 = "levels\\d40\\shaders\\lt steel";
+        let forerunner = "levels\\b30\\shaders\\metal flat generic";
+        // the table: the Autumn's interior sharper, its hull plating, the
+        // boarding craft and d40's ground at the default
+        let near = |got: Option<(f32, f32)>, want: (f32, f32)| got.is_some_and(|g| (g.0 - want.0).abs() < 1e-5 && (g.1 - want.1).abs() < 1e-6);
+        assert!(near(gloss_for(steel, 1.5, 0.56, &none), (2.5, AUTUMN_GLOSS_ROUGHNESS)));
+        assert!(near(gloss_for(d40, 1.5, 0.56, &none), (2.5, AUTUMN_GLOSS_ROUGHNESS)));
+        assert_eq!(gloss_for("levels\\a10\\shaders\\poaa", 1.5, 0.56, &none), Some((1.5, 0.56)));
+        assert_eq!(gloss_for("levels\\a10\\shaders\\c board wall", 1.5, 0.56, &none), Some((1.5, 0.56)));
+        assert_eq!(gloss_for("levels\\d40\\shaders\\d40_terrain", 1.5, 0.56, &none), Some((1.5, 0.56)));
+        assert_eq!(gloss_for(forerunner, 1.5, 0.56, &none), Some((1.5, 0.56)));
+        assert_eq!(gloss_for(steel, 0.0, 0.56, &none), None);
+        // the previous build
+        let previous = parse_gloss_tune(Some("levels\\a10\\shaders\\=1.5,0.56;levels\\d40\\shaders\\=1.5,0.56"));
+        for shader in [steel, d40, "levels\\a10\\shaders\\poaa-burnt", forerunner] {
+            assert_eq!(gloss_for(shader, 1.5, 0.56, &previous), Some((1.5, 0.56)));
+        }
+        // a strength alone keeps the table's roughness; 0 none
+        let strength = parse_gloss_tune(Some("levels\\a10\\=3;levels\\d40\\=0"));
+        assert_eq!(gloss_for(steel, 1.5, 0.56, &strength), Some((3.0, AUTUMN_GLOSS_ROUGHNESS)));
+        assert_eq!(gloss_for(d40, 1.5, 0.56, &strength), None);
+    }
 
     /// The grav lift's inside switch: unset the default, `0` none, a
     /// number that share (at most the cap), anything else the default with

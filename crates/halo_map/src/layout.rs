@@ -3453,6 +3453,8 @@ pub mod shader_environment_properties {
 pub mod shader_environment_reflection_properties {
     pub const FLAGS: usize = 0x0;
     pub const TYPE: usize = 0x2;
+    /// (by hand: `real lightmap_brightness_scale`, after the flags and type)
+    pub const LIGHTMAP_BRIGHTNESS_SCALE: usize = 0x4;
     pub const VIEW_PERPENDICULAR_BRIGHTNESS: usize = 0x24;
     pub const VIEW_PARALLEL_BRIGHTNESS: usize = 0x28;
     pub const CUBE_MAP: usize = 0x54;

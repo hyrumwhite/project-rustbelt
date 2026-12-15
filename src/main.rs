@@ -1624,6 +1624,8 @@ fn apply_lighting(
     if !changed {
         return;
     }
+    // (the environment shaders' sheen in the same units: level::sheen)
+    level::update_sheen_units(emissive_scale, &mut environment_materials);
     if let Some((_, _, power)) = level_sky.0.sun {
         for mut sun in &mut suns {
             sun.illuminance = power * settings.sun_scale * ambient;

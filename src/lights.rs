@@ -337,9 +337,12 @@ const LIGHT_DIMMING: [(&str, f32); 19] = [
     // wherever it was moved clear, the panel's glass reflected it a white
     // ball, however small or dim; the bridge's lamps light the console)
     ("levels\\a10\\devices\\command display\\command display", 0.0),
-    // (a10's alarm klaxons' red, flashing through the bridge scenes; play
-    // feedback: 30% down)
-    ("levels\\a10\\devices\\alert_light\\alert_light", 0.7),
+    // (a10's alarm klaxons' red, flashing through the bridge scenes, and
+    // d40's, the same tag; play feedback: 30% down; the user on 13 December
+    // 2026: "reduce the alarm light brightness again on the pillar of
+    // autumn", 0.45, and redder by its row in `LIGHT_TINTS`.
+    // `HALO_RT_LIGHT_DIM="alert_light\alert_light=0.7"` the old share)
+    ("levels\\a10\\devices\\alert_light\\alert_light", 0.45),
     // (the broken machines' sparks, flickering, on b40 and others: they
     // lit the walls round them brightly; play feedback: much too bright)
     ("scenery\\emitters\\sparks constant\\sparks flicker", 0.25),
@@ -385,6 +388,220 @@ const LIGHT_DIMMING: [(&str, f32); 19] = [
     // `HALO_RT_LIGHT_DIM="holo indicator=1"` the old)
     ("levels\\a30\\scenery\\holo control indicator\\holo indicator", 0.03),
 ];
+/// Lights tinted from their tags' colour (by the light tag's name, or a
+/// folder's, ending in a backslash, as [`LIGHT_DIMMING`]'s): each channel of
+/// the colour the game sends multiplied by the row's before the light's
+/// radiance is made (so a channel below 1 also takes that much of the light
+/// away). Set for a run with [`light_tint`]'s `HALO_RT_LIGHT_TINT`.
+const LIGHT_TINTS: [(&str, [f32; 3]); 1] = [
+    // (a10's alarm klaxons, and d40's, the same tag: the user on 13
+    // December 2026, "can we make the light a little more 'red'?". The
+    // tag's 1, 0.169, 0.188 to 1, 0.068, 0.075: a deeper red, at the same
+    // red a little dimmer. `HALO_RT_LIGHT_TINT="alert_light=1,1,1"` the old)
+    ("levels\\a10\\devices\\alert_light\\alert_light", [1.0, 0.4, 0.4]),
+];
+
+/// A light's tint by its light tag's name: `HALO_RT_LIGHT_TINT`'s, else
+/// [`LIGHT_TINTS`]', else none (1 a channel). The switch
+/// `HALO_RT_LIGHT_TINT="<tag name part>=r,g,b[;...]"` replaces a tag's tint
+/// for a run, whether or not the table has it, the part matched without
+/// regard to case and the first that matches winning (as [`light_dim`]'s); a
+/// negative channel is 0. Read once.
+fn light_tint(name: &str) -> [f32; 3] {
+    static TINTS: std::sync::LazyLock<Vec<(String, [f32; 3])>> =
+        std::sync::LazyLock::new(|| parse_light_tint(&std::env::var("HALO_RT_LIGHT_TINT").unwrap_or_default()));
+    light_tint_in(&TINTS, name)
+}
+
+/// [`light_tint`]'s entries from the variable's text, each part in lower
+/// case: an entry that is not `<part>=r,g,b`, its part empty or a channel
+/// not a finite number, skipped with a warning.
+fn parse_light_tint(text: &str) -> Vec<(String, [f32; 3])> {
+    text.split(';')
+        .filter(|entry| !entry.trim().is_empty())
+        .filter_map(|entry| {
+            let parsed = entry.split_once('=').and_then(|(part, channels)| {
+                let part = part.trim();
+                let channels: Vec<f32> = channels.split(',').map(|c| c.trim().parse::<f32>().ok().filter(|c| c.is_finite())).collect::<Option<_>>()?;
+                let &[r, g, b] = channels.as_slice() else { return None };
+                (!part.is_empty()).then(|| (part.to_ascii_lowercase(), [r.max(0.0), g.max(0.0), b.max(0.0)]))
+            });
+            if parsed.is_none() {
+                warn!("HALO_RT_LIGHT_TINT: {entry:?} is not <tag name part>=r,g,b");
+            }
+            parsed
+        })
+        .collect()
+}
+
+/// The tint of the first of `tints` whose part the tag's name holds, else
+/// [`LIGHT_TINTS`]' row for it, else none.
+fn light_tint_in(tints: &[(String, [f32; 3])], name: &str) -> [f32; 3] {
+    let lower = name.to_ascii_lowercase();
+    tints
+        .iter()
+        .find(|(part, _)| lower.contains(part.as_str()))
+        .map(|&(_, tint)| tint)
+        .or_else(|| LIGHT_TINTS.iter().find(|(tinted, _)| dimmed_by(name, tinted)).map(|&(_, tint)| tint))
+        .unwrap_or([1.0; 3])
+}
+
+/// Vehicles' lamps that each cast light, by the light tag of the one spot
+/// light the game lights for them all ([`LampRow`]): the user on 13
+/// December 2026, "in the original game each warthog light is a 'light' on
+/// the hog. If you get close to a wall with the hog, you can see all four
+/// lights on the wall. Can we update the hog so each of its four light
+/// decals actually cast light?". The game lights one dynamic spot light,
+/// `headlights light` at the marker `headlights_light` atop the
+/// windscreen, reaching 12 world units in a 90 degree cone; its four lamps
+/// (the marker `headlights`, four instances on the chassis' node: two low at
+/// the front, 0.4 m apart, two 2 m further back and 0.9 m higher, 0.86 m
+/// apart) are a
+/// lens flare's, which lights nothing. Here, in place of the one spot light
+/// pushed ahead and dropped ([`VEHICLE_SPOT_FORWARD`]), each lamp is a spot
+/// light at its marker as the vehicle stands this frame, a little ahead of
+/// the lamp's face, at the row's share of the one light's power split
+/// among them, in the tag's cone times the row's share (the one light's
+/// share, so the far field keeps its look). A vehicle whose model has none
+/// of the marker (a10's cinematic Scorpion carries the same light tag, its
+/// model only a `headlight`), or none on the permutations it shows, keeps
+/// the one light. A row may align its lamps ([`LampRow::align`]): each lamp
+/// behind the foremost along the light's forward is brought forward to the
+/// foremost's plane, its offsets sideways and up kept. Tried for the
+/// Warthog (b30's map room, 13 December 2026: its upper pair, 0.66 world
+/// units behind the low pair and 0.29 above, lights its own bonnet at close
+/// range), but by the user's word its lamps stay at their markers: its row
+/// does not align. `HALO_RT_HOG_LAMPS=0` the old, one light for all;
+/// `HALO_RT_HOG_LAMPS=<forward m>,<cone share>,<power share>[,<align 0|1>]`
+/// tunes every row for a run ([`lamp_row`]), `0.15,0.6,1,1` the Warthog's
+/// lamps aligned. Read once.
+const LAMP_LIGHTS: [LampRow; 1] = [LampRow {
+    light: "vehicles\\warthog\\headlights light",
+    marker: "headlights",
+    forward: 0.15,
+    cone: VEHICLE_SPOT_CONE,
+    share: 1.0,
+    align: false,
+}];
+/// The most lamps one light is split among.
+const LAMP_MOST: usize = 8;
+/// A lamp shines along its marker's forward when that is within this of
+/// the game light's (cosine, 45 degrees), else along the light's.
+const LAMP_OWN_FORWARD_COS: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// A lamp's spot light's key's mark (see `sync_lights`): its key's third
+/// part this, the light's own number times [`LAMP_MOST`] and the lamp's.
+const LAMP_KEY: u32 = 1 << 31;
+
+/// A [`LAMP_LIGHTS`] row: the light tag, the lamps' marker on the
+/// vehicle's model, how far ahead of each marker its light shines from
+/// (metres), its cone as a share of the tag's, and the lamps' power
+/// together as a share of the one vehicle spot light's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LampRow {
+    light: &'static str,
+    marker: &'static str,
+    forward: f32,
+    cone: f32,
+    share: f32,
+    /// Each lamp behind the foremost along the light's forward brought
+    /// forward to the foremost's plane (see [`lamp_places`]); false, the
+    /// lamps at their markers as they are.
+    align: bool,
+}
+
+/// `HALO_RT_HOG_LAMPS`' setting ([`LAMP_LIGHTS`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LampSetting {
+    /// The table as it is (unset).
+    Table,
+    /// None: one spot light for all, the old (`0`).
+    Off,
+    /// The table with every row's forward, cone and power shares these,
+    /// and its alignment this if given (else the row's).
+    Tuned { forward: f32, cone: f32, share: f32, align: Option<bool> },
+}
+
+/// [`LampSetting`] from the variable's text: unset the table, `0` none,
+/// `<forward m>,<cone share>,<power share>[,<align 0|1>]` tuned (the shares
+/// at least 0; the alignment 0 or 1), anything else the table with a
+/// warning.
+fn parse_lamp_setting(text: Option<&str>) -> LampSetting {
+    let Some(text) = text.map(str::trim) else { return LampSetting::Table };
+    if text == "0" {
+        return LampSetting::Off;
+    }
+    let numbers: Option<Vec<f32>> = text.split(',').map(|n| n.trim().parse::<f32>().ok().filter(|n| n.is_finite())).collect();
+    let tuned = |forward: f32, cone: f32, share: f32, align| LampSetting::Tuned { forward, cone: cone.max(0.0), share: share.max(0.0), align };
+    match numbers.as_deref() {
+        Some(&[forward, cone, share]) => tuned(forward, cone, share, None),
+        Some(&[forward, cone, share, align]) if align == 0.0 || align == 1.0 => tuned(forward, cone, share, Some(align == 1.0)),
+        _ => {
+            warn!("HALO_RT_HOG_LAMPS: {text:?} is not 0 or <forward m>,<cone share>,<power share>[,<align 0|1>]; the table");
+            LampSetting::Table
+        }
+    }
+}
+
+/// A light tag's lamps by its name ([`LAMP_LIGHTS`], as
+/// `HALO_RT_HOG_LAMPS` has them). Read once.
+fn lamp_row(name: &str) -> Option<LampRow> {
+    static SETTING: std::sync::LazyLock<LampSetting> = std::sync::LazyLock::new(|| parse_lamp_setting(std::env::var("HALO_RT_HOG_LAMPS").ok().as_deref()));
+    lamp_row_in(*SETTING, name)
+}
+
+/// [`lamp_row`] by a setting: the row whose light tag is the name (without
+/// regard to case).
+fn lamp_row_in(setting: LampSetting, name: &str) -> Option<LampRow> {
+    let row = *LAMP_LIGHTS.iter().find(|row| name.eq_ignore_ascii_case(row.light))?;
+    match setting {
+        LampSetting::Table => Some(row),
+        LampSetting::Off => None,
+        LampSetting::Tuned { forward, cone, share, align } => Some(LampRow { forward, cone, share, align: align.unwrap_or(row.align), ..row }),
+    }
+}
+
+/// A lamp's spot light ([`LAMP_LIGHTS`]): its marker's place (the game's
+/// world units), and where it shines from and along (metres, the scene's
+/// axes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LampPlace {
+    at: [f32; 3],
+    position: Vec3,
+    forward: Vec3,
+}
+
+/// The lamps' spot lights from their markers in the world (the game's
+/// units and axes) and the game light's forward: each `ahead` metres along
+/// its marker's forward if that is within 45 degrees of the light's
+/// ([`LAMP_OWN_FORWARD_COS`]), else along the light's. Aligned
+/// ([`LampRow::align`]), each marker behind the foremost (the one furthest
+/// along the light's forward) is first moved along the light's forward to
+/// the foremost's plane, its offsets sideways and up kept; `at` stays the
+/// marker's own place.
+fn lamp_places(markers: &[halo_map::model::Matrix4x3], light_forward: [f32; 3], ahead: f32, align: bool) -> Vec<LampPlace> {
+    let light_forward = Vec3::from(light_forward).normalize_or(Vec3::X);
+    let foremost = markers.iter().map(|marker| Vec3::from(marker.position).dot(light_forward)).fold(f32::NEG_INFINITY, f32::max);
+    markers
+        .iter()
+        .map(|marker| {
+            let own = Vec3::from(marker.forward).normalize_or_zero();
+            let along = if own.dot(light_forward) >= LAMP_OWN_FORWARD_COS { own } else { light_forward };
+            let forward = Vec3::from(halo_to_bevy(along.to_array(), 1.0)).normalize_or(Vec3::NEG_Z);
+            let mut place = Vec3::from(marker.position);
+            if align {
+                place += light_forward * (foremost - place.dot(light_forward)).max(0.0);
+            }
+            LampPlace { at: marker.position, position: Vec3::from(halo_to_bevy(place.to_array(), METERS_PER_WORLD_UNIT)) + forward * ahead, forward }
+        })
+        .collect()
+}
+
+/// Each of `lamps` lamps' power: the one light's `power` times the row's
+/// `share`, split evenly.
+fn lamp_power(power: Vec3, lamps: usize, share: f32) -> Vec3 {
+    if lamps == 0 { power } else { power * share / lamps as f32 }
+}
+
 /// Placed lights dimmed further, one placement each, over their tag's
 /// [`LIGHT_DIMMING`] share: the map's name, the light tag's name, the
 /// light's place (the game's world units, as the F9 capture note and
@@ -436,8 +653,8 @@ fn covenant_door_light() -> f32 {
 /// How near a placed light must be to its [`PLACED_LIGHT_DIMMING`] (or
 /// `HALO_RT_LIGHT_DIM_AT`) place, by default (world units).
 const PLACED_LIGHT_WITHIN: f32 = 0.5;
-/// a10's bridge alarm klaxons' share over their tag's 0.7 (see
-/// [`PLACED_LIGHT_DIMMING`]).
+/// a10's bridge alarm klaxons' share over their tag's (0.45 since 13
+/// December 2026, 0.7 before: see [`PLACED_LIGHT_DIMMING`]).
 const BRIDGE_ALARM_SHARE: f32 = 0.3;
 
 /// A light's share of its brightness by its place, set for a run (see
@@ -668,6 +885,11 @@ struct LightTag {
     /// placements are dimmed there (only then are places compared, but for
     /// `HALO_RT_LIGHT_DIM_AT`'s).
     placed: Option<&'static str>,
+    /// Its colour's tint ([`LIGHT_TINTS`], or [`light_tint`]'s; 1 a
+    /// channel for none).
+    tint: [f32; 3],
+    /// Its vehicle's lamps, if each casts its light ([`LAMP_LIGHTS`]).
+    lamp: Option<LampRow>,
 }
 
 /// What a light's tag says of it here, by the tag's name (none: a plain
@@ -695,6 +917,8 @@ fn light_tag(name: Option<&str>) -> LightTag {
         tune: name.and_then(light_tune),
         hollow: name.is_some_and(hollow_light),
         placed: name.and_then(|name| PLACED_LIGHT_DIMMING.iter().find(|(_, placed, ..)| name.eq_ignore_ascii_case(placed))).map(|&(_, placed, ..)| placed),
+        tint: name.map_or([1.0; 3], light_tint),
+        lamp: name.and_then(lamp_row),
     }
 }
 
@@ -1844,6 +2068,11 @@ pub struct ShownLight {
     pub static_light: bool,
     /// A glowing contrail's ([`CONTRAIL_GLOWS`]).
     pub contrail: bool,
+    /// Its colour's tint ([`LIGHT_TINTS`]; 1 a channel for none).
+    pub tint: [f32; 3],
+    /// One of its vehicle's lamps ([`LAMP_LIGHTS`]): which, from 1, and
+    /// of how many; its place the lamp's marker's, its power the lamp's.
+    pub lamp: Option<(usize, usize)>,
 }
 
 impl ShownLight {
@@ -1862,24 +2091,27 @@ impl ShownLight {
             format!("{:#010x} {}", light.object_index, object.unwrap_or("-"))
         };
         let kind = if self.left_out {
-            "left out"
+            "left out".to_string()
         } else if self.gelled {
-            "gelled spots"
+            "gelled spots".to_string()
         } else if self.spot {
-            match self.spot_kind {
-                SpotKind::Fixed => "spot (fixed)",
-                SpotKind::Flashlight => "spot (flashlight)",
-                SpotKind::Vehicle => "spot (vehicle)",
-                SpotKind::Neither => "spot",
+            match (self.spot_kind, self.lamp) {
+                (SpotKind::Vehicle, Some((lamp, lamps))) => format!("spot (vehicle lamp {lamp}/{lamps})"),
+                (SpotKind::Fixed, _) => "spot (fixed)".to_string(),
+                (SpotKind::Flashlight, _) => "spot (flashlight)".to_string(),
+                (SpotKind::Vehicle, _) => "spot (vehicle)".to_string(),
+                (SpotKind::Neither, _) => "spot".to_string(),
             }
         } else if self.upward {
-            "upward"
+            "upward".to_string()
         } else {
-            "point"
+            "point".to_string()
         };
+        // (a tinted light's tint after its dimming)
+        let tint = if self.tint == [1.0; 3] { String::new() } else { format!(", tint {:.2},{:.2},{:.2}", self.tint[0], self.tint[1], self.tint[2]) };
         let [pr, pg, pb] = self.power.to_array();
         format!(
-            "{distance:.2} m | at {x:.3},{y:.3},{z:.3} | colour {r:.3},{g:.3},{b:.3} | radius {:.3} | flags {:#x}{}{}{} | tag {tag} | object {object} | {kind}, source {:.3} m, raise {:.3} m, dimming {:.2}, power {pr:.0},{pg:.0},{pb:.0} lm, {}{}",
+            "{distance:.2} m | at {x:.3},{y:.3},{z:.3} | colour {r:.3},{g:.3},{b:.3} | radius {:.3} | flags {:#x}{}{}{} | tag {tag} | object {object} | {kind}, source {:.3} m, raise {:.3} m, dimming {:.2}{tint}, power {pr:.0},{pg:.0},{pb:.0} lm, {}{}",
             light.radius,
             light.definition_flags,
             if light.first_person != 0 { " first person" } else { "" },
@@ -1912,7 +2144,9 @@ fn sync_lights(
     in_solid: Option<Res<crate::bridge::LightsInSolid>>,
     // (each light tag's reading, and what carries each: light_holders)
     mut tags: Local<(HashMap<u32, LightTag>, Option<HashMap<u32, LightHolder>>)>,
-    mut gels: Local<HashMap<u32, Vec<GelBeam>>>,
+    // (each gelled light tag's beams, and each vehicle definition's model
+    // markers for its lamps, LAMP_LIGHTS: none if it has none of them)
+    mut models: Local<(HashMap<u32, Vec<GelBeam>>, HashMap<u32, Option<halo_map::markers::ModelMarkers>>)>,
     // (the projectiles' glows and the contrails', by their tags)
     mut all_glows: Local<(HashMap<u32, Option<([f32; 3], f32, f32)>>, HashMap<u32, Option<([f32; 3], f32, f32)>>)>,
     mut scenario: Local<String>,
@@ -1925,6 +2159,7 @@ fn sync_lights(
     let (test_logged, statics_logged) = &mut *logged;
     let (glows, contrail_glows) = &mut *all_glows;
     let (light_tags, holders) = &mut *tags;
+    let (gels, lamp_models) = &mut *models;
     static LIGHT_LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("HALO_RT_LIGHT_LOG").is_some());
     let snapshot = link.as_ref().and_then(|link| link.latest.as_ref());
     let all_test_lights = test.as_deref().map_or(&[][..], |test| test.lights.as_slice());
@@ -1953,6 +2188,7 @@ fn sync_lights(
         light_tags.clear();
         *holders = None;
         gels.clear();
+        lamp_models.clear();
         glows.clear();
         contrail_glows.clear();
         *scenario = snapshot.scenario_name.clone();
@@ -2115,6 +2351,48 @@ fn sync_lights(
         let vehicle = reading.kind == SpotKind::Vehicle;
         let flashlight = reading.kind == SpotKind::Flashlight;
         let fixed = reading.kind == SpotKind::Fixed;
+        // (a vehicle's lamps, each its own spot light, at its marker on the
+        // light's object as the game posed it this frame: LAMP_LIGHTS; none
+        // found, the one light as before)
+        let lamp_row = tag.lamp.filter(|_| vehicle && spot && !muzzle);
+        let lamps: Vec<LampPlace> = lamp_row
+            .and_then(|row| {
+                let snapshot = snapshot?;
+                let object = snapshot.objects.iter().find(|object| object.object_index == light.object_index)?;
+                let markers = lamp_models
+                    .entry(object.definition_index)
+                    .or_insert_with(|| {
+                        let cache = &level.as_ref()?.builder.cache;
+                        let object_tag = cache.tag(object.definition_index).ok()?;
+                        let definition = halo_map::TagRef { group: object_tag.group, datum: Some(object.definition_index) };
+                        let model = halo_map::objects::object_model(cache, definition).ok().flatten().and_then(|m| m.datum)?;
+                        let markers = halo_map::markers::ModelMarkers::load(cache, model).ok();
+                        let count = markers.as_ref().and_then(|m| m.find(row.marker).map(|i| m.markers[i].instances.len())).unwrap_or(0);
+                        info!(
+                            "vehicle lamps: {}'s model has {count} of the marker {:?}: {}",
+                            object_tag.name,
+                            row.marker,
+                            match (count > 0, row.align) {
+                                (false, _) => "the one spot light",
+                                (true, true) => "a spot light at each, aligned to the foremost (HALO_RT_HOG_LAMPS)",
+                                (true, false) => "a spot light at each, at the markers as they are (HALO_RT_HOG_LAMPS, 4th field 1 aligns them)",
+                            }
+                        );
+                        markers.filter(|_| count > 0)
+                    })
+                    .as_ref()?;
+                let first = object.first_node as usize;
+                let nodes: Vec<halo_map::model::Matrix4x3> = snapshot
+                    .nodes
+                    .get(first..first + object.node_count as usize)?
+                    .iter()
+                    .map(|n| halo_map::model::Matrix4x3 { scale: n.scale, forward: n.forward, left: n.left, up: n.up, position: n.position })
+                    .collect();
+                let found: Vec<halo_map::model::Matrix4x3> =
+                    markers.get_by_name(row.marker, &object.region_permutations, &nodes, false, LAMP_MOST).into_iter().map(|marker| marker.matrix).collect();
+                Some(lamp_places(&found, light.forward, row.forward, row.align))
+            })
+            .unwrap_or_default();
         let ahead = match (muzzle, spot) {
             (true, _) if near_camera.is_some() => MUZZLE_FORWARD,
             (true, _) => OTHERS_MUZZLE_FORWARD,
@@ -2137,7 +2415,8 @@ fn sync_lights(
             POINT_LIGHT_SCALE * upward.map_or(1.0, |upward| upward.share)
         } * dimming;
         let reach2 = if spot && !muzzle { light.radius * SPOT_REFERENCE_REACH } else { light.radius * light.radius };
-        let radiance = Vec3::from(light.color) * RADIANCE_PER_REACH2 * scale * reach2;
+        // (its colour tinted: LIGHT_TINTS)
+        let radiance = Vec3::from(light.color) * Vec3::from(tag.tint) * RADIANCE_PER_REACH2 * scale * reach2;
         let range = light.radius * METERS_PER_WORLD_UNIT * RANGE_PER_RADIUS;
         let radius = if spot { SPOT_RADIUS } else { tag.small.unwrap_or(LIGHT_RADIUS) };
         // (an upward light at its own height, the rest clear of the ground)
@@ -2158,9 +2437,21 @@ fn sync_lights(
         if *LIGHT_LOG {
             let distance = camera.map(|c| Vec3::from(c.position).distance(Vec3::from(light.position)));
             info!(
-                "light at tick {}: position {:?} forward {:?} colour {:?} radius {} cutoff {:.1} falloff {:.1} deg, {distance:?} from the camera (forward {:?}), own {own} muzzle {muzzle} aimed by the camera {} upward {:?} tag {:#x} flags {:#x} object {:#x}; source radius {radius} m raise {raise} m power {power:.1?} lm ({intensity:.1} lm at the emissive scale) dimming {dimming:.3} (by place {by_place:?}) tuned {tune:?} test {test_light}",
+                "light at tick {}: position {:?} forward {:?} colour {:?} radius {} cutoff {:.1} falloff {:.1} deg, {distance:?} from the camera (forward {:?}), own {own} muzzle {muzzle} aimed by the camera {} upward {:?} tag {:#x} flags {:#x} object {:#x}; source radius {radius} m raise {raise} m power {power:.1?} lm ({intensity:.1} lm at the emissive scale) dimming {dimming:.3} (by place {by_place:?}) tint {:?} tuned {tune:?} test {test_light}{}",
                 snapshot.map_or(0, |snapshot| snapshot.game_tick), light.position, light.forward, light.color, light.radius, light.cutoff_angle.to_degrees(), light.falloff_angle.to_degrees(),
-                camera.map(|c| c.forward), near_camera.is_some(), tag.upward, light.definition_index, light.definition_flags, light.object_index
+                camera.map(|c| c.forward), near_camera.is_some(), tag.upward, light.definition_index, light.definition_flags, light.object_index, tag.tint,
+                // (a vehicle's lamps: LAMP_LIGHTS)
+                match (lamp_row, lamps.len()) {
+                    (None, _) => String::new(),
+                    (Some(_), 0) => "; vehicle lamps: none found, the one spot light".to_string(),
+                    (Some(_), n) => format!(
+                        "; vehicle lamps: {n}{}, each {:.1?} lm, markers at {:?}, lights at {:?} m",
+                        if lamp_row.is_some_and(|row| row.align) { " aligned" } else { " at the markers" },
+                        lamp_power(power, n, lamp_row.map_or(1.0, |row| row.share)),
+                        lamps.iter().map(|lamp| lamp.at).collect::<Vec<_>>(),
+                        lamps.iter().map(|lamp| lamp.position).collect::<Vec<_>>()
+                    ),
+                }
             );
         }
         // (a test light, once as built)
@@ -2179,7 +2470,8 @@ fn sync_lights(
         // in b40's notes of 13 November; HALO_RT_ORIGIN_GLOWS=1 the old)
         let at_origin = projectile && light.position == [0.0; 3] && !origin_glows();
         let left_out = dimming <= 0.0 || upward.is_some_and(|upward| upward.share <= 0.0) || at_origin;
-        shown.0.push(ShownLight {
+        let lamps = if left_out { Vec::new() } else { lamps };
+        let shown_light = ShownLight {
             light: *light,
             test: test_light,
             spot,
@@ -2196,7 +2488,24 @@ fn sync_lights(
             static_light: statik.is_some(),
             // (the contrails' glows the only others made here by no tag)
             contrail: !projectile && !test_light && statik.is_none() && light.definition_index == u32::MAX,
-        });
+            tint: tag.tint,
+            lamp: None,
+        };
+        // (a vehicle's lamps one line each, at its marker, with its power)
+        if lamps.is_empty() {
+            shown.0.push(shown_light);
+        } else {
+            let lamp_share = lamp_row.map_or(1.0, |row| row.share);
+            for (index, lamp) in lamps.iter().enumerate() {
+                shown.0.push(ShownLight {
+                    light: Light { position: lamp.at, ..*light },
+                    power: lamp_power(power, lamps.len(), lamp_share),
+                    raise: 0.0,
+                    lamp: Some((index + 1, lamps.len())),
+                    ..shown_light
+                });
+            }
+        }
         if left_out {
             continue;
         }
@@ -2248,7 +2557,31 @@ fn sync_lights(
             }
             continue;
         }
-        if spot {
+        if let Some(row) = lamp_row.filter(|_| !lamps.is_empty()) {
+            // (a vehicle's lamps: a spot light at each, its share of the one
+            // light's power, in the tag's cone times the row's share; each
+            // keyed by the light's own key and its number, so its history
+            // stays with it: LAMP_LIGHTS)
+            let (color, intensity) = LightSource { power: lamp_power(power, lamps.len(), row.share) }.color_and_intensity(settings.emissive_scale);
+            let outer = (light.cutoff_angle * row.cone).clamp(0.01, SPOT_WIDEST);
+            let spot_light = SpotLight {
+                color,
+                intensity,
+                range,
+                radius,
+                outer_angle: outer,
+                inner_angle: (light.falloff_angle * row.cone).clamp(0.0, outer * 0.99),
+                shadow_maps_enabled: false,
+                ..default()
+            };
+            let (definition, object, number) = key(light);
+            for (index, lamp) in lamps.iter().enumerate() {
+                let up = if lamp.forward.y.abs() > 0.99 { Vec3::X } else { Vec3::Y };
+                let transform = Transform::from_translation(lamp.position).looking_to(lamp.forward, up);
+                let lamp_key = (definition, object, LAMP_KEY | (number * LAMP_MOST as u32 + index as u32));
+                place_spot(&mut commands, &mut spots, &mut last_spots, &mut pools.free_spots, &mut pools.spots, lamp_key, spot_light.clone(), transform);
+            }
+        } else if spot {
             let (cutoff, falloff) = if muzzle {
                 (MUZZLE_CUTOFF, MUZZLE_FALLOFF)
             } else if vehicle {
@@ -2380,7 +2713,7 @@ mod tests {
         // (over its table share, whatever the case; other lights not)
         assert_eq!(light_tag(Some(door)).dimming, 2.0 * covenant_door_light());
         assert_eq!(light_tag(Some("LEVELS\\A50\\DEVICES\\SMALL DOOR\\SMALL DOOR LIGHT")).dimming, 2.0 * covenant_door_light());
-        assert_eq!(light_tag(Some("levels\\a10\\devices\\alert_light\\alert_light")).dimming, 0.7);
+        assert_eq!(light_tag(Some("levels\\a10\\devices\\alert_light\\alert_light")).dimming, 0.45);
         assert_eq!(light_tag(Some("scenery\\emitters\\burning_flame\\flame")).dimming, 1.0);
     }
 
@@ -2528,8 +2861,17 @@ mod tests {
             spot_kind,
             static_light: false,
             contrail: false,
+            tint: [1.0; 3],
+            lamp: None,
         };
-        let note = |spot, kind| shown(spot, kind).note(Vec3::ZERO, Some("tag"), None);
+        let note =|spot, kind| shown(spot, kind).note(Vec3::ZERO, Some("tag"), None);
+        // (a vehicle's lamp by its number; a tint after the dimming, none
+        // without one)
+        let lamp = ShownLight { lamp: Some((2, 4)), ..shown(true, SpotKind::Vehicle) };
+        assert!(lamp.note(Vec3::ZERO, Some("tag"), None).contains("| spot (vehicle lamp 2/4), source"));
+        let tinted = ShownLight { tint: [1.0, 0.4, 0.4], ..shown(false, SpotKind::Neither) };
+        assert!(tinted.note(Vec3::ZERO, Some("tag"), None).contains("dimming 1.00, tint 1.00,0.40,0.40, power 1,1,1 lm"));
+        assert!(!note(false, SpotKind::Neither).contains("tint"));
         assert!(note(true, SpotKind::Fixed).contains("| spot (fixed), source 0.150 m, raise 0.000 m, dimming 1.00, power 1,1,1 lm, untuned"));
         assert!(note(true, SpotKind::Flashlight).contains("| spot (flashlight), source"));
         assert!(note(true, SpotKind::Vehicle).contains("| spot (vehicle), source"));
@@ -2627,5 +2969,132 @@ mod tests {
         let torch = StaticLightDef { upper: [0.0, 0.5, 0.9, 0.8], function: None, modifiers: [0.0, 2.0], ..beacon };
         assert_eq!(torch.reading(Follow, 0.0, [0.0; 3]), ([0.5, 0.9, 0.8], 1.0));
         assert_eq!(torch.reading(Fixed(0.2), 0.0, [0.0; 3]), ([0.5, 0.9, 0.8], 1.0));
+    }
+
+    #[test]
+    fn alarm_light_dimmer_and_redder() {
+        let alarm = "levels\\a10\\devices\\alert_light\\alert_light";
+        // (its tag's share, and with the bridge pair's on top)
+        let tabled = LIGHT_DIMMING.iter().find(|(dimmed, _)| dimmed_by(alarm, dimmed)).map(|&(_, share)| share);
+        assert_eq!(tabled, Some(0.45));
+        let none = DimAt { table: true, places: Vec::new() };
+        let pair = light_dim_at_in(&none, &PLACED_LIGHT_DIMMING, "a10", Some(alarm), [0.10, 2.20, 0.99]).unwrap();
+        assert!((tabled.unwrap() * pair - 0.135).abs() < 1e-6);
+        // (the old share by HALO_RT_LIGHT_DIM's part)
+        assert_eq!(light_dim_in(&parse_light_dim("alert_light\\alert_light=0.7"), alarm), Some(0.7));
+        // (its tint by the whole name, without regard to case; d40's is the
+        // same tag; others none)
+        assert_eq!(light_tint_in(&[], alarm), [1.0, 0.4, 0.4]);
+        assert_eq!(light_tint_in(&[], &alarm.to_ascii_uppercase()), [1.0, 0.4, 0.4]);
+        assert_eq!(light_tint_in(&[], "levels\\a10\\devices\\alert_light\\alert_light flare"), [1.0; 3]);
+        assert_eq!(light_tint_in(&[], "scenery\\emitters\\burning_flame\\flame"), [1.0; 3]);
+        assert_eq!(light_tag(Some(alarm)).tint, [1.0, 0.4, 0.4]);
+        assert_eq!(light_tag(None).tint, [1.0; 3]);
+    }
+
+    #[test]
+    fn light_tint_parses_and_matches() {
+        let tints = parse_light_tint(" Alert_Light = 1, 1 ,1 ;flame=0.5,0.6,0.7;bad;=1,1,1;x=1,1;y=1,1,1,1;z=1,a,1;w=inf,1,1;;neg=-1,2,0");
+        assert_eq!(
+            tints,
+            vec![("alert_light".to_string(), [1.0; 3]), ("flame".to_string(), [0.5, 0.6, 0.7]), ("neg".to_string(), [0.0, 2.0, 0.0])]
+        );
+        // (the switch's part wins over the table, the first that matches)
+        assert_eq!(light_tint_in(&tints, "levels\\a10\\devices\\alert_light\\alert_light"), [1.0; 3]);
+        assert_eq!(light_tint_in(&tints, "scenery\\emitters\\burning_flame\\FLAME"), [0.5, 0.6, 0.7]);
+        assert_eq!(light_tint_in(&tints, "vehicles\\ghost\\ghost bolt"), [1.0; 3]);
+        // (a part that matches nothing leaves the table's)
+        assert_eq!(light_tint_in(&parse_light_tint("flame=0,0,0"), "levels\\a10\\devices\\alert_light\\alert_light"), [1.0, 0.4, 0.4]);
+    }
+
+    #[test]
+    fn lamp_setting_parses_and_rows_match() {
+        assert_eq!(parse_lamp_setting(None), LampSetting::Table);
+        assert_eq!(parse_lamp_setting(Some(" 0 ")), LampSetting::Off);
+        assert_eq!(parse_lamp_setting(Some("0.3, 0.8 ,0.5")), LampSetting::Tuned { forward: 0.3, cone: 0.8, share: 0.5, align: None });
+        assert_eq!(parse_lamp_setting(Some("-0.1,-1,-2")), LampSetting::Tuned { forward: -0.1, cone: 0.0, share: 0.0, align: None });
+        assert_eq!(parse_lamp_setting(Some("0.15,0.6,1, 0 ")), LampSetting::Tuned { forward: 0.15, cone: 0.6, share: 1.0, align: Some(false) });
+        assert_eq!(parse_lamp_setting(Some("0.15,0.6,1,1")), LampSetting::Tuned { forward: 0.15, cone: 0.6, share: 1.0, align: Some(true) });
+        for bad in ["", "1", "1,2", "1,2,3,4", "1,2,3,0.5", "1,2,3,1,1", "x,1,1", "inf,1,1"] {
+            assert_eq!(parse_lamp_setting(Some(bad)), LampSetting::Table, "{bad:?}");
+        }
+        let hog = "vehicles\\warthog\\headlights light";
+        let row = lamp_row_in(LampSetting::Table, hog).unwrap();
+        assert_eq!((row.marker, row.forward, row.cone, row.share, row.align), ("headlights", 0.15, VEHICLE_SPOT_CONE, 1.0, false));
+        assert_eq!(lamp_row_in(LampSetting::Table, "VEHICLES\\WARTHOG\\HEADLIGHTS LIGHT"), Some(row));
+        assert_eq!(lamp_row_in(LampSetting::Off, hog), None);
+        // (tuned: the alignment the row's unless given)
+        assert_eq!(
+            lamp_row_in(LampSetting::Tuned { forward: 0.3, cone: 0.8, share: 0.5, align: None }, hog),
+            Some(LampRow { forward: 0.3, cone: 0.8, share: 0.5, ..row })
+        );
+        assert_eq!(
+            lamp_row_in(LampSetting::Tuned { forward: 0.3, cone: 0.8, share: 0.5, align: Some(true) }, hog),
+            Some(LampRow { forward: 0.3, cone: 0.8, share: 0.5, align: true, ..row })
+        );
+        // (other lights none: the lens flare, the Scorpion's own)
+        assert_eq!(lamp_row_in(LampSetting::Table, "vehicles\\warthog\\headlights"), None);
+        assert_eq!(lamp_row_in(LampSetting::Table, "vehicles\\scorpion\\headlight scorpion"), None);
+    }
+
+    #[test]
+    fn lamps_split_the_light() {
+        let marker = |position: [f32; 3], forward: [f32; 3]| halo_map::model::Matrix4x3 {
+            scale: 1.0,
+            forward,
+            left: [0.0, 1.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            position,
+        };
+        // (the Warthog's four at rest, along +x as its light)
+        let markers = [
+            marker([0.266, 0.140, 0.738], [1.0, 0.0, 0.0]),
+            marker([0.927, -0.068, 0.445], [1.0, 0.0, 0.0]),
+            marker([0.927, 0.064, 0.445], [1.0, 0.0, 0.0]),
+            marker([0.266, -0.142, 0.738], [1.0, 0.0, 0.0]),
+        ];
+        // (at the markers as they are)
+        let places = lamp_places(&markers, [1.0, 0.0, 0.0], 0.15, false);
+        assert_eq!(places.len(), 4);
+        let forward = Vec3::from(halo_to_bevy([1.0, 0.0, 0.0], 1.0));
+        for (place, marker) in places.iter().zip(&markers) {
+            assert_eq!(place.at, marker.position);
+            assert!(place.forward.distance(forward) < 1e-6);
+            let at = Vec3::from(halo_to_bevy(marker.position, METERS_PER_WORLD_UNIT));
+            assert!(place.position.distance(at + forward * 0.15) < 1e-5);
+        }
+        // (aligned: the upper pair brought forward to the low pair's plane,
+        // x 0.927, its sideways and upward offsets kept; the low pair where
+        // it was; `at` the markers' own)
+        let aligned = lamp_places(&markers, [1.0, 0.0, 0.0], 0.15, true);
+        let moved = |p: [f32; 3]| Vec3::from(halo_to_bevy(p, METERS_PER_WORLD_UNIT)) + forward * 0.15;
+        let expected = [[0.927, 0.140, 0.738], [0.927, -0.068, 0.445], [0.927, 0.064, 0.445], [0.927, -0.142, 0.738]];
+        for ((place, marker), expected) in aligned.iter().zip(&markers).zip(expected) {
+            assert_eq!(place.at, marker.position);
+            assert!(place.position.distance(moved(expected)) < 1e-5, "{place:?} {expected:?}");
+        }
+        // (along a turned light's forward: the plane is across that
+        // forward, a marker behind moved along it, one beside kept)
+        let diagonal = Vec3::new(1.0, 1.0, 0.0).normalize();
+        let turned = lamp_places(&[marker([1.0, 1.0, 0.0], [0.0; 3]), marker([0.0, 0.0, 0.0], [0.0; 3]), marker([2.0, 0.0, 0.0], [0.0; 3])], diagonal.to_array(), 0.0, true);
+        let at = |p: Vec3| Vec3::from(halo_to_bevy(p.to_array(), METERS_PER_WORLD_UNIT));
+        assert!(turned[0].position.distance(at(Vec3::new(1.0, 1.0, 0.0))) < 1e-5);
+        assert!(turned[1].position.distance(at(diagonal * 2f32.sqrt())) < 1e-5);
+        assert!(turned[2].position.distance(at(Vec3::new(2.0, 0.0, 0.0))) < 1e-5);
+        // (a marker's own forward within 45 degrees of the light's taken,
+        // one further off the light's)
+        let tilted = [0.9f32, 0.3, 0.0];
+        let along = Vec3::from(halo_to_bevy(Vec3::from(tilted).normalize().to_array(), 1.0));
+        assert!(lamp_places(&[marker([0.0; 3], tilted)], [1.0, 0.0, 0.0], 0.0, true)[0].forward.distance(along) < 1e-5);
+        assert!(lamp_places(&[marker([0.0; 3], [0.0, 1.0, 0.0])], [1.0, 0.0, 0.0], 0.0, true)[0].forward.distance(forward) < 1e-6);
+        // (none found: none, the one light kept)
+        assert!(lamp_places(&[], [1.0, 0.0, 0.0], 0.15, true).is_empty());
+        // (N lamps at 1/N of the one light's power times the share; none
+        // the one light's)
+        let power = Vec3::new(400.0, 400.0, 480.0);
+        assert_eq!(lamp_power(power, 4, 1.0), power / 4.0);
+        assert_eq!(lamp_power(power, 4, 1.0) * 4.0, power);
+        assert_eq!(lamp_power(power, 2, 0.5), power / 4.0);
+        assert_eq!(lamp_power(power, 0, 0.5), power);
     }
 }

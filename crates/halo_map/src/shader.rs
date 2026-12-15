@@ -506,6 +506,38 @@ pub struct Reflection {
     pub mask: SpecularMask,
 }
 
+/// A `shader_environment`'s reflection pass as the game draws it
+/// (rasterizer_xbox_environment.c's `_rasterizer_environment_reflection_draw`):
+/// its cube map looked up along the view reflected about the surface, added
+/// over the lit surface where its specular mask says, tinted and scaled
+/// between the view-parallel and view-perpendicular settings by how squarely
+/// the camera faces it.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvironmentReflection {
+    /// `specular.view_perpendicular_color` and `view_parallel_color`.
+    pub perpendicular_color: [f32; 3],
+    pub parallel_color: [f32; 3],
+    /// `reflection.view_perpendicular_brightness` and
+    /// `view_parallel_brightness`.
+    pub perpendicular_brightness: f32,
+    pub parallel_brightness: f32,
+    /// `reflection.type`: 0 bumped cube map, 1 flat cube map, 2 bumped
+    /// radiosity (the game draws a flat one where the shader has no bump
+    /// map, or its bump map is its specular mask).
+    pub kind: i16,
+    /// `reflection.lightmap_brightness_scale`: below 1, the game dims the
+    /// reflection where the lightmap is dark, to this much in the dark.
+    pub lightmap_brightness_scale: f32,
+    /// The environment flag `bump map is specular mask`
+    /// (`_shader_environment_bump_map_is_specular_mask_bit`): the bump map's
+    /// colour multiplies the reflection, and is no bump map.
+    pub bump_map_is_specular_mask: bool,
+    pub cube_map: Option<TagRef>,
+    /// `specular.brightness`: the game's specular light pass (a dynamic
+    /// light's highlight, tinted by the specular colours) scales by it.
+    pub specular_brightness: f32,
+}
+
 /// `shader_transparent_glass`: a tinted, reflective see-through surface.
 #[derive(Debug, Clone, Copy)]
 pub struct Glass {
@@ -709,6 +741,8 @@ pub struct ShaderInfo {
     /// `shader_environment`'s diffuse layers.
     pub environment: Option<EnvironmentDiffuse>,
     pub reflection: Option<Reflection>,
+    /// `shader_environment`'s reflection pass (see [`EnvironmentReflection`]).
+    pub environment_reflection: Option<EnvironmentReflection>,
     pub glass: Option<Glass>,
     pub water: Option<Water>,
     /// `shader_environment`'s self-illumination animation (with a map).
@@ -762,6 +796,7 @@ pub fn shader_info(cache: &CacheFile, reference: TagRef) -> Result<Option<Shader
         change_color: None,
         environment: None,
         reflection: None,
+        environment_reflection: None,
         glass: None,
         water: None,
         self_illumination_animation: None,
@@ -823,6 +858,18 @@ pub fn shader_info(cache: &CacheFile, reference: TagRef) -> Result<Option<Shader
                     Some(EnvironmentType::Blended) => SpecularMask::None,
                     _ => SpecularMask::BaseAlpha,
                 },
+            });
+            // (environment flag bit 1: the bump map is the specular mask)
+            info.environment_reflection = Some(EnvironmentReflection {
+                perpendicular_color: root.vec3(specular + sp::VIEW_PERPENDICULAR_COLOR)?,
+                parallel_color: root.vec3(specular + sp::VIEW_PARALLEL_COLOR)?,
+                perpendicular_brightness: root.f32(reflection + r::VIEW_PERPENDICULAR_BRIGHTNESS)?,
+                parallel_brightness: root.f32(reflection + r::VIEW_PARALLEL_BRIGHTNESS)?,
+                kind: root.i16(reflection + r::TYPE)?,
+                lightmap_brightness_scale: root.f32(reflection + r::LIGHTMAP_BRIGHTNESS_SCALE)?,
+                bump_map_is_specular_mask: root.u16(e::FLAGS)? & 2 != 0,
+                cube_map: present(root.reference(reflection + r::CUBE_MAP)?),
+                specular_brightness: root.f32(specular + sp::BRIGHTNESS)?,
             });
         }
         info.self_illumination_map = present(root.reference(e::SELF_ILLUMINATION_MAP)?);

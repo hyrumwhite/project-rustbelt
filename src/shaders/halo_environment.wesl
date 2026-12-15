@@ -22,11 +22,43 @@
 // and its plasma, the "off" colour with the "on" where the map's alpha is
 // near the plasma function's value (the band, from the game's own combiner
 // program). The material's emissive (a bake of the "on" colours) is scaled
-// by the animated self-illumination over the baked.
+// by the animated self-illumination over the baked, each saturated as the
+// game's combiners saturate their sum, the ratio taken to linear light (the
+// bake is the base map times the self-illumination in gamma space, an sRGB
+// texture) unless flag 4096 is clear (HALO_RT_GLOW_RATIO_GAMMA=0, the old).
+//
+// The sheen (flag 256, crate::level::sheen): the game's reflection pass
+// (_rasterizer_environment_reflection_draw) added to the camera's emissive,
+// in its 8-bit gamma space: with f the square of the surface's normal
+// against the camera's forward, the cube map c (along the view reflected
+// about the bumped or the surface's normal) gives
+//   mix(c^8, c, mix(parallel colour, perpendicular colour, f))
+//     * mix(parallel brightness, perpendicular brightness, f)
+//     * the specular mask the game's earlier passes left in alpha,
+//     * mix(lightmap brightness scale, 1, L) under the lightmap (flag 8192)
+// added (in gamma space, as the game adds it to its frame) over the
+// surface's colour times its lightmap (or lit at 1 without flag 8192), the
+// difference taken to linear light and into the emissive's units, times
+// the gain.
+//
+// The gloss (flag 16384, crate::level::gloss): the same specular mask m,
+// times the shader's weight and strength (gloss.x), saturated (and raised to
+// gloss_tint.a) to g, moves the material toward a satin, tinted metal for
+// the traced reflections and the lights' highlights:
+//   roughness = min(r, mix(r, gloss.y, g))
+//   metallic  = min(max(k, mix(k, gloss.z, g * s)), max(k, 1 - max(b) * (1 - k)))
+//   base      = b * (1 - k) / (1 - metallic) * mix(1, tint, g * s * gloss.w)
+// with r, k, b the material's own (the diffuse's brightness kept against
+// the added metallic), s = 1 - (max(b) - min(b)) / max(b) how grey the base
+// is (a coloured base takes the smoothness alone), the tint the specular
+// perpendicular colour in linear light at a luminance of 1 (a filter: a
+// white tint leaves the colour as it is, a grey base keeps its luminance).
+// Where m is 0 nothing changes.
 
 import bevy_pbr::render::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::alpha_discard,
+    mesh_view_bindings::view,
 };
 // the time (the prepass binds the globals at 1, which nothing of bevy_pbr's
 // declares for it)
@@ -68,6 +100,19 @@ struct HaloEnvironment {
     texture_animation: vec4<f32>,
     // 64 samples, 0 to 0.1 from the plasma's value
     plasma_band: array<vec4<f32>, 16>,
+    // the sheen (flag 256): the view-perpendicular colour and brightness,
+    // the view-parallel's, and x the emissive's units, y the gain, z 1 for
+    // the term alone in linear light (not over the surface's colour)
+    sheen_perpendicular: vec4<f32>,
+    sheen_parallel: vec4<f32>,
+    sheen: vec4<f32>,
+    // the gloss (flag 16384): x the mask's scale, y the full gloss's
+    // perceptual roughness, z its metallic, w how far the tint filters its
+    // base colour; the tint (rgb, linear, a luminance of 1) and a the power
+    // the saturated mask is raised to; flag 32768 the gloss shown
+    // (HALO_RT_GLOSS_VIEW=1)
+    gloss: vec4<f32>,
+    gloss_tint: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> halo: HaloEnvironment;
@@ -84,6 +129,10 @@ struct HaloEnvironment {
 @group(constants::MATERIAL_BIND_GROUP) @binding(111) var self_illumination_map: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(112) var self_illumination_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(113) var periodic_tables: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(114) var sheen_cube: texture_cube<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(115) var sheen_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(116) var lightmap_page: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(117) var lightmap_sampler: sampler;
 
 // periodic_functions.c's periodic_function_evaluate: the function's table at
 // time * 25.6, between its samples (the slides wrapping round)
@@ -129,6 +178,22 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
+// the reflection pass's term in the game's gamma space (see the top): `n`
+// the normal the cube map is looked up about, `nv` the view term's cosine
+fn sheen_term(n: vec3<f32>, v: vec3<f32>, nv: f32) -> vec3<f32> {
+    let f = saturate(nv) * saturate(nv);
+    // the view reflected, in the game's axes (Bevy's (x, y, z) is its
+    // (x, -z, y)), as halo_transparent.wesl's cube maps
+    let r = reflect(-v, n);
+    let cube = to_gamma(textureSample(sheen_cube, sheen_sampler, vec3<f32>(r.x, -r.z, r.y)).rgb);
+    let c2 = cube * cube;
+    let c4 = c2 * c2;
+    let c8 = c4 * c4;
+    let tint = mix(halo.sheen_parallel.rgb, halo.sheen_perpendicular.rgb, f);
+    let brightness = mix(halo.sheen_parallel.a, halo.sheen_perpendicular.a, f);
+    return saturate(mix(c8, cube, tint)) * brightness;
+}
+
 // _detail_map_function_*: double biased multiply, multiply, double biased add
 fn detail_combine(a: vec3<f32>, b: vec3<f32>, function: u32) -> vec3<f32> {
     switch function {
@@ -165,9 +230,19 @@ fn fragment(
         let primary = mix(off[0].rgb, on[0].rgb, primary_value);
         let secondary = mix(off[1].rgb, on[1].rgb, secondary_value);
         let plasma = off[2].rgb + on[2].rgb * plasma_band(map.a, plasma_value);
-        let animated = map.r * primary + map.g * secondary + map.b * plasma;
-        let baked = map.r * on[0].rgb + map.g * on[1].rgb + map.b * on[2].rgb;
-        let ratio = select(animated / max(baked, vec3<f32>(1e-4)), vec3<f32>(0.0), baked < vec3<f32>(1e-4));
+        var animated = map.r * primary + map.g * secondary + map.b * plasma;
+        var baked = map.r * on[0].rgb + map.g * on[1].rgb + map.b * on[2].rgb;
+        var ratio: vec3<f32>;
+        if (halo.modes.w & 4096u) != 0u {
+            // (saturated as the game's combiners and the bake; the bake's
+            // gamma-space product in linear light)
+            animated = saturate(animated);
+            baked = min(baked, vec3<f32>(1.0));
+            let gamma_ratio = select(animated / max(baked, vec3<f32>(1e-4)), vec3<f32>(0.0), baked < vec3<f32>(1e-4));
+            ratio = pow(gamma_ratio, vec3<f32>(2.2));
+        } else {
+            ratio = select(animated / max(baked, vec3<f32>(1e-4)), vec3<f32>(0.0), baked < vec3<f32>(1e-4));
+        }
         pbr_input.material.emissive = vec4<f32>(pbr_input.material.emissive.rgb * min(ratio, vec3<f32>(16.0)), pbr_input.material.emissive.a);
     }
     let base = textureSample(base_map, base_sampler, uv);
@@ -217,6 +292,55 @@ fn fragment(
     }
 }
 
+    // the specular mask the game's passes leave in the frame's alpha: the
+    // base map's times the detail maps' (normal type), the detail maps'
+    // mixed by the base's (blended), the base map's (blended base
+    // specular), each times the micro detail's (for the sheen and the gloss)
+    var specular_mask: f32;
+    switch halo.modes.x {
+        case 1u: { specular_mask = mix(secondary.a, primary.a, base.a); }
+        case 2u: { specular_mask = base.a; }
+        default: { specular_mask = base.a * ((1.0 - secondary.a) * secondary.a + secondary.a * primary.a); }
+    }
+    specular_mask *= micro.a;
+
+    // the gloss (see the top): toward a satin, tinted metal where the mask is
+    if (halo.modes.w & 16384u) != 0u {
+        var m = specular_mask;
+        // (and the bump map's colour where it is the mask)
+        if (halo.modes.w & 2048u) != 0u {
+            m *= dot(bump.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        }
+        let g = pow(saturate(m * halo.gloss.x), halo.gloss_tint.a);
+        let roughness = pbr_input.material.perceptual_roughness;
+        let metallic = pbr_input.material.metallic;
+        // the metal and the tint only on a greyish base (a coloured metal's
+        // reflection, taken from the diffuse layer per channel, greyed and
+        // dimmed a10's yellow console keys), and no more metallic than
+        // leaves the diffuse's colour reachable; a saturated base turns a
+        // smoother dielectric alone
+        let base_colour = pbr_input.material.base_color.rgb;
+        let brightest = max(max(base_colour.r, base_colour.g), base_colour.b);
+        let darkest = min(min(base_colour.r, base_colour.g), base_colour.b);
+        let grey = 1.0 - (brightest - darkest) / max(brightest, 1e-4);
+        let reachable = max(metallic, 1.0 - brightest * (1.0 - metallic));
+        let glossy_metallic = min(max(metallic, mix(metallic, halo.gloss.z, g * grey)), reachable);
+        let kept = base_colour * ((1.0 - metallic) / max(1.0 - glossy_metallic, 1e-3));
+        pbr_input.material.perceptual_roughness = min(roughness, mix(roughness, halo.gloss.y, g));
+        pbr_input.material.metallic = glossy_metallic;
+        pbr_input.material.base_color = vec4<f32>(min(kept * mix(vec3<f32>(1.0), halo.gloss_tint.rgb, g * grey * halo.gloss.w), vec3<f32>(1.0)), pbr_input.material.base_color.a);
+        // (HALO_RT_GLOSS_VIEW=1: g as the emissive, the rest black)
+        if (halo.modes.w & 32768u) != 0u {
+            pbr_input.material.base_color = vec4<f32>(vec3<f32>(0.0), pbr_input.material.base_color.a);
+            pbr_input.material.metallic = 0.0;
+            pbr_input.material.perceptual_roughness = 1.0;
+            // (a threshold under 1, sheen.y: white where g reaches it, a
+            // tenth of g elsewhere)
+            let shown = select(g, select(g * 0.1, 1.0, g >= halo.sheen.y), halo.sheen.y < 1.0);
+            pbr_input.material.emissive = vec4<f32>(vec3<f32>(shown * halo.sheen.x), pbr_input.material.emissive.a);
+        }
+    }
+
     pbr_input.material.base_color = alpha_discard(
         pbr_input.material.flags,
         pbr_input.material.alpha_cutoff,
@@ -225,6 +349,57 @@ fn fragment(
 
     var out: FragmentOutput;
 @if(PREPASS_PIPELINE) {
+    if (halo.modes.w & 256u) != 0u {
+        var surface = normalize(in.world_normal);
+        if !is_front {
+            surface = -surface;
+        }
+        // (pbr_input.N: the bump map's normal, where there is one)
+        let bumped = pbr_input.N;
+        let v = pbr_input.V;
+        let n = select(surface, bumped, (halo.modes.w & 512u) != 0u);
+        var nv: f32;
+        if (halo.modes.w & 1024u) != 0u {
+            // against the camera's forward, as the game's constant C0 (the
+            // view space's +z is the camera's back)
+            nv = dot(n, view.world_from_view[2].xyz);
+        } else {
+            nv = dot(select(bumped, surface, (halo.modes.w & 2048u) != 0u), v);
+        }
+        // the specular mask (above; the bump map's colour where it is the
+        // mask multiplies the term below)
+        var mask = specular_mask;
+        // the lightmap (flag 8192, crate::level::sheen_lightmap): the game's
+        // reflection_lightmap_mask pass, the mask times mix(scale, 1, L)
+        // where the scale (sheen.w) is under 1, and the frame the sheen is
+        // added to, the colour times the lightmap; else the colour lit at 1
+        var over = colour;
+@if(VERTEX_UVS_B) {
+        if (halo.modes.w & 8192u) != 0u {
+            let lightmap = textureSample(lightmap_page, lightmap_sampler, in.uv_b).rgb;
+            if halo.sheen.w < 1.0 {
+                let l = saturate(dot(lightmap, vec3<f32>(0.502, 0.690, 0.314)));
+                mask *= mix(halo.sheen.w, 1.0, l);
+            }
+            over = saturate(colour * lightmap);
+        }
+}
+        var term = sheen_term(n, v, nv) * mask;
+        if (halo.modes.w & 2048u) != 0u {
+            term *= bump.rgb;
+        }
+        // in linear light: what it adds in the game's gamma space over that
+        // frame (saturating at white), or (sheen.z, HALO_RT_SHEEN_LINEAR=1)
+        // the term alone
+        var emitted: vec3<f32>;
+        if halo.sheen.z > 0.5 {
+            emitted = to_linear(term);
+        } else {
+            emitted = to_linear(min(over + term, vec3<f32>(1.0))) - to_linear(over);
+        }
+        emitted *= halo.sheen.x * halo.sheen.y;
+        pbr_input.material.emissive = vec4<f32>(pbr_input.material.emissive.rgb + emitted, pbr_input.material.emissive.a);
+    }
     out = deferred_output(in, pbr_input);
     // a pearl coat (PEARL_COAT): Solarik's G-buffer flag for its second
     // thin film (lommel_math.wesl's pearl_coat_gbuffer)

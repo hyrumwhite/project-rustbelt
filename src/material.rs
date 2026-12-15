@@ -168,6 +168,25 @@ pub struct HaloEnvironmentParams {
     pub texture_animation: Vec4,
     /// The plasma's band, `PLASMA_BAND_SAMPLES` of it, 4 to a vector.
     pub plasma_band: [Vec4; PLASMA_BAND_SAMPLES / 4],
+    /// The reflection pass's sheen (`ENVIRONMENT_SHEEN`, see
+    /// `crate::level::sheen`): the view-perpendicular colour (rgb) and
+    /// brightness (a), the view-parallel's, and x the emissive's units (a
+    /// self-illumination of 1: `level::SELF_ILLUMINATION_RADIANCE` times the
+    /// emissive scale, kept by `level::update_sheen_units`), y the gain, z 1
+    /// for the term alone in linear light (`HALO_RT_SHEEN_LINEAR=1`), w the
+    /// reflection's lightmap brightness scale (with `SHEEN_LIGHTMAP`).
+    pub sheen_perpendicular: Vec4,
+    pub sheen_parallel: Vec4,
+    pub sheen: Vec4,
+    /// The gloss (`ENVIRONMENT_GLOSS`, see `crate::level::gloss`): x the
+    /// strength times the shader's weight (the mask's scale), y the
+    /// perceptual roughness and z the metallic a full mask reaches, w how far
+    /// the tint filters the base colour there.
+    pub gloss: Vec4,
+    /// The gloss's tint: the specular view-perpendicular colour in linear
+    /// light, at a luminance of 1 (rgb); a the power the saturated mask is
+    /// raised to (under 1 lifts a faint mask).
+    pub gloss_tint: Vec4,
 }
 
 /// `shader_environment`'s diffuse layers (see `halo_environment.wesl`).
@@ -206,6 +225,17 @@ pub struct HaloEnvironment {
     /// [`PERIODIC_TABLES`].
     #[texture(113)]
     pub periodic_tables: Handle<Image>,
+    /// The shader's reflection cube map, with `ENVIRONMENT_SHEEN` (sRGB, as
+    /// [`cube_map_image`] makes it); [`neutral_cube`] otherwise.
+    #[texture(114, dimension = "cube")]
+    #[sampler(115)]
+    pub sheen_cube: Handle<Image>,
+    /// The BSP's lightmap page under the surface (stored values, linear
+    /// filtered, clamped), with `SHEEN_LIGHTMAP`, read at the mesh's second
+    /// texture coordinates; a stand-in otherwise (never read).
+    #[texture(116)]
+    #[sampler(117)]
+    pub lightmap: Handle<Image>,
 }
 
 /// `HaloEnvironmentParams::modes.w` bits.
@@ -227,6 +257,35 @@ pub const PLAIN_COAT: u32 = 1 << 6;
 /// A thin-film coat whose lobe takes Solarik's sharp rule (the Elites'
 /// armour): the G-buffer's flag bits 30 and 31 both.
 pub const SHARP_COAT: u32 = 1 << 7;
+/// The game's reflection pass added to the camera's emissive (the sheen:
+/// `crate::level::sheen`), from `sheen_cube` and the `sheen*` params.
+pub const ENVIRONMENT_SHEEN: u32 = 1 << 8;
+/// The sheen's cube map looked up about the bumped normal (the game's bumped
+/// cube map and bumped radiosity types, with a bump map); the flat type's
+/// about the surface's own.
+pub const SHEEN_BUMPED: u32 = 1 << 9;
+/// The sheen's view term from the camera's forward direction (the game's
+/// constant `C0`: the bumped types, or a shader without a bump map); from the
+/// pixel's own view direction otherwise (a flat type over a bump map).
+pub const SHEEN_FORWARD: u32 = 1 << 10;
+/// The bump map is the shader's specular mask (its colour multiplies the
+/// sheen; it is no bump map).
+pub const SHEEN_BUMP_MASK: u32 = 1 << 11;
+/// The animated self-illumination's ratio (animated over baked) saturated as
+/// the game's combiners saturate it and taken to linear light (see
+/// `crate::level::glow_ratio_old`).
+pub const ENVIRONMENT_GLOW_GAMMA: u32 = 1 << 12;
+/// The sheen masked by the lightmap as the game's
+/// `reflection_lightmap_mask` pass masks it, and laid over the frame the
+/// game's lightmap made (`lightmap`, the mesh's `ATTRIBUTE_UV_1`; see
+/// `crate::level::sheen_lightmap`).
+pub const SHEEN_LIGHTMAP: u32 = 1 << 13;
+/// The gloss: the camera's roughness, metallic and base colour moved by the
+/// game's specular mask toward a satin, tinted metal (`gloss` and
+/// `gloss_tint`; see `crate::level::gloss`).
+pub const ENVIRONMENT_GLOSS: u32 = 1 << 14;
+/// The gloss shown in place of the surface (`HALO_RT_GLOSS_VIEW=1`).
+pub const GLOSS_VIEW: u32 = 1 << 15;
 
 const SHADER: &str = "embedded://halo_rt/shaders/halo_environment.wesl";
 

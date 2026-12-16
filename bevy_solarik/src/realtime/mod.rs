@@ -192,14 +192,21 @@ pub struct SolarikLighting {
     /// Set to true to delete the saved temporal history (past frames).
     ///
     /// Useful for preventing ghosting when the history is no longer
-    /// representative of the current frame, such as in sudden camera cuts.
+    /// representative of the current frame, such as a change of scene.
     /// Discards both screen-space reservoirs and world-cache history, so it is
-    /// also suitable after coordinate-origin or material discontinuities.
+    /// also suitable after coordinate-origin or material discontinuities; a
+    /// camera cut in the same place wants `reset_view`, which keeps the cache.
     /// GPU allocations and the camera entity are retained.
     ///
     /// After setting this to true, it will automatically be toggled
     /// back to false at the end of the frame.
     pub reset: bool,
+    /// Set to true to delete the screen-space history alone (ReSTIR DI's and
+    /// GI's reservoirs, the GI guide's neighbours, lit fog's history: what is
+    /// reprojected by pixel), keeping the world cache, which is in world
+    /// space and holds across a camera cut in the same place. Reset bit 3 in
+    /// the shaders. `reset` covers it. Toggled back to false like `reset`.
+    pub reset_view: bool,
     /// Set to true for a scene that changes all the time (a game: lights
     /// culled, moving and flashing, emissive and occluding objects in
     /// motion): its changes keep the temporal history instead of discarding
@@ -215,6 +222,7 @@ impl Default for SolarikLighting {
     fn default() -> Self {
         Self {
             reset: true, // No temporal history on the first frame
+            reset_view: false,
             dynamic_scene: false,
         }
     }

@@ -54,6 +54,9 @@ import bevy_solarik::realtime::world_cache_query::world_cache_slot_light;
 import bevy_solarik::realtime::world_cache_query::world_cache_slot_probabilities;
 import bevy_solarik::realtime::world_cache_query::world_cache_slot_light_probability;
 import bevy_solarik::realtime::world_cache_query::world_cache_draw_slot;
+@if((DI_CELL_LIGHTS && (DI_COLD_TILES || DI_SEED_CELLS))) import bevy_solarik::realtime::realtime_bindings::world_cache_radiance;
+@if((DI_CELL_LIGHTS && DI_SEED_CELLS)) import bevy_solarik::realtime::world_cache_query::world_cache_slots_found;
+@if((DI_CELL_LIGHTS && (DI_COLD_TILES || DI_SEED_CELLS))) import bevy_solarik::realtime::tuning::DI_COLD_CELL_SAMPLES;
 import bevy_solarik::scene::sampling::LIGHT_SAMPLE_DIRECTIONAL;
 import bevy_pbr::render::utils::rand_u;
 import bevy_solarik::scene::raytracing_scene_bindings::previous_frame_light_id_translations;
@@ -196,6 +199,49 @@ fn sun_soft_faces_view(pixel_id: vec2<u32>, depth: f32, world_position: vec3<f32
 // pixel_keeps_side; set where each entry point resolves its pixel)
 var<private> di_pixel_keep: bool = false;
 
+// DI_SEED_CELLS: the pixel's young world cache cell (fewer than
+// DI_COLD_CELL_SAMPLES samples), -1 for none, and its light slots as read.
+// A light in sight of the pixel goes in the cell's slots, weighed as the
+// cell's own search weighs what it finds (light_ris.wesl's seen_weight): the
+// cell's update and the pixels on it draw from it from the next frame. The
+// cells search the level's light tiles, drawn by power, and a small room's
+// own lights among a level's hundreds were found in tens of frames after a
+// reset or a cut to cells not made yet: a10's escape pod near black for
+// about six frames and its main light in few cells' slots for some twenty.
+// The pixels find them sooner, and spatial reuse spreads what one finds to
+// its neighbours, which give it to their cells. (Pixels on one cell write
+// it together, the last write kept; any one's light is in sight of a point
+// on the cell's surface.)
+@if(DI_SEED_CELLS)
+var<private> di_seed_cell: i32 = -1;
+@if(DI_SEED_CELLS)
+var<private> di_seed_slots: vec4<u32>;
+
+@if((DI_CELL_LIGHTS && DI_SEED_CELLS))
+fn seed_cell_slots(light_sample: LightSample, world_position: vec3<f32>, world_normal: vec3<f32>) {
+    if di_seed_cell < 0 { return; }
+    let light_id = light_sample.light_id >> 16u;
+    if light_id >= arrayLength(&light_sources) { return; }
+    let light_source = light_sources[light_id];
+    if light_source.kind == LIGHT_SOURCE_KIND_DIRECTIONAL { return; }
+    let resolved = resolve_light_sample(light_sample, light_source);
+    let contribution = calculate_resolved_light_contribution(resolved, world_position, world_normal);
+    let weight = luminance(contribution.radiance * saturate(dot(contribution.wi, world_normal))) * resolved.inverse_pdf * view.exposure;
+    if !is_finite_f32(weight) || !(weight > 0.0) { return; }
+    let slots = world_cache_slots_found(di_seed_slots, light_id, weight);
+    world_cache_light_slots[di_seed_cell] = slots;
+@if(CACHE_FIRST_LIGHT) {
+    // (a cell's first light: the samples it took before dropped, its next
+    // update replacing them, as world_cache_update's sample_di does; not a
+    // warm start's, whose count is not a whole number)
+    if all(di_seed_slots == vec4(WORLD_CACHE_NO_LIGHT)) {
+        let samples = world_cache_radiance[di_seed_cell].a;
+        if fract(samples) == 0.0 { world_cache_radiance[di_seed_cell].a = 0.0; }
+    }
+}
+    di_seed_slots = slots;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_invocation_id) global_id: vec3<u32>) {
     if any(global_id.xy >= vec2u(view.main_pass_viewport.zw)) { return; }
@@ -224,6 +270,20 @@ fn initial_and_temporal(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin
         temporal.reservoir, temporal.world_position, temporal.world_normal, temporal.lobe, &rng);
 
     store_reservoir_b(global_id.xy, merge_result.merged_reservoir);
+@if((DI_CELL_LIGHTS && DI_SEED_CELLS)) {
+    // (DI_SEED_CELLS: the history's light too, which carries the
+    // neighbours' finds of the spatial reuse, in sight by a ray of its own,
+    // on a young cell's pixels only)
+    let merged = merge_result.merged_reservoir;
+    if di_seed_cell >= 0 && reservoir_valid(merged) && merged.sample.light_id != initial_reservoir.sample.light_id
+        && merge_result.selected_light_world_position.w != LIGHT_SAMPLE_DIRECTIONAL {
+        let transmission = trace_surface_light_transmission(surface_ray_origin(surface.world_position, surface.world_normal, view.world_position, 0.0, di_pixel_keep),
+            merge_result.selected_light_world_position);
+        if max(transmission.r, max(transmission.g, transmission.b)) > 0.0 {
+            seed_cell_slots(merged.sample, surface.world_position, surface.world_normal);
+        }
+    }
+}
 }
 @if(VISUALIZE_DI_PICK) {
     textureStore(view_output, global_id.xy, vec4(debug_di_pick, 1.0));
@@ -408,6 +468,15 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
         if sun_probability < 0.999 { sun_share = 1.0 - sun_probability; }
     }
     var light_slots = vec4(WORLD_CACHE_NO_LIGHT);
+    // (DI_COLD_TILES: whether the pixel's cell is cold, none found or a young
+    // one, fewer than DI_COLD_CELL_SAMPLES samples, with no light slots, as
+    // every cell is for some frames after the cache was reset or the camera
+    // cut to a place it had no cells for; DI_SEED_CELLS: a young cell, which
+    // the pixel's lights in sight go into, di_seed_cell)
+    var cold_cell = false;
+@if(DI_SEED_CELLS) {
+    di_seed_cell = -1;
+}
 @if(DI_CELL_LIGHTS) {
     // (CELL_LOOKUP_GEOMETRIC: the cell by the surface's geometric normal, as
     // the cells were keyed, see pixel_geometric_normal)
@@ -419,6 +488,18 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
     if cell >= 0 {
         light_slots = world_cache_light_slots[cell];
     }
+@if((DI_COLD_TILES || DI_SEED_CELLS)) {
+    // (on the frames reset bit 4 says: node.rs, cold_cells)
+    let cold_frame = (lighting_constants.reset & 16u) != 0u;
+    let young = cold_frame && cell >= 0 && world_cache_radiance[cell].a < f32(DI_COLD_CELL_SAMPLES);
+    cold_cell = cold_frame && (cell < 0 || (young && all(light_slots == vec4(WORLD_CACHE_NO_LIGHT))));
+@if(DI_SEED_CELLS) {
+    if young {
+        di_seed_cell = cell;
+        di_seed_slots = light_slots;
+    }
+}
+}
 }
     // (the slots drawn by how much each light lights the cell)
     let slot_probabilities = world_cache_slot_probabilities(light_slots);
@@ -426,12 +507,22 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
     if any(slot_probabilities > vec4(0.0)) {
         cell_samples = CELL_SAMPLES;
     }
+    // A cold pixel's cell offers no light candidates, and the tiles draw from
+    // the whole level by power: in a small room among a level's hundreds of
+    // lights, few of its candidates are of a light in sight, and the picture
+    // is near black for the frames the cells take to find their lights.
+    // With DI_COLD_TILES such a pixel spends the cell candidates' share on
+    // more tile candidates.
+    var tile_samples = INITIAL_SAMPLES;
+@if((DI_CELL_LIGHTS && DI_COLD_TILES)) {
+    if cold_cell && cell_samples == 0u { tile_samples += CELL_SAMPLES; }
+}
 
     var pick = InitialPick(0.0, 0.0, LightSample(0u, 0u), 0xFFFFFFFFu, vec4(0.0));
 @if(VISUALIZE_DI_PICK) {
     debug_di_pick = vec3(0.0);
 }
-    let candidates = InitialCandidates(world_position, world_normal, lobe, cell_samples, light_slots, slot_probabilities, sun_share);
+    let candidates = InitialCandidates(world_position, world_normal, lobe, tile_samples, cell_samples, light_slots, slot_probabilities, sun_share);
 @if(VISUALIZE_LIGHT_NEAR) {
     debug_light_near = vec3(0.0);
 }
@@ -443,7 +534,7 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
     var deferred_cells: array<LightSample, INITIAL_DEFERRED>;
     var deferred_cell_count = 0u;
 }
-    for (var i = 0u; i < INITIAL_SAMPLES; i++) {
+    for (var i = 0u; i < tile_samples; i++) {
         let tile_sample = light_tile_start + rand_range_u(1024u, rng);
         let tile_resolved = unpack_resolved_light_sample(light_tile_resolved_samples[tile_sample], view.exposure);
         // (the sun has a sample of its own, below)
@@ -463,11 +554,11 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
             let tile_light_sample = light_tile_samples[tile_sample];
             candidate = near_light_candidate(tile_light_sample, light_sources[tile_light_sample.light_id >> 16u], tile_resolved, world_position);
 @if(VISUALIZE_LIGHT_NEAR) {
-            debug_light_near.r += select(1.0, 0.0, candidate.near) / f32(INITIAL_SAMPLES);
+            debug_light_near.r += select(1.0, 0.0, candidate.near) / f32(tile_samples);
 }
         }
 @if(VISUALIZE_LIGHT_NEAR) {
-        debug_light_near.g += select(0.0, 1.0, candidate.near) / f32(INITIAL_SAMPLES);
+        debug_light_near.g += select(0.0, 1.0, candidate.near) / f32(tile_samples);
 }
         stream_tile_candidate(candidates, candidate, tile_sample, &pick, rng);
     }
@@ -585,6 +676,11 @@ fn generate_initial_reservoir(world_position: vec3<f32>, world_normal: vec3<f32>
                 debug_di_pick.b = 1.0;
 }
             }
+@if((DI_CELL_LIGHTS && DI_SEED_CELLS)) {
+            if max(transmission.r, max(transmission.g, transmission.b)) > 0.0 {
+                seed_cell_slots(reservoir.sample, world_position, world_normal);
+            }
+}
         }
     }
 
@@ -607,6 +703,9 @@ struct InitialCandidates {
     world_position: vec3<f32>,
     world_normal: vec3<f32>,
     lobe: TargetLobe,
+    // (the tile candidates the pixel takes: INITIAL_SAMPLES, more where
+    // DI_COLD_TILES gives a cold pixel the cell candidates' share)
+    tile_samples: u32,
     cell_samples: u32,
     light_slots: vec4<u32>,
     slot_probabilities: vec4<f32>,
@@ -626,11 +725,11 @@ fn stream_tile_candidate(c: InitialCandidates, candidate: NearLightCandidate, ti
         GlossyMisLight(light_tile_samples[tile_sample].light_id >> 16u, light_contribution.brdf_rays_can_hit, light_contribution.solid_angle_pdf));
     if !(target_function_unseen > 0.0) || !is_finite_f32(target_function_unseen) { return; }
 @if(VISUALIZE_DI_PICK) {
-    debug_di_pick.r += 1.0 / f32(INITIAL_SAMPLES);
+    debug_di_pick.r += 1.0 / f32(c.tile_samples);
 }
 
     var target_function = target_function_unseen;
-    var resampling_weight = target_function * candidate.inverse_pdf / f32(INITIAL_SAMPLES);
+    var resampling_weight = target_function * candidate.inverse_pdf / f32(c.tile_samples);
     if c.cell_samples > 0u {
         let light_id = light_tile_samples[tile_sample].light_id >> 16u;
         let tile_probability = light_sources[light_id].selection_probability / c.sun_share;
@@ -641,7 +740,7 @@ fn stream_tile_candidate(c: InitialCandidates, candidate: NearLightCandidate, ti
         if cell_probability <= 0.0 { target_function *= SLOT_VISIBILITY_PRIOR; }
 }
         resampling_weight = target_function * candidate.inverse_pdf * tile_probability
-            / (f32(INITIAL_SAMPLES) * tile_probability + f32(c.cell_samples) * cell_probability);
+            / (f32(c.tile_samples) * tile_probability + f32(c.cell_samples) * cell_probability);
     }
     // (no non-finite weight into the reservoir: see is_finite_f32)
     if !is_finite_f32(resampling_weight) || resampling_weight < 0.0 { return; }
@@ -670,7 +769,7 @@ fn stream_cell_candidate(c: InitialCandidates, candidate: NearLightCandidate, li
     let tile_probability = light_source.selection_probability / c.sun_share;
     let cell_probability = world_cache_slot_light_probability(c.light_slots, c.slot_probabilities, light_id);
     let resampling_weight = target_function * candidate.inverse_pdf
-        / (f32(INITIAL_SAMPLES) * tile_probability + f32(c.cell_samples) * cell_probability);
+        / (f32(c.tile_samples) * tile_probability + f32(c.cell_samples) * cell_probability);
     if !is_finite_f32(resampling_weight) || resampling_weight < 0.0 { return; }
 
     (*pick).weight_sum += resampling_weight;
@@ -689,7 +788,8 @@ fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3
 
     // DI reservoirs retain unoccluded weights; final visibility is traced now.
     // Global events and the legacy radius path keep their full fallback.
-    if (lighting_constants.reset & 1u) != 0u || (lighting_constants.reset & 6u) == 2u {
+    // (bit 3, a camera cut's reset, drops these too: they are by pixel)
+    if (lighting_constants.reset & 9u) != 0u || (lighting_constants.reset & 6u) == 2u {
         return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), TargetLobe());
     }
 

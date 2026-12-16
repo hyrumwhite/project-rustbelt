@@ -161,6 +161,10 @@ struct interpolated_object
 	the ahead, 'o' the latest moved by a continuous offset, 'b' blended */
 	char way;
 	real_point3d previous_snapshot_position;
+	/* ... and its forward and up then (the vehicles' guess,
+	render_interpolation_animated_root) */
+	real_vector3d previous_snapshot_forward;
+	real_vector3d previous_snapshot_up;
 	/* delta time's aim system: the tick's pose as the frame's input points a
 	local player's unit (render_interpolation_local_facing), in nodes' fifth
 	place, its rotations in rotations' fourth, and the tick it was made in
@@ -510,6 +514,50 @@ static void render_interpolation_store_values(
 	record->values_tick = interpolation_tick;
 }
 
+/* Delta time's vehicles (a10's ending, the report of 15 December 2026: "As
+the escape pod exits the ship, I think it does so at 30hz"): a vehicle whose
+animation moves its root node (a cinematic's custom animation: x30's lifeboat
+flies about 2.5 world units a tick by its root node while the vehicle itself
+stands, falling slowly) was drawn still between ticks and jumped the tick's
+whole move at each tick, and the camera placed relative to it with it. The
+poses worked out again in a frame for a continuous vehicle (the vehicles'
+refresh, render_interpolation_vehicle_aheads) were moved back to the tick's
+place by the root node, the next tick's against the latest's, which takes
+the animation's move of the root node for the vehicle's and undoes it: the
+next tick's pose stood where the tick's did. So did the vehicles' guess
+(render_interpolation_vehicle_guesses), the kept ahead moved by the root
+node's move between snapshots. Both are moved by the vehicle's own frame
+(position, forward and up) now: the same for a vehicle whose root node is
+fixed to it, and for one whose animation moves it, its move between ticks
+kept and drawn by the phase. HALO_DELTA_TIME_ANIMATED_ROOT=0: by the root
+node (the old). */
+static boolean render_interpolation_animated_root_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		char const *text = getenv("HALO_DELTA_TIME_ANIMATED_ROOT");
+
+		enabled = !(text && strcmp(text, "0") == 0);
+	}
+	return enabled != 0;
+}
+
+/* an object's frame (its position, forward and up) as a matrix */
+static void object_frame_matrix(
+	real_point3d const *position,
+	real_vector3d const *forward,
+	real_vector3d const *up,
+	real_matrix4x3 *matrix)
+{
+	matrix->scale = 1.0f;
+	matrix->forward = *forward;
+	matrix->up = *up;
+	cross_product3d(&matrix->up, &matrix->forward, &matrix->left);
+	matrix->position = *position;
+}
+
 /* Delta time's vehicles (the Warthog's frame jumps, 8 December 2026): a
 vehicle and what it carries are drawn between the tick's pose and the next
 tick's worked out ahead with the input as it stands (vehicles.c's
@@ -598,8 +646,23 @@ static void render_interpolation_vehicle_guesses(void)
 		}
 		/* (the kept ahead was posed where its root stood at the last tick, the
 		root's snapshot before: render_interpolation_ahead_pose) */
-		matrix4x3_inverse(&root_record->nodes[(root_record->latest ^ 1) * root_record->node_capacity], &inverse);
-		matrix4x3_multiply(&root_record->nodes[root_record->latest * root_record->node_capacity], &inverse, &map);
+		if (render_interpolation_animated_root_enabled())
+		{
+			/* (by the root's own frame: render_interpolation_animated_root) */
+			real_matrix4x3 then, now;
+
+			object_frame_matrix(&root_record->previous_snapshot_position, &root_record->previous_snapshot_forward,
+				&root_record->previous_snapshot_up, &then);
+			object_frame_matrix(&root_record->snapshot_position, &root_record->snapshot_forward,
+				&root_record->snapshot_up, &now);
+			matrix4x3_inverse(&then, &inverse);
+			matrix4x3_multiply(&now, &inverse, &map);
+		}
+		else
+		{
+			matrix4x3_inverse(&root_record->nodes[(root_record->latest ^ 1) * root_record->node_capacity], &inverse);
+			matrix4x3_multiply(&root_record->nodes[root_record->latest * root_record->node_capacity], &inverse, &map);
+		}
 		kept = record->nodes + 6 * record->node_capacity;
 		latest = record->nodes + record->latest * record->node_capacity;
 		guess = record->nodes + 5 * record->node_capacity;
@@ -781,6 +844,8 @@ void render_interpolation_tick(void)
 			record->latest ^= 1;
 			correction_advance(&record->correction, &record->correction_pending);
 			record->previous_snapshot_position = record->snapshot_position;
+			record->previous_snapshot_forward = record->snapshot_forward;
+			record->previous_snapshot_up = record->snapshot_up;
 			record->previous_stepped = record->stepped;
 		}
 		else
@@ -932,8 +997,25 @@ static void render_interpolation_store_frame(
 		real_matrix4x3 const *latest = record->nodes + record->latest * record->node_capacity;
 		real_matrix4x3 inverse;
 
-		matrix4x3_inverse(&node_matrices[0], &inverse);
-		matrix4x3_multiply(&latest[0], &inverse, &local_facing_map);
+		/* (the vehicles' refresh: by the vehicle's own frame, where the
+		next tick leaves it against where the tick left it, so that what its
+		animation moves its root node by is kept: render_interpolation_
+		animated_root) */
+		if (local_facing_map_from_next && render_interpolation_animated_root_enabled())
+		{
+			struct object_datum const *root = object_get(object_index);
+			real_matrix4x3 then, there;
+
+			object_frame_matrix(&record->snapshot_position, &record->snapshot_forward, &record->snapshot_up, &then);
+			object_frame_matrix(&root->object.position, &root->object.forward, &root->object.up, &there);
+			matrix4x3_inverse(&there, &inverse);
+			matrix4x3_multiply(&then, &inverse, &local_facing_map);
+		}
+		else
+		{
+			matrix4x3_inverse(&node_matrices[0], &inverse);
+			matrix4x3_multiply(&latest[0], &inverse, &local_facing_map);
+		}
 		local_facing_map_valid = TRUE;
 	}
 	if (!local_facing_map_valid)

@@ -516,6 +516,110 @@ fn world_cache_coarser_and_table_tunables_compose() {
     }
 }
 
+/// The cold cells' help (node.rs's cold_cells, on unless SOLARIK_COLD_CELLS=0:
+/// DI_SEED_CELLS, DI_COLD_TILES, CACHE_FIRST_LIGHT, CACHE_WARM_SLOTS) in every
+/// pass that reads or keeps the cells, with the cell lights on and off, the
+/// warm start on and off, its tunable given and missing, the diagnostic views
+/// that touch DI's candidates, and NRC's passes; off, none of its code there.
+#[test]
+fn cold_cells_compose() {
+    let mut graph = shader_graph::Graph::load();
+    let base = vec![
+        ShaderDefVal::UInt("WORLD_CACHE_SIZE".into(), 1 << 20),
+        ShaderDefVal::UInt("RASTER_SUBPIXEL_BITS".into(), 8),
+        ShaderDefVal::UInt("DI_TILE_CANDIDATES".into(), 16),
+        ShaderDefVal::UInt("DI_CELL_CANDIDATES".into(), 16),
+        ShaderDefVal::UInt("DI_CONFIDENCE_CAP".into(), 8),
+        ShaderDefVal::UInt("GI_CONFIDENCE_CAP".into(), 8),
+        ShaderDefVal::UInt("CACHE_TILE_CANDIDATES".into(), 64),
+        ShaderDefVal::UInt("GI_ADAPTIVE_CONFIDENCE".into(), 4),
+        ShaderDefVal::UInt("SPECULAR_REUSE_ROUGHNESS".into(), 30),
+        ShaderDefVal::UInt("SPECULAR_SHARP_ROUGHNESS".into(), 25),
+        ShaderDefVal::UInt("SPECULAR_SHARP_COATS".into(), 0),
+        ShaderDefVal::UInt("CACHE_HISTORY_CLAMP".into(), 1),
+        ShaderDefVal::UInt("CACHE_DROP_DETECT".into(), 1),
+        ShaderDefVal::UInt("CACHE_DROP_THRESHOLD".into(), 60),
+        ShaderDefVal::UInt("CACHE_DROP_FLOOR".into(), 4),
+        ShaderDefVal::UInt("LIGHT_NEAR_DISTANCE".into(), 100),
+        ShaderDefVal::UInt("GI_GUIDE_SHARE".into(), 50),
+        ShaderDefVal::UInt("GI_GUIDE_CONE".into(), 10),
+        ShaderDefVal::UInt("GI_GUIDE_WIDE".into(), 100),
+        ShaderDefVal::UInt("RAY_OFFSET_SCALE".into(), 16),
+        ShaderDefVal::UInt("GI_SPATIAL_RADIUS".into(), 30),
+        ShaderDefVal::UInt("GI_SPATIAL_COUNT".into(), 1),
+        ShaderDefVal::UInt("GI_GUIDE_NEIGHBOURS".into(), 8),
+        ShaderDefVal::UInt("GI_GUIDE_RADIUS".into(), 30),
+        ShaderDefVal::UInt("CACHE_SEARCH_STEPS".into(), 3),
+        ShaderDefVal::UInt("CACHE_CELL_LIFETIME".into(), 10),
+        "BINDLESS_SURFACE_DETAIL".into(),
+        "GI_GUIDE".into(),
+        "CELL_LOOKUP_NEIGHBOURS".into(),
+        "CACHE_SHADE_SECOND_RAY".into(),
+        "CELL_KEY_PLANE".into(),
+        "CELL_LOOKUP_GEOMETRIC".into(),
+        "CACHE_CELL_UNJITTERED".into(),
+    ];
+    let cold = ["DI_SEED_CELLS", "DI_COLD_TILES", "CACHE_FIRST_LIGHT", "CACHE_WARM_SLOTS"];
+    let consumers: [(&str, &[&str]); 8] = [
+        ("realtime::world_cache_update", &["WORLD_CACHE_PRIORITY_ATOMIC_BUFFER"]),
+        (
+            "realtime::world_cache_update",
+            &["WORLD_CACHE_PRIORITY_ATOMIC_BUFFER", "WORLD_CACHE_QUERY_ATOMIC_MAX_LIFETIME", "FOLIAGE_TRANSMISSION"],
+        ),
+        ("realtime::world_cache_compact", &["WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER"]),
+        ("realtime::restir_di", &[]),
+        ("realtime::restir_di", &["DLSS_RR_GUIDE_BUFFERS"]),
+        ("realtime::restir_gi", &["WORLD_CACHE_FIRST_BOUNCE_LIGHT_LEAK_PREVENTION"]),
+        ("realtime::specular_gi", &[]),
+        ("realtime::primary_glass", &[]),
+    ];
+    for extra in [
+        &["DI_CELL_LIGHTS", "CACHE_WARM_START"][..],
+        &["CACHE_WARM_START"],
+        &["DI_CELL_LIGHTS"],
+        &["DI_CELL_LIGHTS", "CACHE_WARM_START", "VISUALIZE_DI_PICK"],
+        &["DI_CELL_LIGHTS", "CACHE_WARM_START", "VISUALIZE_LIGHT_NEAR"],
+        &["DI_CELL_LIGHTS", "CACHE_WARM_START", "LIGHT_NEAR_INLINE", "DI_SLOT_VISIBILITY_PRIOR"],
+        &["DI_CELL_LIGHTS", "CACHE_WARM_START", "DI_TIME_NO_TEMPORAL", "CACHE_MISS_COARSER", "CACHE_MISS_CONTINUE"],
+    ] {
+        for samples in [Some(8u32), Some(1), None] {
+            for (consumer, stage) in consumers {
+                let module = format!("bevy_solarik::{consumer}");
+                let mut definitions = base.clone();
+                definitions.extend(samples.map(|n| ShaderDefVal::UInt("DI_COLD_CELL_SAMPLES".into(), n)));
+                definitions.extend(extra.iter().map(|name| ShaderDefVal::from(*name)));
+                definitions.extend(stage.iter().map(|name| ShaderDefVal::from(*name)));
+                definitions.extend(cold.iter().map(|name| ShaderDefVal::from(*name)));
+                graph.validate(&module, &definitions);
+            }
+        }
+    }
+    // (NRC's passes with it)
+    for (consumer, stage) in [
+        ("realtime::restir_gi", &["NRC"][..]),
+        ("realtime::specular_gi", &["NRC", "NRC_SPECULAR"]),
+        ("realtime::nrc_training", &["NRC", "FOLIAGE_TRANSMISSION"]),
+    ] {
+        let module = format!("bevy_solarik::{consumer}");
+        let mut definitions = base.clone();
+        definitions.push("CACHE_WARM_START".into());
+        definitions.push("DI_CELL_LIGHTS".into());
+        definitions.extend(stage.iter().map(|name| ShaderDefVal::from(*name)));
+        definitions.extend(cold.iter().map(|name| ShaderDefVal::from(*name)));
+        graph.validate(&module, &definitions);
+    }
+    // (off, none of its code in DI's pass; on, there)
+    let module = "bevy_solarik::realtime::restir_di";
+    let mut definitions = base.clone();
+    definitions.push("CACHE_WARM_START".into());
+    definitions.push("DI_CELL_LIGHTS".into());
+    let source = graph.compile(module, &definitions).unwrap();
+    assert!(!source.contains("seed_cell_slots"), "restir_di holds the cold cells' code with it off");
+    definitions.extend(cold.iter().map(|name| ShaderDefVal::from(*name)));
+    let source = graph.compile(module, &definitions).unwrap();
+    assert!(source.contains("seed_cell_slots"), "restir_di lacks the cold cells' code with it on");
+}
+
 /// The DLSS-RR guides' fade by the fog (RR_FOG_GUIDE, opt-in in node.rs by
 /// SOLARIK_RR_FOG_GUIDE=1): the guide pass and the two
 /// primary passes that resolve guides, with and without it, validated; the

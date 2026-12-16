@@ -2182,3 +2182,34 @@ an already-made model likewise.
 Checks: viewer tests 86 pass. Not checked: other remade objects (a damaged
 or camouflaged biped, a Ghost; the same code path, nothing scripted), the
 delta path (the fault is the viewer's and the drives ran the old path).
+
+### The escape pod's launch (15 December 2026)
+
+The user, of a10's ending: "As the escape pod exits the ship, I think it
+does so at 30hz. It looks jumpy." Script `x30`, the shot
+`minimum_safe_distance`: `lifeboat_x30_double` plays the custom animation
+`flight1` and the camera is set relative to it. Alone:
+`HALO_SIM_SEQUENCE='90:skip|200:hs:(x30)'`.
+
+**Cause.** The animation moves the vehicle's root node, not the object. The
+delta path draws a vehicle from the pose a tick ahead moved back by a map
+made from root node 0, which cancelled the animation's travel: the pod was
+drawn still between ticks and stepped at each, and the relative camera
+(observer + drawn root - tick root) with it. Through the viewer every step
+was a camera cut and a history reset.
+
+**Fixed** (`HALO_DELTA_TIME_ANIMATED_ROOT`, =0 the old). The refresh map
+(`render_interpolation_store_frame`) and the guess map
+(`render_interpolation_vehicle_guesses`) are made from the vehicle's own
+frame (the snapshot's position, forward and up) in place of root node 0.
+In the fall-away shot the camera's step per drawn frame: median 0.1 m with
+5 to 14 m at each tick before, 1 to 3 m every frame after, as with delta
+time off; camera cuts to that point 163 to 16. The tick state is the same
+in traces (a10 to tick 2450, a30 to 1500). The docked launch, `autumn_ext`
+and one pod of `atmos_ext` had the same fault; a30's opening pod did not.
+The user after playing: "the launch is fixed".
+
+Not changed: the pod's step per tick goes S, S, 2S, 2S on both paths (the
+animation's data; not compared with the original game). Not checked: the
+`render_interpolation_local_facing` map of a seated local player, a
+one-frame 0.63 jump at tick 2122 in `atmos_ext`.

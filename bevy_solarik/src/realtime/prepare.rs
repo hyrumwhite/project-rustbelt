@@ -91,6 +91,10 @@ pub struct SolarikLightingResources {
     /// didn't, the history is from whenever they last did, so the next run
     /// starts without it).
     pub(crate) lit_fog_ran: core::sync::atomic::AtomicBool,
+    /// The frames rendered since this view's last reset, full or a camera
+    /// cut's (counted up to a cap), for the cold cells' window
+    /// (`cold_cells`, reset bit 4).
+    pub(crate) frames_since_reset: core::sync::atomic::AtomicU32,
     pub view_size: UVec2,
     pub(crate) history: crate::scene::history::ViewHistory,
 }
@@ -358,6 +362,7 @@ pub fn prepare_solari_lighting_resources(
             lit_fog_scratch,
             lit_fog_history,
             lit_fog_ran: Default::default(),
+            frames_since_reset: Default::default(),
             view_size,
             history: Default::default(),
         });

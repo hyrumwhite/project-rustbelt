@@ -850,7 +850,8 @@ fn lit_fog_accumulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let parity = constants.render_frame & 1u;
     var history = vec4(0.0);
 @if(!LIT_FOG_RAW && LIT_FOG_BOX) {
-    if (constants.reset & 1u) == 0u && all(previous_pixel >= vec2(0)) && all(previous_pixel < size) {
+    // (bit 0 a full reset, bit 3 a camera cut's: the history is by pixel)
+    if (constants.reset & 9u) == 0u && all(previous_pixel >= vec2(0)) && all(previous_pixel < size) {
         history = select(textureLoad(lit_fog_history_a, previous_pixel), textureLoad(lit_fog_history_b, previous_pixel), parity == 0u);
     }
 }
@@ -866,7 +867,7 @@ fn lit_fog_accumulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // depth weights to surfaces of like depth; a 5x5 box over 24 frames was
     // 600 estimates in a square, and showed as squares (SOLARIK_SHADER_DEFS=
     // LIT_FOG_BOX the old).
-    if (constants.reset & 1u) == 0u {
+    if (constants.reset & 9u) == 0u {
         var history_sum = vec4(0.0);
         var history_weights = 0.0;
         for (var y = -1; y <= 1; y += 1) {

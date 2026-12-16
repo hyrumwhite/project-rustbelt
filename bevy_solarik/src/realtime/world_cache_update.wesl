@@ -2,6 +2,7 @@ import bevy_solarik::realtime::tuning::CACHE_HISTORY_CLAMP;
 import bevy_solarik::realtime::tuning::CACHE_DROP_DETECT;
 import bevy_solarik::realtime::tuning::CACHE_DROP_THRESHOLD;
 import bevy_solarik::realtime::tuning::CACHE_DROP_FLOOR;
+@if((CACHE_FIRST_LIGHT)) import bevy_solarik::realtime::tuning::DI_COLD_CELL_SAMPLES;
 import bevy_solarik::filtered_canopy_scene::forest_set_seed;
 import bevy_solarik::scene::scene_hit::scene_hit_is_miss;
 @if((RAY_MATERIAL_FOOTPRINTS)) import bevy_solarik::scene::raytracing_scene_bindings::primary_ray_cone;
@@ -109,6 +110,23 @@ fn sample_di(@builtin(workgroup_id) workgroup_id: vec3<u32>, @builtin(global_inv
         }
     }
     world_cache_light_slots[cell_index] = light_slots;
+@if(CACHE_FIRST_LIGHT) {
+    // A young cell that finds its first light drops the samples it took
+    // before, its blend this update replacing them: searching the whole
+    // level's tiles blind it found little, and those dark samples stayed in
+    // its mean (1/n of each) for some updates, the cache, and every bounce
+    // read from it, coming back slowly after a reset (a small part of it at
+    // a10's escape pod: 2 to 3 points of the blotch measure over the first
+    // frames). Not a warm start's count, which is not a whole number.
+    // (restir_di's DI_SEED_CELLS does the same for the slots it gives a
+    // cell. On the frames reset bit 4 says: node.rs, cold_cells)
+    let samples = world_cache_radiance[cell_index].a;
+    if (constants.reset & 16u) != 0u
+        && all(found_slots == vec4(WORLD_CACHE_NO_LIGHT)) && any(light_slots != vec4(WORLD_CACHE_NO_LIGHT))
+        && samples < f32(DI_COLD_CELL_SAMPLES) && fract(samples) == 0.0 {
+        world_cache_radiance[cell_index].a = 0.0;
+    }
+}
     new_radiance = vec4(new_radiance.rgb / f32(WORLD_CACHE_DIRECT_LIGHT_SAMPLES_PER_UPDATE), new_radiance.w);
     // The sun by itself, one shadow-tested sample an update (the tiles hold
     // none, presample_light_tiles: indoors, behind the hull, the sun's

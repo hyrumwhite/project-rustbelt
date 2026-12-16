@@ -164,6 +164,13 @@ const CACHE_SEARCH_STEPS: u32 = 3u;
 const CACHE_CELL_LIFETIME: u32 = constants::CACHE_CELL_LIFETIME;
 @if((!(CACHE_CELL_LIFETIME)))
 const CACHE_CELL_LIFETIME: u32 = 10u;
+// (restir_di's cold cells, DI_COLD_CELLS: a cell with fewer samples than
+// this and no light slots counts as cold; 8 by default, and for a pipeline
+// built without the definition)
+@if((DI_COLD_CELL_SAMPLES))
+const DI_COLD_CELL_SAMPLES: u32 = constants::DI_COLD_CELL_SAMPLES;
+@if((!(DI_COLD_CELL_SAMPLES)))
+const DI_COLD_CELL_SAMPLES: u32 = 8u;
 @if((CACHE_MISS_SITES))
 const CACHE_MISS_SITES: u32 = constants::CACHE_MISS_SITES;
 @if((!(CACHE_MISS_SITES)))

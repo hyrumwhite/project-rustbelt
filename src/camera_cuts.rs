@@ -1,7 +1,9 @@
 //! Telling a camera cut from fast motion, for `reset_history_on_cuts`.
 //!
-//! A cut drops the lighting's history (the reservoirs, the world cache, the
-//! upscaler's past frames), so a false one blacks the cache and refills it.
+//! A cut drops the lighting's screen-space history (the reservoirs, the
+//! upscaler's past frames; the world cache is kept, and dropped too with
+//! `HALO_RT_CUT_KEEPS_CACHE=0`, which blacks the cache and refills it), so a
+//! false one costs the frames that history would have smoothed.
 //! A fixed distance in a frame (3 m) cut The Maw's intro over and over: its
 //! camera flies 5 to 8 metres a game tick, and the viewer shows the game's
 //! camera in steps (it repeats on the frames no game frame arrived), so a

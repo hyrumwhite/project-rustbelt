@@ -10,6 +10,7 @@ import bevy_solarik::realtime::realtime_bindings::world_cache_checksums;
 import bevy_solarik::realtime::realtime_bindings::world_cache_radiance;
 import bevy_solarik::realtime::realtime_bindings::world_cache_geometry_data;
 import bevy_solarik::realtime::realtime_bindings::world_cache_light_slots;
+@if((CACHE_WARM_SLOTS)) import bevy_solarik::realtime::realtime_bindings::constants as query_constants;
 import bevy_solarik::realtime::realtime_bindings::world_cache_luminance_deltas;
 import bevy_solarik::realtime::realtime_bindings::world_cache_a;
 import bevy_solarik::realtime::realtime_bindings::world_cache_b;
@@ -303,6 +304,16 @@ fn query_world_cache_with_support(world_position_in: vec3<f32>, world_normal: ve
             // cell grids are powers of two of the base size, so this is the
             // next level's cell that holds the whole of this one)
             let parent = find_world_cache_parent(world_position, cell_size, world_normal_quantized);
+@if(CACHE_WARM_SLOTS) {
+            // (CACHE_WARM_SLOTS: a new cell starts with its parent's light
+            // slots, the lights that reach the larger cell around it, as
+            // candidates for its own search and the pixels on it; a light
+            // out of its sight is not found and fades; on the frames reset
+            // bit 4 says, node.rs's cold_cells)
+            if parent >= 0 && (query_constants.reset & 16u) != 0u {
+                world_cache_light_slots[key] = world_cache_light_slots[parent];
+            }
+}
             if parent >= 0 {
                 let parent_radiance = world_cache_radiance[parent];
                 let parent_geometry = world_cache_geometry_data[parent];

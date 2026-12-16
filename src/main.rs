@@ -648,19 +648,28 @@ fn main() -> AppExit {
 #[derive(Resource, Default)]
 pub struct ResetHistory(pub bool);
 
-/// Drops the lighting's temporal history (Solarik's reservoirs and world
-/// cache, the pathtracer's accumulation, DLSS's past frames) at a camera
-/// cut or when `ResetHistory` asks: reprojected, they would ghost the old
-/// view into the new for a moment. A cut is a jump out of line with the
+/// Drops the lighting's temporal history (Solarik's reservoirs, the
+/// pathtracer's accumulation, DLSS's past frames) at a camera cut or when
+/// `ResetHistory` asks: reprojected, they would ghost the old view into the
+/// new for a moment. Solarik's world cache is in world space and holds
+/// across a cut in the same place, so a cut keeps it (`reset_view`) and only
+/// `ResetHistory`, a new level or BSP, drops it as well (`reset`); with
+/// `HALO_RT_CUT_KEEPS_CACHE=0` a cut drops it too, as before (a cutscene in
+/// one small room, a10's escape pod, came back blotchy for some frames after
+/// every cut while the cache refilled). A cut is a jump out of line with the
 /// camera's recent motion ([`camera_cuts`]), so a fast flight's steps (The
 /// Maw's intro, 5 to 8 metres a game tick) keep the history; the fixed
 /// distance alone as before with `HALO_RT_CUT_DISTANCE_ONLY=1`.
 /// (`HALO_RT_CUT_LOG=1`: a line for every cut, and for every step past the
 /// fixed distance that was let through)
+/// (`HALO_RT_TEST_CUT=<from>,<every>[,<count>]`: a cut as the detector's at
+/// frame `from` of [`CaptureFrames`] and every `every` frames after, `count`
+/// times or without end, for the history's convergence on a frozen scene)
 fn reset_history_on_cuts(
     mut reset: ResMut<ResetHistory>,
     mut detector: Local<Option<camera_cuts::CutDetector>>,
     time: Res<Time<Real>>,
+    frames: Res<CaptureFrames>,
     camera: Single<(&Transform, Option<&mut SolarikLighting>, Option<&mut Pathtracer>), With<Camera3d>>,
     #[cfg(feature = "dlss")] mut dlss: Query<&mut Dlss<DlssRayReconstructionFeature>, With<Camera3d>>,
 ) {
@@ -668,7 +677,27 @@ fn reset_history_on_cuts(
     let (transform, lighting, pathtracer) = camera.into_inner();
     let detector = detector.get_or_insert_with(|| camera_cuts::CutDetector::new(std::env::var_os("HALO_RT_CUT_DISTANCE_ONLY").is_some()));
     let step = detector.step(transform.translation, *transform.forward(), time.delta_secs());
-    let cut = step.is_some_and(|step| step.cut.is_some());
+    static TEST_CUT: std::sync::LazyLock<Option<(u32, u32, Option<u32>)>> = std::sync::LazyLock::new(|| {
+        let value = std::env::var("HALO_RT_TEST_CUT").ok()?;
+        let fields: Option<Vec<u32>> = value.split(',').map(|f| f.trim().parse().ok()).collect();
+        let parsed = match fields.as_deref() {
+            Some(&[from, every]) => Some((from, every.max(1), None)),
+            Some(&[from, every, count]) => Some((from, every.max(1), Some(count))),
+            _ => None,
+        };
+        if parsed.is_none() {
+            warn!("HALO_RT_TEST_CUT={value:?} isn't <from>,<every>[,<count>]; no test cuts");
+        }
+        parsed
+    });
+    let test_cut = TEST_CUT.is_some_and(|(from, every, count)| {
+        let frame = frames.0;
+        frame >= from && (frame - from) % every == 0 && count.is_none_or(|count| (frame - from) / every < count)
+    });
+    if *CUT_LOG && test_cut {
+        info!("camera cut (test) at frame {}", frames.0);
+    }
+    let cut = test_cut || step.is_some_and(|step| step.cut.is_some());
     // (which allowance stood)
     let allowance = |step: &camera_cuts::Step| {
         if step.allowed <= camera_cuts::CUT_DISTANCE {
@@ -711,10 +740,17 @@ fn reset_history_on_cuts(
     if !cut && !reset.0 {
         return;
     }
+    static CUT_KEEPS_CACHE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("HALO_RT_CUT_KEEPS_CACHE").map_or(true, |v| v != "0"));
     debug!("the lighting's history dropped: {}", if cut { "a camera cut" } else { "the level changed" });
+    let full = reset.0 || !*CUT_KEEPS_CACHE;
     reset.0 = false;
     if let Some(mut lighting) = lighting {
-        lighting.reset = true;
+        if full {
+            lighting.reset = true;
+        } else {
+            lighting.reset_view = true;
+        }
     }
     if let Some(mut pathtracer) = pathtracer {
         pathtracer.reset = true;
@@ -2194,13 +2230,16 @@ fn count_capture_frames(mut frames: ResMut<CaptureFrames>) {
 }
 
 /// `HALO_RT_CACHE_LOG`: Solarik's world cache counters every 40 frames
-/// (diagnostics for the interiors' slow drift).
+/// (diagnostics for the interiors' slow drift); a number, every that many.
+/// (The counters are read back from the GPU a few frames late.)
 fn log_world_cache(frames: Res<CaptureFrames>, diagnostics: Res<DiagnosticsStore>) {
-    if frames.0 % 40 != 0 {
+    static EVERY: std::sync::LazyLock<u32> =
+        std::sync::LazyLock::new(|| std::env::var("HALO_RT_CACHE_LOG").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 1).unwrap_or(40));
+    if frames.0 % *EVERY != 0 {
         return;
     }
     let mut line = format!("cache {}:", frames.0);
-    for name in ["world_cache_active_cells_count", "world_cache_selected_cells", "world_cache_unlit_cells", "world_cache_selected_unlit", "world_cache_oldest_age", "world_cache_updated_cells"] {
+    for name in ["world_cache_active_cells_count", "world_cache_selected_cells", "world_cache_unlit_cells", "world_cache_selected_unlit", "world_cache_oldest_age", "world_cache_updated_cells", "world_cache_reset", "world_cache_starved_candidates"] {
         let path = DiagnosticPath::new(format!("render/solarik_lighting/{name}"));
         let value = diagnostics.get(&path).and_then(Diagnostic::value).unwrap_or(-1.0);
         line += &format!(" {}={value}", name.trim_start_matches("world_cache_"));

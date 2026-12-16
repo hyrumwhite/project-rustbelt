@@ -19,13 +19,17 @@ pub fn extract_solari_lighting(
         if let Some(mut solarik_lighting) = solarik_lighting
             && camera.is_active
         {
-            if solarik_lighting.reset
-                && let Ok(resources) = resources.get(entity)
-            {
-                resources.history.invalidate();
+            if let Ok(resources) = resources.get(entity) {
+                if solarik_lighting.reset {
+                    resources.history.invalidate();
+                }
+                if solarik_lighting.reset_view {
+                    resources.history.invalidate_view();
+                }
             }
             entity_commands.insert((solarik_lighting.clone(), SkipDeferredLighting));
             solarik_lighting.reset = false;
+            solarik_lighting.reset_view = false;
         } else {
             entity_commands.remove::<(
                 SolarikLighting,

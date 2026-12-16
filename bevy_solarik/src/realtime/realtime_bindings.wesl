@@ -77,7 +77,11 @@ enable wgpu_ray_query;
 @group(3) @binding(4) var specular_motion_vectors: texture_storage_2d<rg16float, write>;
 
 // frame_index retains the renderer's scrambled RNG seed. It is not a clock.
-// reset bit 0: all history; bit 1: geometry changed; bit 2: regional support available.
+// reset bit 0: all history; bit 1: geometry changed; bit 2: regional support available;
+// bit 3: the screen-space history alone (a camera cut: the reservoirs, their
+// guides and lit fog's history dropped, the world cache kept); bit 4: the cold
+// cells' help on (node.rs's cold_cells: restir_di's DI_SEED_CELLS and
+// DI_COLD_TILES, the cache's CACHE_FIRST_LIGHT and CACHE_WARM_SLOTS).
 // A finite stable_radius bounds the region untouched by changed occluders.
 struct PushConstants { frame_index: u32, reset: u32, render_frame: u32, stable_radius: f32 }
 var<immediate> constants: PushConstants;

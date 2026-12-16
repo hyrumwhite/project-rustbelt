@@ -615,6 +615,28 @@ pub fn solarik_lighting<const PRIMARY: bool>(
     } else {
         0u32
     };
+    // (bit 3: a camera cut's reset, the screen-space history alone; the
+    // world cache's tests read bit 0 and keep their cells)
+    let view_reset = solarik_lighting.reset_view || s.history.view_reset_pending();
+    let reset_flags = reset_flags | if view_reset { 8u32 } else { 0u32 };
+    // (bit 4: the cold cells' help on, cold_cells; the frame of a reset is
+    // the window's first. Counted by the lighting node, not the primary
+    // compositor, which reads no reset flags; a frame that returned early
+    // above does not count)
+    let since_reset = if full_reset || view_reset {
+        0
+    } else {
+        s.frames_since_reset.load(core::sync::atomic::Ordering::Relaxed).saturating_add(1).min(1 << 20)
+    };
+    if !PRIMARY {
+        s.frames_since_reset.store(since_reset, core::sync::atomic::Ordering::Relaxed);
+    }
+    let cold = match cold_cells() {
+        ColdCells::Off => false,
+        ColdCells::Always => true,
+        ColdCells::Window(frames) => since_reset < frames,
+    };
+    let reset_flags = reset_flags | if cold { 16u32 } else { 0u32 };
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -1425,6 +1447,9 @@ pub fn init_solari_lighting_pipelines(
             // read black; world_cache_query.wesl)
             ("CACHE_SEARCH_STEPS", "SOLARIK_CACHE_SEARCH_STEPS", 3u32),
             ("CACHE_CELL_LIFETIME", "SOLARIK_CACHE_CELL_LIFETIME", 10u32),
+            // (DI_COLD_CELLS below: the samples under which a cell with no
+            // light slots is cold; restir_di.wesl)
+            ("DI_COLD_CELL_SAMPLES", "SOLARIK_DI_COLD_CELL_SAMPLES", 8u32),
         ] {
             let value = std::env::var(env).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
             if name == "LIT_FOG_REACH" && value == 0 {
@@ -1458,6 +1483,18 @@ pub fn init_solari_lighting_pipelines(
         // (on by default; SOLARIK_CELL_LIGHTS=0 leaves them out)
         if !std::env::var("SOLARIK_CELL_LIGHTS").is_ok_and(|v| v == "0") {
             shader_defs.push("DI_CELL_LIGHTS".into());
+        }
+        // The cold cells' help, on the frames reset bit 4 says (cold_cells;
+        // SOLARIK_COLD_CELLS=0 leaves it out of the shaders, the old):
+        // pixels give their young cells the lights they see (DI_SEED_CELLS),
+        // a pixel on a cold cell takes the cell candidates' share from the
+        // tiles (DI_COLD_TILES), a young cell's samples from before its first
+        // light dropped (CACHE_FIRST_LIGHT), a new cell starts with its
+        // parent's light slots (CACHE_WARM_SLOTS).
+        if cold_cells() != ColdCells::Off {
+            for def in ["DI_SEED_CELLS", "DI_COLD_TILES", "CACHE_FIRST_LIGHT", "CACHE_WARM_SLOTS"] {
+                shader_defs.push(def.into());
+            }
         }
         // The world cache's cells keyed by the triangle plane normal on both
         // sides, the camera's pixel's from its depths (on by default;
@@ -2012,6 +2049,57 @@ fn rr_fog_guide() -> bool {
         }
         on
     })
+}
+
+/// The cold cells' help (restir_di.wesl's DI_SEED_CELLS and DI_COLD_TILES,
+/// world_cache_update's CACHE_FIRST_LIGHT, world_cache_query's
+/// CACHE_WARM_SLOTS), on the frames it is on: after a reset, full or a
+/// camera cut's, the world cache's new cells know no lights for tens of
+/// frames and the picture is near black for some. `SOLARIK_COLD_CELLS`:
+/// unset or anything else, for the first `SOLARIK_COLD_CELL_FRAMES` frames
+/// (32 by default, at least 1) after each reset; `always`, every frame (a
+/// moving camera keeps making cells); `0` never, the shaders as before.
+/// Read once, logged unless the default.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ColdCells {
+    Off,
+    Window(u32),
+    Always,
+}
+
+pub(crate) fn cold_cells() -> ColdCells {
+    static MODE: std::sync::OnceLock<ColdCells> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_cold_cells(
+            std::env::var("SOLARIK_COLD_CELLS").ok().as_deref(),
+            std::env::var("SOLARIK_COLD_CELL_FRAMES").ok().as_deref(),
+        );
+        if mode != ColdCells::Window(32) {
+            tracing::info!("cold cells: {mode:?} (SOLARIK_COLD_CELLS, SOLARIK_COLD_CELL_FRAMES)");
+        }
+        mode
+    })
+}
+
+fn parse_cold_cells(mode: Option<&str>, frames: Option<&str>) -> ColdCells {
+    match mode.map(str::trim) {
+        Some("0") => ColdCells::Off,
+        Some("always") => ColdCells::Always,
+        _ => ColdCells::Window(frames.and_then(|f| f.trim().parse().ok()).filter(|&f: &u32| f > 0).unwrap_or(32)),
+    }
+}
+
+#[cfg(test)]
+mod cold_cells_tests {
+    use super::{parse_cold_cells, ColdCells};
+    #[test]
+    fn cold_cells_switch() {
+        assert_eq!(parse_cold_cells(None, None), ColdCells::Window(32));
+        assert_eq!(parse_cold_cells(Some("1"), Some("60")), ColdCells::Window(60));
+        assert_eq!(parse_cold_cells(None, Some("0")), ColdCells::Window(32));
+        assert_eq!(parse_cold_cells(Some(" 0"), None), ColdCells::Off);
+        assert_eq!(parse_cold_cells(Some("always"), None), ColdCells::Always);
+    }
 }
 
 /// `1` on; anything else, or nothing, off.

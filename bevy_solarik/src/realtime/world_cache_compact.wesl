@@ -38,6 +38,7 @@ fn cache_support_is_valid(position: vec3<f32>, support_radius: f32, stable_radiu
 }
 
 // A reset discards world-space history too, including after coordinate rebasing.
+// (bit 0 only: a camera cut's reset, bit 3, keeps the cells)
 // Reuse the allocation; the following compaction rebuilds an empty active list.
 @if(WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER)
 fn decay_world_cache_cell(index: u32, reset: bool) {

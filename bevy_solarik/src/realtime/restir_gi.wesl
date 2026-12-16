@@ -252,7 +252,7 @@ fn initial_and_temporal(@builtin(global_invocation_id) global_id: vec3<u32>) {
     // no steadier. VISUALIZE_GI_GUIDE's green is the guide that stands, its
     // blue still the pixel's own W.)
     let strong_share = 0.9 * min(GI_GUIDE_SHARE, 0.9);
-    if GI_GUIDE_NEIGHBOURS > 0u && (constants.reset & 1u) == 0u && (constants.reset & 6u) != 2u {
+    if GI_GUIDE_NEIGHBOURS > 0u && (constants.reset & 9u) == 0u && (constants.reset & 6u) != 2u {
         let centre = guide_neighbour_centre(global_id.xy);
         for (var guide_index = 0u; guide_index < min(GI_GUIDE_NEIGHBOURS, 16u); guide_index++) {
             if gi_guide.share >= strong_share { break; }
@@ -919,7 +919,8 @@ fn load_temporal_reservoir(pixel_id: vec2<u32>, depth: f32, world_position: vec3
     let temporal_pixel_id_float = round(vec2<f32>(pixel_id) - (motion_vector * view.main_pass_viewport.zw));
     var point_temporal_pixel_id = vec2<u32>(temporal_pixel_id_float);
 
-    if (constants.reset & 1u) != 0u || (constants.reset & 6u) == 2u {
+    // (bit 0 a full reset, bit 3 a camera cut's: the reservoirs are by pixel)
+    if (constants.reset & 9u) != 0u || (constants.reset & 6u) == 2u {
         return NeighborInfo(empty_reservoir(), vec3(0.0), vec3(0.0), vec3(0.0));
     }
 

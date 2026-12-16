@@ -11,10 +11,20 @@ pub(super) use regions::Regions;
 pub(crate) struct ViewHistory {
     scene_generation: AtomicU64,
     pending_full_reset: AtomicBool,
+    /// A camera cut's reset (`SolarikLighting::reset_view`), pending as the
+    /// full one is until a frame renders: the screen-space history alone.
+    pending_view_reset: AtomicBool,
 }
 impl ViewHistory {
     pub(crate) fn invalidate(&self) {
         self.pending_full_reset.store(true, Ordering::Relaxed);
+    }
+    pub(crate) fn invalidate_view(&self) {
+        self.pending_view_reset.store(true, Ordering::Relaxed);
+    }
+    /// Whether a camera cut's reset was asked for since the last frame rendered.
+    pub(crate) fn view_reset_pending(&self) -> bool {
+        self.pending_view_reset.load(Ordering::Relaxed)
     }
     pub(crate) fn stable_radius(&self, generation: u64, published_radius: f32) -> f32 {
         let previous = self.scene_generation.load(Ordering::Relaxed);
@@ -44,6 +54,7 @@ impl ViewHistory {
     pub(crate) fn rendered(&self, generation: u64) {
         self.scene_generation.store(generation, Ordering::Relaxed);
         self.pending_full_reset.store(false, Ordering::Relaxed);
+        self.pending_view_reset.store(false, Ordering::Relaxed);
     }
 }
 
@@ -158,6 +169,21 @@ mod tests {
             0.0,
             "generation wrap fails closed"
         );
+    }
+
+    #[test]
+    fn view_resets_stay_pending_and_keep_world_history() {
+        let view = ViewHistory::default();
+        view.rendered(1);
+        view.invalidate_view();
+        assert!(view.view_reset_pending());
+        assert!(!view.full_reset_pending(), "a cut's reset is not a full one");
+        assert!(
+            view.stable_radius(1, 0.0).is_infinite(),
+            "the world cache's support is untouched"
+        );
+        view.rendered(1);
+        assert!(!view.view_reset_pending(), "consumed by a rendered frame");
     }
 
     #[test]

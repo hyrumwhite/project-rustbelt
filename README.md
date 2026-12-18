@@ -9,6 +9,17 @@ This project ports Halo: Combat Evolved to the **Bevy 0.20** engine and renders 
 
 It's based on the [OpenCE](opence) decompilation. See [ROADMAP.md](ROADMAP.md) for the architecture and phases.
 
+# Instructions
+
+## Notes
+- This project cannot ship Halo assets. You need to bring your own xbox iso.
+- This project currently only supports Nvidia GPUs, and was tested only on an RTX 5080. Pathtracing is demanding, use the F10 menu to lower your DLSS quality settting to improve performance.
+- This project has prioritized the single player experience. Multiplayer functionality has not been tested, and I have no idea if splitscreen works.
+
+1. run opence/build/windows/halo.exe on a Halo Combat Evolved Xbox iso
+2. this will extract the game's maps into a directory, it should be opence/build/windows/maps
+3. if you have the maps in another directory, set a HALO_MAPS variable to that location, or use the --maps-dir argument when running halo_rt.exe
+
 **Status: Phases 1–6 done; Phase 7 (native Rust subsystems) under way: input is the viewer's, gamepads included.** With `--opence`, the viewer runs the actual game ([OpenCE](opence), hidden in the background) and you play it in the ray-traced window, with the game's HUD and effects drawn over it (see *Play*). Without it, the viewer loads a retail Xbox map directly from the `.map` file: its level geometry and every object the scenario places (scenery, vehicles, weapons, devices), with Halo's materials:
 - detail maps and bump maps on level surfaces;
 - alpha-tested grates and fences;
@@ -16,7 +27,7 @@ It's based on the [OpenCE](opence) decompilation. See [ROADMAP.md](ROADMAP.md) f
 - holograms, glows, shields, glass and water, drawn by Halo's own register-combiner programs;
 - the sky model.
 
-Lighting comes from the level's own data:
+Lighting comes from level data:
 - the sky tag's sun becomes a directional light (its shadow on cliffs and ground is softened somewhat as the original lightmaps were soft, blurred over 1.4 m of the surface: `SOLARIK_SUN_BLUR=<metres>`, 0 the exact shadow of before; the shadows of characters, vehicles and trees stay sharp; `SOLARIK_SUN_TERMINATOR=1` with `SOLARIK_SUN_TERMINATOR_REACH=6.1` also lights facets that lean from the sun under smooth normals, opt-in: docs/soft-sun.md);
 - the sky model, baked into a cubemap, becomes the environment light;
 - shaders that emitted light in Halo's baked radiosity, and self-illuminated surfaces, become emissive light sources;

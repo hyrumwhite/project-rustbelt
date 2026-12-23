@@ -4436,10 +4436,27 @@ impl LevelBuilder {
             self.coloured_surfaces.insert((shader, color), surface.clone());
             return surface;
         }
-        let bake = crate::textures::Bake::ChangeColor {
-            base: info.as_ref().and_then(|i| i.base_map).and_then(|b| b.datum),
-            multipurpose,
-            color,
+        let bake = match info.as_ref().and_then(|i| Some((i, self.hunter_metal_for(i)?))) {
+            // (a Hunter's lifted metal colour, tinted as the base map would
+            // be: see hunter_metal)
+            Some((info, (hunter, base))) => crate::textures::Bake::HunterMetal {
+                base,
+                multipurpose: Some(multipurpose),
+                color: true,
+                params: crate::textures::HunterMetalParams {
+                    worms: hunter_worms(&info.name),
+                    flesh: [0; 2],
+                    curve: None,
+                    armour: [hunter.roughness, hunter.lift, hunter.polish].map(f32::to_bits),
+                    tint: hunter.tint,
+                    change: Some(color),
+                },
+            },
+            None => crate::textures::Bake::ChangeColor {
+                base: info.as_ref().and_then(|i| i.base_map).and_then(|b| b.datum),
+                multipurpose,
+                color,
+            },
         };
         let surface = match (self.textures.baked(&self.cache, bake, shader.permutation, assets.images), assets.materials.get(&solid.standard)) {
             (Some(texture), Some(material)) => {
@@ -4798,7 +4815,7 @@ impl LevelBuilder {
         }
         if let Some(environment) = &info.environment {
             let base_size = info.base_map.and_then(|b| b.datum).and_then(|d| bitmap_size(&self.cache, d));
-            if let Some((normal_map, scale)) = self.bump_map(environment, base_size, assets.images)
+            if let Some((normal_map, scale)) = self.bump_map(info, environment, base_size, assets.images)
                 && scale.abs_diff_eq(Vec2::ONE, 1e-3)
             {
                 material.normal_map_texture = Some(normal_map);
@@ -5441,9 +5458,9 @@ impl LevelBuilder {
         // parts stay semi-glossy (fading them to matte while partly metallic
         // left Covenant crates looking dusty).
         let unmasked = if model { dull(MATTE_ROUGHNESS + (MODEL_UNMASKED_ROUGHNESS - MATTE_ROUGHNESS) * gloss) } else { MATTE_ROUGHNESS };
-        let texture = mask.and_then(|(mask, channel)| {
-            // the mask reshaped to bring out its pattern (see MASK_CURVES)
-            // (tuning: `HALO_RT_MASK_CURVE=<shader path prefix>=power,gain;...`)
+        // the mask reshaped to bring out its pattern (see MASK_CURVES)
+        // (tuning: `HALO_RT_MASK_CURVE=<shader path prefix>=power,gain;...`)
+        let curve = || {
             let tuned = std::env::var("HALO_RT_MASK_CURVE").ok().and_then(|text| {
                 text.split(';').find_map(|entry| {
                     let (prefix, values) = entry.split_once('=')?;
@@ -5452,9 +5469,34 @@ impl LevelBuilder {
                         .then(|| Some([power.trim().parse::<f32>().ok()?, gain.trim().parse::<f32>().ok()?]))?
                 })
             });
-            let curve = tuned
+            tuned
                 .or_else(|| MASK_CURVES.iter().find(|(path, _)| model && info.name.starts_with(path)).map(|&(_, curve)| curve))
-                .map(|curve| curve.map(f32::to_bits));
+                .map(|curve| curve.map(f32::to_bits))
+        };
+        // a Hunter's armour a bare metal all over, its flesh as it was
+        // (hunter_metal)
+        if mirror.is_none() && let Some((hunter, base)) = self.hunter_metal_for(info) {
+            // (the flesh's roughness as the mask's bake gives it, where the
+            // reflection's mask is the multipurpose map's red; without, its
+            // flat roughness)
+            let multipurpose = info.multipurpose_map.and_then(|m| m.datum);
+            let red = reflection.mask == SpecularMask::MultipurposeRed && multipurpose.is_some();
+            let flesh = if red { [unmasked, roughness] } else { [roughness, roughness] };
+            let params = crate::textures::HunterMetalParams {
+                worms: hunter_worms(&info.name),
+                flesh: flesh.map(f32::to_bits),
+                curve: if red { curve() } else { None },
+                armour: [hunter.roughness, hunter.lift, hunter.polish].map(f32::to_bits),
+                tint: hunter.tint,
+                change: None,
+            };
+            let mut bake = |color| self.textures.baked(&self.cache, Bake::HunterMetal { base, multipurpose, color, params }, self.permutation, assets.images);
+            if let (Some(base_color_texture), Some(texture)) = (bake(true), bake(false)) {
+                return Shininess { roughness: 1.0, metallic: 1.0, reflectance: 0.5, texture: Some(texture), base_color_texture: Some(base_color_texture), paint: 1.0 };
+            }
+        }
+        let texture = mask.and_then(|(mask, channel)| {
+            let curve = curve();
             let bake = Bake::MetallicRoughness {
                 curve,
                 mask,
@@ -5477,6 +5519,23 @@ impl LevelBuilder {
             Some(texture) => Shininess { roughness: 1.0, metallic: 1.0, reflectance, texture: Some(texture), base_color_texture: None, paint },
             None => Shininess { roughness, metallic, reflectance, texture: None, base_color_texture: None, paint },
         }
+    }
+
+    /// A Hunter's shader that [`hunter_metal`] makes a bare metal (with its
+    /// settings and the base map's datum): a model's reflective shader under
+    /// `characters\hunter\shaders\` with a base map, the switch on, the level
+    /// not drawn matte. As [`Self::shininess_mirrored`] decides it, so
+    /// [`Self::coloured_surface`] keeps the lifted colour too.
+    fn hunter_metal_for(&self, info: &ShaderInfo) -> Option<(HunterMetal, u32)> {
+        if self.matte || info.shader_type != ShaderType::Model || !hunter_shader(&info.name) {
+            return None;
+        }
+        let reflection = info.reflection?;
+        let r = reflection.perpendicular_brightness.max(reflection.parallel_brightness).clamp(0.0, 1.0);
+        if r < 0.02 || reflection.cube_map.is_none() {
+            return None;
+        }
+        Some((hunter_metal()?, info.base_map.and_then(|b| b.datum)?))
     }
 
     /// A `shader_environment`'s camera material: its detail layers over
@@ -5505,7 +5564,7 @@ impl LevelBuilder {
         let (primary, primary_scale) = layer(environment.primary_detail);
         let (secondary, secondary_scale) = layer(environment.secondary_detail);
         let (micro, micro_scale) = layer(environment.micro_detail);
-        let bump = self.bump_map(environment, base_size, assets.images);
+        let bump = self.bump_map(info, environment, base_size, assets.images);
         let has_bump = bump.is_some();
         let mut flags = 0;
         if bump.is_some() {
@@ -5641,13 +5700,36 @@ impl LevelBuilder {
     }
 
     /// An environment shader's bump map as a linear normal map, and how many
-    /// times it repeats across the base map.
+    /// times it repeats across the base map; or the one drawn in its place
+    /// ([`BUMP_OVERRIDES`]), except where the shader's bump map is more than
+    /// a normal map (its alpha the cut-out, its colour the specular mask).
     fn bump_map(
         &mut self,
+        info: &ShaderInfo,
         environment: &shader::EnvironmentDiffuse,
         base_size: Option<Vec2>,
         images: &mut Assets<Image>,
     ) -> Option<(Handle<Image>, Vec2)> {
+        if let Some(over) = bump_override(&info.name, bump_override_setting()) {
+            if info.alpha_tested || info.environment_reflection.is_some_and(|r| r.bump_map_is_specular_mask) {
+                warn!("bump override: {}: its bump map is its cut-out or its specular mask too; the game's own kept", info.name);
+            } else {
+                let (source, extension) = match &over.source {
+                    BumpSource::Embedded(_) => ("the built-in map".to_string(), "png".to_string()),
+                    BumpSource::File(path) => {
+                        (path.display().to_string(), path.extension().map_or(String::new(), |e| e.to_string_lossy().to_ascii_lowercase()))
+                    }
+                };
+                let bytes = || match over.source {
+                    BumpSource::Embedded(bytes) => Ok(bytes.into()),
+                    BumpSource::File(path) => std::fs::read(path).map(Into::into),
+                };
+                let shape = (over.scale, over.strength, over.flip_green);
+                if let Some(image) = self.textures.normal_override(&info.name, &source, &extension, bytes, shape, images) {
+                    return Some((image, Vec2::from(over.scale)));
+                }
+            }
+        }
         let map = environment.bump_map?;
         let datum = map.bitmap.datum?;
         let image = self.textures.permuted(&self.cache, datum, self.permutation, false, images)?;
@@ -5657,6 +5739,167 @@ impl LevelBuilder {
         };
         Some((image, rescale * map.scale))
     }
+}
+
+/// A normal map drawn in place of an environment shader's own bump map.
+struct BumpOverride {
+    /// The shader's name (lowercase).
+    shader: &'static str,
+    /// The image file, a tangent-space normal map as a PNG.
+    png: &'static [u8],
+    /// How many times it repeats over the base map.
+    scale: [f32; 2],
+    /// A factor on its slopes (`crate::textures`' `shaped_normal_map`).
+    strength: f32,
+    /// Whether its green is turned over: the game's bump maps' green is the
+    /// slope down the texture (along the binormal, the base map's v; Direct3D's
+    /// convention), OpenGL's up it.
+    flip_green: bool,
+}
+
+/// The normal maps drawn in place of the game's bump maps, by shader.
+///
+/// b30's cliffs: the user's own, made from their base map (21 December 2026:
+/// "I've created this cliff normal map, is it possible to use it for the
+/// silent cartography cliff bump maps?"), in register with it at 1 x 1 (its
+/// red and green correlate with the base's brightness gradients at no
+/// offset, and at no flip or turn), where the game's is a30's rock, 12 x 3.
+/// Its green is up the texture (its two channels are one relief's slopes
+/// only so: d red / dv against d green / du correlate at -0.5, and at +0.75
+/// to +0.98 on the game's), so it is flipped. The strength 3: at 1 its mean
+/// tilt is 3 degrees to the game's map's 14, too flat to read; 3 gives 9,
+/// and leaves the generator's own bend from the top to the bottom and its 8
+/// bits' steps small. In play 3 was "a bit blotchy" on both levels (the user,
+/// 22 December 2026: the relief's broad slopes turn whole patches from a
+/// grazing sun), so both take 1.5; 3 is the old.
+///
+/// b40's canyon walls: the user's too (22 December 2026: "can we add this
+/// bump map to assault on the control room cliffs"), in register with their
+/// base map at 1 x 1 in the same way, its green up the texture as well (its
+/// two channels correlate at -0.68, the game's at +0.90); the game's is a
+/// fine grain at 3 x 3. At 1.5 its mean tilt is 5 degrees (10 at 3),
+/// the game's 9. c40's canyons draw the same shader and take it too.
+///
+/// `HALO_RT_BUMP_OVERRIDE=0` the game's own bump maps (the old);
+/// `"<shader name>=<image path>[,<scale x>,<scale y>[,<strength>[,<flip
+/// green 0|1>]]]"` (several separated by `;`) a file in place of the table's
+/// or for another shader, the values left out the table's for its shaders
+/// and `1,1,1,0` for others; no path, the table's map with other values.
+const BUMP_OVERRIDES: [BumpOverride; 2] = [
+    BumpOverride {
+        shader: "levels\\b30\\shaders\\cliffs",
+        png: include_bytes!("../assets/overrides/b30_cliffs_normal.png"),
+        scale: [1.0, 1.0],
+        strength: 1.5,
+        flip_green: true,
+    },
+    BumpOverride {
+        shader: "levels\\b40\\shaders\\b40_cliff_wall",
+        png: include_bytes!("../assets/overrides/b40_cliff_wall_normal.png"),
+        scale: [1.0, 1.0],
+        strength: 1.5,
+        flip_green: true,
+    },
+];
+
+/// Where an overriding normal map comes from.
+#[derive(Clone, Debug, PartialEq)]
+enum BumpSource {
+    Embedded(&'static [u8]),
+    File(std::path::PathBuf),
+}
+
+/// The normal map a shader takes in place of its bump map.
+#[derive(Clone, Debug, PartialEq)]
+struct ChosenBump {
+    source: BumpSource,
+    scale: [f32; 2],
+    strength: f32,
+    flip_green: bool,
+}
+
+/// An entry of `HALO_RT_BUMP_OVERRIDE`: what it gives, by shader
+/// (lowercase).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct BumpOverrideEntry {
+    shader: String,
+    path: Option<std::path::PathBuf>,
+    scale: Option<[f32; 2]>,
+    strength: Option<f32>,
+    flip_green: Option<bool>,
+}
+
+/// `HALO_RT_BUMP_OVERRIDE` read: None for `0` (no overrides at all), else
+/// its entries over [`BUMP_OVERRIDES`].
+fn parse_bump_overrides(text: Option<&str>) -> Option<Vec<BumpOverrideEntry>> {
+    let text = text.unwrap_or_default().trim();
+    if text == "0" {
+        return None;
+    }
+    let entries = text.split(';').map(str::trim).filter(|entry| !entry.is_empty() && *entry != "1");
+    Some(
+        entries
+            .filter_map(|entry| {
+                let parsed = parse_bump_override(entry);
+                if parsed.is_none() {
+                    warn!("HALO_RT_BUMP_OVERRIDE: {entry}: not <shader>=<path>[,<scale x>,<scale y>[,<strength>[,<flip green 0|1>]]]; left out");
+                }
+                parsed
+            })
+            .collect(),
+    )
+}
+
+/// One entry of `HALO_RT_BUMP_OVERRIDE` (a path can't have a comma or a
+/// semicolon in it); None if it isn't one.
+fn parse_bump_override(entry: &str) -> Option<BumpOverrideEntry> {
+    let (shader, values) = entry.split_once('=')?;
+    let shader = shader.trim().to_ascii_lowercase();
+    let mut values = values.split(',').map(str::trim);
+    let path = values.next().filter(|path| !path.is_empty()).map(Into::into);
+    let values: Vec<&str> = values.collect();
+    let number = |index: usize| values.get(index).map(|v| v.parse::<f32>().ok().filter(|v| v.is_finite())).unwrap_or(Some(0.0));
+    let (x, y, strength) = (number(0)?, number(1)?, number(2)?);
+    let flip = match values.get(3) {
+        None => None,
+        Some(&"0") => Some(false),
+        Some(&"1") => Some(true),
+        Some(_) => return None,
+    };
+    let given = values.len();
+    let sound = !shader.is_empty() && given != 1 && given <= 4 && (given < 2 || (x > 0.0 && y > 0.0)) && strength >= 0.0;
+    sound.then(|| BumpOverrideEntry {
+        shader,
+        path,
+        scale: (given >= 2).then_some([x, y]),
+        strength: (given >= 3).then_some(strength),
+        flip_green: flip,
+    })
+}
+
+/// `HALO_RT_BUMP_OVERRIDE`'s entries (see [`BUMP_OVERRIDES`]). Read once.
+fn bump_override_setting() -> Option<&'static [BumpOverrideEntry]> {
+    static SETTING: std::sync::LazyLock<Option<Vec<BumpOverrideEntry>>> =
+        std::sync::LazyLock::new(|| parse_bump_overrides(std::env::var("HALO_RT_BUMP_OVERRIDE").ok().as_deref()));
+    SETTING.as_deref()
+}
+
+/// The normal map `shader` takes in place of its bump map: the setting's
+/// last entry for it, over [`BUMP_OVERRIDES`]'s; None for its own.
+fn bump_override(shader: &str, setting: Option<&[BumpOverrideEntry]>) -> Option<ChosenBump> {
+    let entry = setting?.iter().rev().find(|e| e.shader.eq_ignore_ascii_case(shader));
+    let row = BUMP_OVERRIDES.iter().find(|row| row.shader.eq_ignore_ascii_case(shader));
+    let source = match (entry.and_then(|e| e.path.clone()), row) {
+        (Some(path), _) => BumpSource::File(path),
+        (None, Some(row)) => BumpSource::Embedded(row.png),
+        (None, None) => return None,
+    };
+    Some(ChosenBump {
+        source,
+        scale: entry.and_then(|e| e.scale).or(row.map(|r| r.scale)).unwrap_or([1.0, 1.0]),
+        strength: entry.and_then(|e| e.strength).or(row.map(|r| r.strength)).unwrap_or(1.0),
+        flip_green: entry.and_then(|e| e.flip_green).or(row.map(|r| r.flip_green)).unwrap_or(false),
+    })
 }
 
 /// StandardMaterial roughness and metalness for a Halo shader.
@@ -5730,6 +5973,86 @@ fn hunter_worms(shader: &str) -> bool {
 }
 /// The worms' coat: full strength, near a mirror (4/30).
 const HUNTER_COAT: (f32, f32) = (1.0, 0.133);
+
+/// Whether a shader is one of the Hunters' (their torso, arms and legs,
+/// head, shield and fuel rod gun): `characters\hunter\shaders\`.
+fn hunter_shader(shader: &str) -> bool {
+    const PREFIX: &str = "characters\\hunter\\shaders\\";
+    shader.len() >= PREFIX.len() && shader.is_char_boundary(PREFIX.len()) && shader[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+}
+
+/// The Hunters' armour: a shiny bare metal all over, no coat. The user in
+/// December 2026: "the hunters look like play dough ... lets make their
+/// armor shiny and metallic, no coating though." Their shaders' reflection
+/// mask (the multipurpose map's red) is nearly empty (means 10 to 53 of
+/// 255), marking only worn edges, so nearly all of the armour took the
+/// unmasked values, a dielectric at roughness about 0.6. No mask channel
+/// separates the armour from the worms' flesh, so the base map's colour
+/// does (`textures::hunter_armour_amount`: the flesh a saturated orange or
+/// brown; on the torso the multipurpose map's blue, the worms' coat mask,
+/// flesh too): the armour is metal at [`HUNTER_METAL_ROUGHNESS`], its worn
+/// edges (the red mask) at [`HUNTER_METAL_POLISH`] of that, and its colour,
+/// the base map's (very dark: means sRGB 23 to 60, as a metal a black
+/// mirror), lifted so its mean grey is [`HUNTER_METAL_LIFT`], hue and
+/// pattern kept (`Bake::HunterMetal`), for the rays and the camera alike;
+/// reflectance 0.5. The flesh keeps its roughness, a dielectric, and the
+/// worms their coat; [`MODEL_SHINE`]'s and [`MODEL_METAL`]'s Hunter entries
+/// are the old path's (the flesh's roughness is still theirs).
+/// `HALO_RT_HUNTER_METAL=0` the old (the dulled, mostly unmasked dielectric);
+/// `=<roughness>[,<lift 0 to 255>[,<polish>[,r,g,b]]]` tunes for a run (an
+/// sRGB colour, 0 to 1 each, in place of the base map's hue). Read once.
+fn hunter_metal() -> Option<HunterMetal> {
+    static METAL: std::sync::LazyLock<Option<HunterMetal>> =
+        std::sync::LazyLock::new(|| {
+            let text = std::env::var("HALO_RT_HUNTER_METAL").ok();
+            let metal = parse_hunter_metal(text.as_deref());
+            if let Some(text) = text.filter(|t| metal.is_none() && t.trim().parse::<f32>() != Ok(0.0)) {
+                warn!("HALO_RT_HUNTER_METAL={text}: expected 0, or roughness[,lift[,polish[,r,g,b]]]; the old look");
+            }
+            metal
+        });
+    *METAL
+}
+
+/// See [`hunter_metal`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HunterMetal {
+    /// The armour's perceptual roughness.
+    roughness: f32,
+    /// The armour colour's mean grey, sRGB 0 to 255.
+    lift: f32,
+    /// The share of the roughness the worn edges (the red mask) keep.
+    polish: f32,
+    /// The armour's colour (8-bit sRGB) in place of the base map's hue.
+    tint: Option<[u8; 3]>,
+}
+
+/// The armour's perceptual roughness (a first guess, to be settled by eye).
+const HUNTER_METAL_ROUGHNESS: f32 = 0.28;
+/// The armour colour's mean grey (sRGB) (a first guess).
+const HUNTER_METAL_LIFT: f32 = 140.0;
+/// The worn edges' share of the armour's roughness (a first guess).
+const HUNTER_METAL_POLISH: f32 = 0.6;
+
+/// [`hunter_metal`]'s variable: unset the defaults, `0` none (also anything
+/// that doesn't parse), `<roughness>`, `<roughness>,<lift>`,
+/// `<roughness>,<lift>,<polish>` or `<roughness>,<lift>,<polish>,r,g,b`. The
+/// roughness is clamped to 0.03 to 1, the lift to 0 to 255, the polish to 0
+/// to 1 and a colour's channels to 0 to 1.
+fn parse_hunter_metal(text: Option<&str>) -> Option<HunterMetal> {
+    let default = HunterMetal { roughness: HUNTER_METAL_ROUGHNESS, lift: HUNTER_METAL_LIFT, polish: HUNTER_METAL_POLISH, tint: None };
+    let Some(text) = text else { return Some(default) };
+    let values: Vec<f32> = text.split(',').map(|v| v.trim().parse::<f32>().ok().filter(|v| v.is_finite())).collect::<Option<_>>()?;
+    let roughness = values.first().copied().filter(|&r| r > 0.0)?.clamp(0.03, 1.0);
+    let lift = values.get(1).map_or(HUNTER_METAL_LIFT, |l| l.clamp(0.0, 255.0));
+    let polish = values.get(2).map_or(HUNTER_METAL_POLISH, |p| p.clamp(0.0, 1.0));
+    let tint = match values[..] {
+        [_] | [_, _] | [_, _, _] => None,
+        [_, _, _, r, g, b] => Some([r, g, b].map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)),
+        _ => return None,
+    };
+    Some(HunterMetal { roughness, lift, polish, tint })
+}
 
 /// Whether a shader's coat is plain (no thin film): the human eyes', the
 /// Hunters' worms'.
@@ -7354,6 +7677,78 @@ mod tests {
         assert_eq!(sheen_gain(bridge, default, &tune), Some(SHEEN_GAIN));
     }
 
+    /// `HALO_RT_BUMP_OVERRIDE`: unset or `1` the table, `0` nothing, entries
+    /// with their values left out from the end; a bad one left out alone.
+    #[test]
+    fn bump_override_parses() {
+        assert_eq!(parse_bump_overrides(None), Some(vec![]));
+        assert_eq!(parse_bump_overrides(Some("1")), Some(vec![]));
+        assert_eq!(parse_bump_overrides(Some(" 0 ")), None);
+        let entry = |shader: &str, path: &str| BumpOverrideEntry { shader: shader.into(), path: Some(path.into()), ..Default::default() };
+        assert_eq!(
+            parse_bump_overrides(Some("Levels\\B30\\shaders\\cliffs = C:\\my maps\\a.png ; x=b.png,2,3;bad;y=c.png,2;z=d.png,1,1.5,0.5,0;")),
+            Some(vec![
+                entry("levels\\b30\\shaders\\cliffs", "C:\\my maps\\a.png"),
+                BumpOverrideEntry { scale: Some([2.0, 3.0]), ..entry("x", "b.png") },
+                BumpOverrideEntry { scale: Some([1.0, 1.5]), strength: Some(0.5), flip_green: Some(false), ..entry("z", "d.png") },
+            ])
+        );
+        assert_eq!(parse_bump_override("x=,1,1,2"), Some(BumpOverrideEntry { path: None, strength: Some(2.0), scale: Some([1.0, 1.0]), ..entry("x", "") }));
+        for bad in ["", "=a.png", "x", "x=a.png,0,1", "x=a.png,-1,1", "x=a.png,1,1,-1", "x=a.png,1,1,nan", "x=a.png,1,1,1,2", "x=a.png,1,1,1,1,1", "x=a.png,1,,1"] {
+            assert_eq!(parse_bump_override(bad), None, "{bad}");
+        }
+    }
+
+    /// The table: b30's cliffs and b40's canyon walls alone, by any case; an entry over it keeps
+    /// what it leaves out; another shader takes the plain defaults.
+    #[test]
+    fn bump_override_table() {
+        let cliffs = "levels\\b30\\shaders\\cliffs";
+        let default = bump_override("Levels\\b30\\Shaders\\Cliffs", Some(&[])).unwrap();
+        assert_eq!((default.scale, default.strength, default.flip_green), ([1.0, 1.0], 1.5, true));
+        assert!(matches!(default.source, BumpSource::Embedded(png) if png.starts_with(b"\x89PNG")));
+        assert_eq!(bump_override(cliffs, None), None);
+        for other in ["levels\\a30\\shaders\\cliff rock", "levels\\b30\\shaders\\cliffs2", "levels\\b40\\shaders\\b40_cliff_snow"] {
+            assert_eq!(bump_override(other, Some(&[])), None, "{other}");
+        }
+        let canyon = bump_override("levels\\b40\\shaders\\b40_cliff_wall", Some(&[])).unwrap();
+        assert_ne!(canyon.source, default.source);
+        let setting = parse_bump_overrides(Some("levels\\b30\\shaders\\cliffs=a.png;x=b.png")).unwrap();
+        let file = |path: &str| BumpSource::File(path.into());
+        assert_eq!(bump_override(cliffs, Some(&setting)), Some(ChosenBump { source: file("a.png"), ..default.clone() }));
+        assert_eq!(bump_override("x", Some(&setting)), Some(ChosenBump { source: file("b.png"), scale: [1.0, 1.0], strength: 1.0, flip_green: false }));
+        let setting = parse_bump_overrides(Some("levels\\b30\\shaders\\cliffs=,1,1,1,0;x=")).unwrap();
+        assert_eq!(bump_override(cliffs, Some(&setting)), Some(ChosenBump { strength: 1.0, flip_green: false, ..default }));
+        assert_eq!(bump_override("x", Some(&setting)), None);
+    }
+
+    /// The built-in maps decode, b40's at its base map's size; b30's makes
+    /// an image of its size with all its mips, once.
+    #[test]
+    fn bump_override_built_in_map_decodes() {
+        let (row, mut images, mut textures) = (&BUMP_OVERRIDES[0], Assets::<Image>::default(), TextureCache::default());
+        let shape = (row.scale, row.strength, row.flip_green);
+        let first = textures.normal_override(row.shader, "built in", "png", || Ok(row.png.into()), shape, &mut images).unwrap();
+        let again = textures.normal_override(row.shader, "built in", "png", || panic!("made twice"), shape, &mut images);
+        assert_eq!(again.as_ref(), Some(&first));
+        let image = images.get(&first).unwrap();
+        assert_eq!((image.width(), image.height(), image.texture_descriptor.mip_level_count), (1024, 256, 11));
+        let normal = |t: &[u8]| Vec3::new(t[0] as f32, t[1] as f32, t[2] as f32) / 127.5 - 1.0;
+        let data = image.data.as_ref().unwrap();
+        // (unit, opaque; the green lines at the edges gone, the mean upright)
+        assert!(data.chunks_exact(4).all(|t| (normal(t).length() - 1.0).abs() < 0.02 && t[3] == 255));
+        let tilt = |row: usize| data[row * 4096..(row + 1) * 4096].chunks_exact(4).map(|t| normal(t).z.min(1.0).acos()).sum::<f32>() / 1024.0;
+        assert!([0, 1, 254, 255].into_iter().all(|row| tilt(row).to_degrees() < 20.0), "{} {}", tilt(0).to_degrees(), tilt(255).to_degrees());
+        let last = normal(&data[data.len() - 4..]);
+        assert!(last.z > 0.99, "{last}");
+        let row = &BUMP_OVERRIDES[1];
+        let canyon = textures.normal_override(row.shader, "built in", "png", || Ok(row.png.into()), shape, &mut images).unwrap();
+        let image = images.get(&canyon).unwrap();
+        assert_eq!((image.width(), image.height(), image.texture_descriptor.mip_level_count), (512, 1024, 11));
+        // (a file that isn't an image: none, and no panic)
+        assert!(textures.normal_override("x", "nothing", "png", || Ok(b"no".as_slice().into()), shape, &mut images).is_none());
+    }
+
     /// The gloss's tuning: `<prefix>=<strength>[,<roughness>]`, over the
     /// Autumn's table; the "previous" string gives 0.56 back.
     #[test]
@@ -7711,6 +8106,35 @@ mod tests {
             parse_gold_elite_mirror(Some("0.05, 1, 0.5, 2")),
             Some(GoldMirror { roughness: 0.05, colour: Some([255, 128, 255]) })
         );
+    }
+
+    #[test]
+    fn hunter_metal_parses_its_variable() {
+        let default = HunterMetal { roughness: HUNTER_METAL_ROUGHNESS, lift: HUNTER_METAL_LIFT, polish: HUNTER_METAL_POLISH, tint: None };
+        assert_eq!(parse_hunter_metal(None), Some(default));
+        assert_eq!(parse_hunter_metal(Some("0")), None);
+        assert_eq!(parse_hunter_metal(Some(" 0.0 ")), None);
+        assert_eq!(parse_hunter_metal(Some("off")), None);
+        assert_eq!(parse_hunter_metal(Some("0.2,100,0.5,1")), None);
+        assert_eq!(parse_hunter_metal(Some("0.2")), Some(HunterMetal { roughness: 0.2, ..default }));
+        assert_eq!(parse_hunter_metal(Some("0.001")), Some(HunterMetal { roughness: 0.03, ..default }));
+        assert_eq!(parse_hunter_metal(Some("0.2, 300")), Some(HunterMetal { roughness: 0.2, lift: 255.0, ..default }));
+        assert_eq!(parse_hunter_metal(Some("0.2,120,0.8")), Some(HunterMetal { roughness: 0.2, lift: 120.0, polish: 0.8, tint: None }));
+        assert_eq!(
+            parse_hunter_metal(Some("0.35, 160, 0.5, 0.5, 0.6, 2")),
+            Some(HunterMetal { roughness: 0.35, lift: 160.0, polish: 0.5, tint: Some([128, 153, 255]) })
+        );
+    }
+
+    #[test]
+    fn hunter_shaders_are_the_hunters_alone() {
+        for name in ["hunter torso", "hunter arm and legs", "hunter head", "hunter arm huge", "fuel_gun"] {
+            assert!(hunter_shader(&format!("characters\\hunter\\shaders\\{name}")));
+        }
+        assert!(hunter_shader("CHARACTERS\\Hunter\\Shaders\\hunter torso"));
+        assert!(!hunter_shader("characters\\elite\\shaders\\elite torso"));
+        assert!(!hunter_shader("weapons\\fuel rod\\shaders\\fuel_gun"));
+        assert!(!hunter_shader("characters\\hunter"));
     }
 
     #[test]

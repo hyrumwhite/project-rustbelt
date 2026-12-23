@@ -288,7 +288,7 @@ const CONTRAIL_GLOW_MOST: usize = 4;
 /// a folder's, ending in a backslash): a wide reach is a bright light here
 /// (brightness grows with its square). Dimmed to 0, left out. Each share
 /// can be set for a run with [`light_dim`]'s `HALO_RT_LIGHT_DIM`.
-const LIGHT_DIMMING: [(&str, f32); 19] = [
+const LIGHT_DIMMING: [(&str, f32); 20] = [
     // (Guilty Spark's, reaching 5.5 world units: it lit rooms like
     // floodlights; play feedback of 15 November 2026: "something like 50%"
     // less, here 60%: in c40's control room cutscene he hangs half a metre
@@ -387,6 +387,14 @@ const LIGHT_DIMMING: [(&str, f32); 19] = [
     // white, 0.1 pale): the top a teal lamp under the game's flare.
     // `HALO_RT_LIGHT_DIM="holo indicator=1"` the old)
     ("levels\\a30\\scenery\\holo control indicator\\holo indicator", 0.03),
+    // (the energy sword's, cyan, reaching 0.875 from the blade: it blew
+    // the walls beside its Elite out white, and its glints read as fireflies
+    // on the weapon in hand and in reflections; the user on 23 December
+    // 2026: "please lower the energy swords brightness by at least 50%". A
+    // fifth: the tone mapping compresses it, half the light is only a fifth
+    // darker on screen. The blade's own picture is not touched.
+    // `HALO_RT_LIGHT_DIM="energy sword dynamic=1"` the old)
+    ("weapons\\energy sword\\energy sword dynamic", 0.2),
 ];
 /// Lights tinted from their tags' colour (by the light tag's name, or a
 /// folder's, ending in a backslash, as [`LIGHT_DIMMING`]'s): each channel of
@@ -2715,6 +2723,7 @@ mod tests {
         assert_eq!(light_tag(Some("LEVELS\\A50\\DEVICES\\SMALL DOOR\\SMALL DOOR LIGHT")).dimming, 2.0 * covenant_door_light());
         assert_eq!(light_tag(Some("levels\\a10\\devices\\alert_light\\alert_light")).dimming, 0.45);
         assert_eq!(light_tag(Some("scenery\\emitters\\burning_flame\\flame")).dimming, 1.0);
+        assert_eq!(light_tag(Some("weapons\\energy sword\\energy sword dynamic")).dimming, 0.2);
     }
 
     #[test]

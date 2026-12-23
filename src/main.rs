@@ -615,6 +615,9 @@ fn main() -> AppExit {
         app.add_systems(Update, (apply_lighting, apply_level_exposure, follow_camera_sky).chain());
     } else {
         app.add_plugins(options::OptionsPlugin);
+        // (F10's tone mapper from the start, before the camera's first
+        // frame; HALO_RT_TONEMAP still wins for a run: options::apply_tone_mapper)
+        app.insert_resource(options::ToneMapperChoice(saved.as_ref().map(|s| s.tone_mapper).unwrap_or_default()));
         if let Some(saved) = saved {
             app.insert_resource(options::PendingSettings(saved));
         }
@@ -1323,15 +1326,66 @@ fn setup_camera(
     // done in that pass, so it goes too. The fog and the screen effects,
     // drawn after it in the display's encoding, then blend over linear
     // values.)
-    if std::env::var("HALO_RT_TONEMAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("none")) {
-        camera.insert((Tonemapping::None, DebandDither::Disabled));
-        info!("HALO_RT_TONEMAP=none: no tone mapping, the picture linear in light, clipped at 1");
+    // (`HALO_RT_TONEMAP=<name>`, for trying the others for a run: Bevy's
+    // tone mappers by name, see tonemapping_by_name; the dithering left on.
+    // Unset, the camera starts with Camera3d's required default,
+    // TonyMcMapface, and options::apply_tone_mapper sets F10's tone mapper
+    // row on it (TonyMcMapface unless the user chose ACES, AgX or AgX
+    // punchy, the last with a ColorGrading on top); given, it
+    // wins over that row for the run, options::tonemap_override.)
+    if let Ok(text) = std::env::var("HALO_RT_TONEMAP") {
+        match tonemapping_by_name(&text) {
+            Some(Tonemapping::None) => {
+                camera.insert((Tonemapping::None, DebandDither::Disabled));
+                info!("HALO_RT_TONEMAP=none: no tone mapping, the picture linear in light, clipped at 1");
+            }
+            Some(tonemapping) => {
+                camera.insert(tonemapping);
+                info!(
+                    "HALO_RT_TONEMAP={}: tone mapping {tonemapping:?}{} for this run",
+                    text.trim(),
+                    if tonemap_name_is_agx_punchy(&text) { " with the punchy grading (options::apply_tone_mapper)" } else { "" }
+                );
+            }
+            None => warn!(
+                "HALO_RT_TONEMAP={text}: unknown (none, tony, agx, agx_punchy, aces, blender_filmic, reinhard, reinhard_luminance, somewhat_boring); F10's tone mapper (or the default) kept"
+            ),
+        }
     }
     if let Some(ev100) = options::exposure_override() {
         info!("HALO_RT_EXPOSURE: exposure EV100 {ev100} for this run (the saved {} kept in the options file)",
             options::SavedSettings::load().map_or_else(|| "default".to_string(), |s| s.lighting.exposure_ev100.to_string()));
     }
 }
+/// `HALO_RT_TONEMAP`'s tone mapper by name (any case): `none` (for
+/// measuring), `tony` (TonyMcMapface, Bevy's default and the camera's
+/// without the variable), `agx`, `agx_punchy` (AgX, and
+/// options::apply_tone_mapper puts F10's "AgX punchy" grading on the
+/// camera: tonemap_name_is_agx_punchy), `aces` (AcesFitted),
+/// `blender_filmic`, `reinhard`, `reinhard_luminance`, `somewhat_boring`
+/// (SomewhatBoringDisplayTransform). Tony, AgX and Blender's filmic read
+/// Bevy's look-up tables (its `tonemapping_luts` feature, on through its
+/// default `3d` features). None for any other name.
+fn tonemapping_by_name(name: &str) -> Option<Tonemapping> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "none" => Tonemapping::None,
+        "tony" => Tonemapping::TonyMcMapface,
+        "agx" | "agx_punchy" => Tonemapping::AgX,
+        "aces" => Tonemapping::AcesFitted,
+        "blender_filmic" => Tonemapping::BlenderFilmic,
+        "reinhard" => Tonemapping::Reinhard,
+        "reinhard_luminance" => Tonemapping::ReinhardLuminance,
+        "somewhat_boring" => Tonemapping::SomewhatBoringDisplayTransform,
+        _ => return None,
+    })
+}
+
+/// Whether a `HALO_RT_TONEMAP` name is `agx_punchy` (any case), AgX with
+/// the punchy grading (options::AgxPunch).
+fn tonemap_name_is_agx_punchy(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("agx_punchy")
+}
+
 /// The camera's environment light and skybox for the level's sky.
 fn sky_environment(
     level_sky: &LevelSky,
@@ -2593,6 +2647,24 @@ fn update_performance_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tonemapping_by_its_name() {
+        assert_eq!(tonemapping_by_name("none"), Some(Tonemapping::None));
+        assert_eq!(tonemapping_by_name(" NONE "), Some(Tonemapping::None));
+        assert_eq!(tonemapping_by_name("tony"), Some(Tonemapping::TonyMcMapface));
+        assert_eq!(tonemapping_by_name("tony"), Some(Tonemapping::default()));
+        assert_eq!(tonemapping_by_name("AgX"), Some(Tonemapping::AgX));
+        assert_eq!(tonemapping_by_name(" AgX_Punchy "), Some(Tonemapping::AgX));
+        assert!(tonemap_name_is_agx_punchy(" AgX_Punchy ") && !tonemap_name_is_agx_punchy("agx"));
+        assert_eq!(tonemapping_by_name("aces"), Some(Tonemapping::AcesFitted));
+        assert_eq!(tonemapping_by_name("blender_filmic"), Some(Tonemapping::BlenderFilmic));
+        assert_eq!(tonemapping_by_name("reinhard"), Some(Tonemapping::Reinhard));
+        assert_eq!(tonemapping_by_name("reinhard_luminance"), Some(Tonemapping::ReinhardLuminance));
+        assert_eq!(tonemapping_by_name("somewhat_boring"), Some(Tonemapping::SomewhatBoringDisplayTransform));
+        assert_eq!(tonemapping_by_name("filmic"), None);
+        assert_eq!(tonemapping_by_name(""), None);
+    }
 
     #[test]
     fn skybox_dark_behind_a_drawn_sky_model() {

@@ -5,6 +5,14 @@
 //! (the integration guide, 3.4.10; Bevy's DLSS node is patched for it, in
 //! bevy_solarik's vendored bevy_anti_alias). `HALO_RT_NO_SKY_OVERLAY=1`
 //! leaves the sky to the denoiser.
+//!
+//! The overlay's alpha is 1 or 0 at the render resolution, and RR lays it over
+//! its output without accumulating it, so its edge moved with each frame's
+//! jitter along every silhouette against the sky: an arch, leaves, trunks
+//! flickered (the user on 23 December 2026, of b30's archway: "this distant
+//! flicker"; there with and without the fog before the upscaler). It stops
+//! [`INSET`] pixels short of them now, where RR's own antialiased picture is
+//! left. `HALO_RT_SKY_OVERLAY_INSET=<pixels>`, 0 to 4, 0 the old.
 
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::{
@@ -13,6 +21,7 @@ use bevy::{
     camera::MainPassResolutionOverride,
     core_pipeline::{prepass::ViewPrepassTextures, schedule::Core3d, Core3dSystems, FullscreenShader},
     prelude::*,
+    shader::ShaderDefVal,
     render::{
         render_resource::{
             binding_types::{texture_2d, texture_depth_2d},
@@ -44,6 +53,20 @@ impl Plugin for SkyOverlayPlugin {
     }
 }
 
+/// How many render pixels short of anything else the overlay stops: one for
+/// the jitter's half pixel, one for the overlay's upscaling filter.
+const INSET: u32 = 2;
+
+/// `HALO_RT_SKY_OVERLAY_INSET`: 0 to 4; anything else, or nothing, [`INSET`].
+fn parse_inset(text: Option<&str>) -> u32 {
+    text.and_then(|text| text.trim().parse::<u32>().ok()).filter(|inset| *inset <= 4).unwrap_or(INSET)
+}
+
+/// The overlay's shader defs: its inset, where there is one.
+fn overlay_shader_defs(inset: u32) -> Vec<ShaderDefVal> {
+    if inset > 0 { vec![ShaderDefVal::UInt("SKY_OVERLAY_INSET".into(), inset)] } else { Vec::new() }
+}
+
 const OVERLAY_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
 #[derive(Resource)]
@@ -66,6 +89,7 @@ fn init_pipeline(mut commands: Commands, assets: Res<AssetServer>, fullscreen: R
         vertex: fullscreen.to_vertex_state(),
         fragment: Some(FragmentState {
             shader: load_embedded_asset!(assets.as_ref(), "shaders/sky_overlay.wesl"),
+            shader_defs: overlay_shader_defs(parse_inset(std::env::var("HALO_RT_SKY_OVERLAY_INSET").ok().as_deref())),
             targets: vec![Some(ColorTargetState { format: OVERLAY_FORMAT, blend: None, write_mask: ColorWrites::ALL })],
             ..default()
         }),
@@ -147,4 +171,20 @@ fn draw_overlay(
     pass.set_bind_group(0, &bind_group, &[]);
     pass.draw(0..3, 0..1);
     pass_span.end(&mut pass);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sky_overlay_inset_parses() {
+        assert_eq!(parse_inset(None), INSET);
+        assert_eq!((parse_inset(Some(" 0 ")), parse_inset(Some("4"))), (0, 4));
+        for bad in ["", "5", "-1", "x"] {
+            assert_eq!(parse_inset(Some(bad)), INSET, "{bad:?}");
+        }
+        assert!(overlay_shader_defs(0).is_empty());
+        assert!(matches!(&overlay_shader_defs(2)[..], [ShaderDefVal::UInt(name, 2)] if name == "SKY_OVERLAY_INSET"));
+    }
 }

@@ -141,6 +141,8 @@ impl Material for DecalMaterial {
     ) -> Result<(), SpecializedMeshPipelineError> {
         // (either side: the game's quads face either way)
         descriptor.primitive.cull_mode = None;
+        // (the camera's mip bias: see crate::material::mip_bias)
+        crate::material::push_mip_bias_defs(descriptor);
         // drawn on the surface, in front of it (the game's z bias)
         if let Some(depth) = descriptor.depth_stencil.as_mut() {
             depth.depth_write_enabled = Some(false);

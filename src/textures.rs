@@ -2,7 +2,7 @@
 
 use bevy::{
     asset::RenderAssetUsages,
-    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
+    image::{CompressedImageFormats, ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor, ImageType},
     platform::collections::HashMap,
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
@@ -17,6 +17,9 @@ use halo_map::{bitmap, CacheFile};
 pub struct TextureCache {
     images: HashMap<(u32, usize, bool), Option<Handle<Image>>>,
     baked: HashMap<(Bake, u16), Option<Handle<Image>>>,
+    /// Normal maps drawn in place of shaders' own bump maps, by shader (see
+    /// [`TextureCache::normal_override`]); None for one that would not load.
+    normal_overrides: HashMap<String, Option<Handle<Image>>>,
     /// Bakes under way on worker threads (the gunmetal ones, half a second
     /// each on the main thread: the game froze at the first rocket), each
     /// with the handle its placeholder holds, replaced when it lands
@@ -150,6 +153,12 @@ pub enum Bake {
     /// base map is a silver grey: crate::level's `gold_elite_mirror`).
     /// Display-encoded, the base map's alpha kept.
     MirrorColor { base: u32, multipurpose: u32, color: [u8; 3] },
+    /// A Hunter's armour as a bare metal (crate::level's `hunter_metal`),
+    /// at the finer of the base map's and the multipurpose map's sizes: its
+    /// colour (`color`, display-encoded, the base map's alpha kept) or its
+    /// metallic/roughness texture (R the flesh's coat mask, G roughness, B
+    /// metallic). See [`HunterMetalParams`]'s fields, in its order.
+    HunterMetal { base: u32, multipurpose: Option<u32>, color: bool, params: HunterMetalParams },
     /// A human weapon's metal finish from its base map and its reflection
     /// mask (the multipurpose map's red), at the base map's resolution: its
     /// colour (`color`, sRGB, the base map's alpha kept) or its
@@ -439,6 +448,45 @@ impl TextureCache {
         self.get(cache, datum, permutation as usize % count, srgb, images)
     }
 
+    /// A normal map from an image file (`bytes`, of the format `extension`
+    /// names) in place of `shader`'s own bump map (crate::level's
+    /// `BUMP_OVERRIDES`), made ready by [`shaped_normal_map`]: made once a
+    /// shader, and logged then. None (warned) if it won't decode.
+    pub fn normal_override(
+        &mut self,
+        shader: &str,
+        source: &str,
+        extension: &str,
+        bytes: impl FnOnce() -> std::io::Result<std::borrow::Cow<'static, [u8]>>,
+        (scale, strength, flip_green): ([f32; 2], f32, bool),
+        images: &mut Assets<Image>,
+    ) -> Option<Handle<Image>> {
+        if let Some(cached) = self.normal_overrides.get(shader) {
+            return cached.clone();
+        }
+        let made = bytes().map_err(|e| e.to_string()).and_then(|bytes| decode_normals(&bytes, extension)).map(|(width, height, normals)| {
+            let before = mean_tilt(&normals);
+            let (repaired, normals) = shaped_normal_map(width, height, normals, strength, flip_green);
+            info!(
+                "bump override: {shader} takes {source} ({width}x{height}, {} x {} over the base map, strength {strength}, green {}, mean tilt {before:.1} to {:.1} degrees, {repaired} edge rows repaired); HALO_RT_BUMP_OVERRIDE=0 for the game's own",
+                scale[0],
+                scale[1],
+                if flip_green { "flipped" } else { "as it is" },
+                mean_tilt(&normals)
+            );
+            let (data, levels) = normal_mips(width, height, normals);
+            let size = Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 };
+            let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Rgba8Unorm, RenderAssetUsages::RENDER_WORLD);
+            image.texture_descriptor.mip_level_count = levels;
+            image.data = Some(data);
+            image.sampler = repeat_sampler();
+            images.add(image)
+        });
+        let handle = made.map_err(|e| warn!("bump override: {shader}: {source}: {e}; the game's own bump map kept")).ok();
+        self.normal_overrides.insert(shader.to_string(), handle.clone());
+        handle
+    }
+
     /// A 3D bitmap's first level (plasma's noise), as data, repeating.
     pub fn volume(&mut self, cache: &CacheFile, datum: u32, images: &mut Assets<Image>) -> Option<Handle<Image>> {
         if let Some(volume) = self.volumes.get(&datum) {
@@ -617,6 +665,127 @@ fn mirror_color(mask: &bitmap::Decoded, base: &bitmap::Decoded, color: [u8; 3]) 
     (w, h, out, true)
 }
 
+/// See [`Bake::HunterMetal`]: its values, f32s as bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HunterMetalParams {
+    /// Whether the multipurpose map's blue (the worms' clear coat mask) is
+    /// flesh too: the torso's.
+    pub worms: bool,
+    /// The flesh's roughness where the reflection mask (the multipurpose
+    /// map's red, after `curve`) is 0 and where it is 1: what
+    /// [`Bake::MetallicRoughness`] gives it without this bake.
+    pub flesh: [u32; 2],
+    /// The reflection mask's reshaping, as [`Bake::MetallicRoughness`]'s.
+    pub curve: Option<[u32; 2]>,
+    /// The armour's roughness, the grey (sRGB, 0 to 255) its colour's mean
+    /// is lifted to, and the share of its roughness where the reflection
+    /// mask is full (its worn edges a little sharper).
+    pub armour: [u32; 3],
+    /// The armour's colour (sRGB) in place of its base map's hue, as
+    /// [`Bake::MirrorColor`] makes a gold Elite's plates.
+    pub tint: Option<[u8; 3]>,
+    /// An object's change colour, as [`Bake::ChangeColor`] tints the base
+    /// map by the multipurpose map's blue (after the lift).
+    pub change: Option<[u8; 3]>,
+}
+
+/// A Hunter's base map's orange saturation (`(r - b) / max(r, g, b)`,
+/// display-encoded) from which a texel turns from armour to the worms'
+/// flesh, and to which it is all flesh (see [`hunter_armour_amount`]).
+pub const HUNTER_FLESH_FROM: f32 = 0.25;
+pub const HUNTER_FLESH_TO: f32 = 0.5;
+/// The brightness (a texel's largest channel, display-encoded, 0 to 1) under
+/// which a texel's hue is noise and it counts as armour, fading in to it.
+pub const HUNTER_DARK_FROM: f32 = 4.0 / 255.0;
+pub const HUNTER_DARK_TO: f32 = 16.0 / 255.0;
+
+fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
+    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How much of a Hunter's base map texel (sRGB) is armour, 0 to 1: no mask
+/// channel separates the armour from the worms' flesh, but the flesh is a
+/// saturated orange or brown and the armour blue, blue-grey or a warm grey
+/// of little saturation (the shield's base map averages 59,52,48, so red
+/// over blue alone is no test). Near-black texels are armour.
+pub fn hunter_armour_amount(rgb: [u8; 3]) -> f32 {
+    let [r, g, b] = rgb.map(|c| c as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let saturation = if max > 0.0 { (r - b) / max } else { 0.0 };
+    let saturation = saturation * smoothstep(HUNTER_DARK_FROM, HUNTER_DARK_TO, max);
+    1.0 - smoothstep(HUNTER_FLESH_FROM, HUNTER_FLESH_TO, saturation)
+}
+
+/// See [`Bake::HunterMetal`].
+fn hunter_metal(base: &bitmap::Decoded, mask: Option<&bitmap::Decoded>, color: bool, params: HunterMetalParams) -> (u32, u32, Vec<u8>, bool) {
+    let (w, h) = match mask {
+        Some(m) if m.width * m.height > base.width * base.height => (m.width, m.height),
+        _ => (base.width, base.height),
+    };
+    let n = (w * h) as usize;
+    let nearest = |image: &bitmap::Decoded, i: usize| -> [u8; 4] {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        let (ix, iy) = (x * image.width / w, y * image.height / h);
+        let o = ((iy * image.width + ix) * 4) as usize;
+        [image.data[o], image.data[o + 1], image.data[o + 2], image.data[o + 3]]
+    };
+    let texel = |i: usize| nearest(base, i);
+    // (no multipurpose map: no reflection mask, no worms' mask)
+    let mask_texel = |i: usize| mask.map_or([0; 4], |m| nearest(m, i));
+    let armour = |i: usize| {
+        let t = texel(i);
+        let a = hunter_armour_amount([t[0], t[1], t[2]]);
+        if params.worms { a * (1.0 - mask_texel(i)[2] as f32 / 255.0) } else { a }
+    };
+    let [roughness, lift, polish] = params.armour.map(f32::from_bits);
+    let mut out = Vec::with_capacity(n * 4);
+    if color {
+        let grey = |t: [u8; 4]| (t[0] as f32 + t[1] as f32 + t[2] as f32) / 3.0;
+        // (the armour's mean grey, weighed by its amount)
+        let (mut sum, mut weight) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            let a = armour(i) as f64;
+            sum += a * grey(texel(i)) as f64;
+            weight += a;
+        }
+        let mean = if weight > 0.0 { (sum / weight).max(1.0) as f32 } else { 255.0 };
+        let scale = lift / mean;
+        for i in 0..n {
+            let t = texel(i);
+            let a = armour(i);
+            let change = mask_texel(i)[2] as f32 / 255.0;
+            for c in 0..3 {
+                let metal = match params.tint {
+                    Some(tint) => grey(t) * scale * tint[c] as f32 / 255.0,
+                    None => t[c] as f32 * scale,
+                }
+                .min(255.0);
+                let mut value = t[c] as f32 + (metal - t[c] as f32) * a;
+                if let Some(color) = params.change {
+                    value *= 1.0 + (color[c] as f32 / 255.0 - 1.0) * change;
+                }
+                out.push(value.round().clamp(0.0, 255.0) as u8);
+            }
+            out.push(t[3]);
+        }
+    } else {
+        let [unmasked, masked] = params.flesh.map(f32::from_bits);
+        let curve = params.curve.map(|c| c.map(f32::from_bits));
+        for i in 0..n {
+            let red = mask_texel(i)[0] as f32 / 255.0;
+            let m = curve.map_or(red, |[power, gain]| (red.powf(power) * gain).min(1.0));
+            let flesh = unmasked + (masked - unmasked) * m;
+            let plate = roughness + (roughness * polish - roughness) * red;
+            let a = armour(i);
+            let r = flesh + (plate - flesh) * a;
+            // red: the flesh's coat mask, as Bake::MetallicRoughness's; none on the armour
+            out.extend([(m * (1.0 - a) * 255.0).round() as u8, (r.clamp(0.0, 1.0) * 255.0).round() as u8, (a * 255.0).round() as u8, 255]);
+        }
+    }
+    (w, h, out, color)
+}
+
 /// At the mask's resolution: the base map's nearest texel (sRGB) times the
 /// light `light(mask texel)` gives it, or the light alone without a base map.
 fn modulate_base(
@@ -755,6 +924,125 @@ fn with_mips(width: u32, height: u32, mut data: Vec<u8>) -> (Vec<u8>, u32) {
         levels += 1;
     }
     (data, levels)
+}
+
+/// An image file's texels as tangent-space normals (unit, the alpha left
+/// out), 8 or 16 bits a channel.
+fn decode_normals(bytes: &[u8], extension: &str) -> Result<(usize, usize, Vec<Vec3>), String> {
+    let image = Image::from_buffer(
+        bytes,
+        ImageType::Extension(extension),
+        CompressedImageFormats::NONE,
+        false,
+        ImageSampler::Default,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .map_err(|e| e.to_string())?;
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let data = image.data.as_deref().unwrap_or_default();
+    let normal = |x: f32, y: f32, z: f32| (Vec3::new(x, y, z) * 2.0 - 1.0).normalize_or(Vec3::Z);
+    let normals: Vec<Vec3> = match image.texture_descriptor.format {
+        TextureFormat::Rgba8Unorm => {
+            data.chunks_exact(4).map(|t| normal(t[0] as f32 / 255.0, t[1] as f32 / 255.0, t[2] as f32 / 255.0)).collect()
+        }
+        TextureFormat::Rgba16Unorm => data
+            .chunks_exact(8)
+            .map(|t| {
+                let c = |i: usize| u16::from_le_bytes([t[i * 2], t[i * 2 + 1]]) as f32 / 65535.0;
+                normal(c(0), c(1), c(2))
+            })
+            .collect(),
+        other => return Err(format!("not a colour image of 8 or 16 bits a channel ({other:?})")),
+    };
+    if width == 0 || height == 0 || normals.len() != width * height {
+        return Err(format!("{} texels for {width}x{height}", normals.len()));
+    }
+    Ok((width, height, normals))
+}
+
+/// The normals' mean angle from the surface's own, degrees.
+fn mean_tilt(normals: &[Vec3]) -> f32 {
+    (normals.iter().map(|n| n.z.clamp(-1.0, 1.0).acos() as f64).sum::<f64>() / normals.len().max(1) as f64).to_degrees() as f32
+}
+
+/// How many rows in from an image's top and bottom edges
+/// [`repair_edge_rows`] looks for a generator's artefacts.
+const EDGE_ARTEFACT_ROWS: usize = 8;
+
+/// The rows at a normal map's top and bottom edges that a generator left as
+/// steep lines (it does not know the texture wraps: rows whose mean tilt is
+/// over three times the median row's, and 10 degrees over it, unbroken from
+/// the edge) and one more each side, filled between the good rows on either
+/// side of the wrap. The size stays. How many were filled.
+fn repair_edge_rows(width: usize, height: usize, normals: &mut [Vec3]) -> usize {
+    let tilts: Vec<f32> = normals.chunks_exact(width).map(mean_tilt).collect();
+    let mut sorted = tilts.clone();
+    sorted.sort_by(f32::total_cmp);
+    let median = sorted[height / 2];
+    let bad = |row: &usize| tilts[*row] > (median * 3.0).max(median + 10.0);
+    let most = EDGE_ARTEFACT_ROWS.min(height / 4);
+    let margin = |found: usize| if found > 0 { found + 1 } else { 0 };
+    let top = margin((0..most).take_while(bad).count());
+    let bottom = margin((height - most..height).rev().take_while(bad).count());
+    let count = top + bottom;
+    for column in 0..width {
+        let above = normals[(height - 1 - bottom) * width + column];
+        let below = normals[top * width + column];
+        for k in 0..count {
+            let row = (height - bottom + k) % height;
+            normals[row * width + column] = above.lerp(below, (k + 1) as f32 / (count + 1) as f32).normalize_or(Vec3::Z);
+        }
+    }
+    count
+}
+
+/// A normal map made ready for the environment shader, which reads green as
+/// the slope down the texture (the game's bump maps' convention): its edge
+/// artefacts repaired ([`repair_edge_rows`]), green turned over with
+/// `flip_green`, and the slopes times `strength` about their mean, which
+/// goes: a relief that repeats has none, and a generator's lean, made
+/// `strength` times steeper, would turn the whole surface. The rows
+/// repaired and the normals.
+fn shaped_normal_map(width: usize, height: usize, mut normals: Vec<Vec3>, strength: f32, flip_green: bool) -> (usize, Vec<Vec3>) {
+    let repaired = repair_edge_rows(width, height, &mut normals);
+    let slope = |n: &Vec3| {
+        let s = n.truncate() / n.z.max(0.05);
+        if flip_green { Vec2::new(s.x, -s.y) } else { s }
+    };
+    let mean = (normals.iter().map(|n| slope(n).as_dvec2()).sum::<bevy::math::DVec2>() / normals.len().max(1) as f64).as_vec2();
+    let shaped = normals.iter().map(|n| ((slope(n) - mean) * strength).extend(1.0).normalize()).collect();
+    (repaired, shaped)
+}
+
+/// Normals as RGBA8 texels (alpha 1) followed by their mips to 1x1, as
+/// [`with_mips`]'s, but each level's normals made unit again (averaged
+/// bytes are short, and read as a smaller tilt or a rougher surface); the
+/// average itself is carried down unnormalised. The data and its count of
+/// levels.
+fn normal_mips(width: usize, height: usize, mut normals: Vec<Vec3>) -> (Vec<u8>, u32) {
+    let (mut w, mut h) = (width, height);
+    let mut data = Vec::with_capacity(width * height * 6);
+    let mut levels = 1;
+    loop {
+        for n in &normals {
+            let [x, y, z] = n.normalize_or(Vec3::Z).to_array().map(|c| ((c * 0.5 + 0.5) * 255.0).round() as u8);
+            data.extend([x, y, z, 255]);
+        }
+        if w == 1 && h == 1 {
+            return (data, levels);
+        }
+        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+        let mut next = Vec::with_capacity(nw * nh);
+        for y in 0..nh {
+            for x in 0..nw {
+                let at = |dx: usize, dy: usize| normals[(y * 2 + dy).min(h - 1) * w + (x * 2 + dx).min(w - 1)];
+                next.push((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) * 0.25);
+            }
+        }
+        normals = next;
+        (w, h) = (nw, nh);
+        levels += 1;
+    }
 }
 
 /// How far a weapon's base map is blurred to decide paint from bare metal
@@ -951,6 +1239,11 @@ fn bake_rgba(cache: &CacheFile, bake: Bake, permutation: u16) -> halo_map::Resul
             let base = rgba8(cache, base, permutation)?;
             Ok(mirror_color(&mask, &base, color))
         }
+        Bake::HunterMetal { base, multipurpose, color, params } => {
+            let base = rgba8(cache, base, permutation)?;
+            let mask = multipurpose.map(|m| rgba8(cache, m, permutation)).transpose()?;
+            Ok(hunter_metal(&base, mask.as_ref(), color, params))
+        }
         Bake::MetallicRoughness { mask, channel, unmasked, roughness, metallic, cloth, curve, mirror } => {
             let mut mask = rgba8(cache, mask, permutation)?;
             if let Some([power, gain]) = curve.map(|c| c.map(f32::from_bits)) {
@@ -972,5 +1265,116 @@ fn bake_rgba(cache: &CacheFile, bake: Bake, permutation: u16) -> halo_map::Resul
                 std::array::from_fn(|channel| (0..3).map(|i| weights[i] * colors[i][channel]).sum::<f32>())
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(width: u32, height: u32, texels: &[[u8; 4]]) -> bitmap::Decoded {
+        bitmap::Decoded { width, height, levels: 1, format: bitmap::PixelFormat::Rgba8, data: texels.concat() }
+    }
+
+    fn params() -> HunterMetalParams {
+        HunterMetalParams {
+            worms: false,
+            flesh: [0.6f32.to_bits(), 0.4f32.to_bits()],
+            curve: None,
+            armour: [0.3f32.to_bits(), 140.0f32.to_bits(), 0.5f32.to_bits()],
+            tint: None,
+            change: None,
+        }
+    }
+
+    /// An overriding normal map's mips: unit at every level (a mean of
+    /// bytes is not), to 1x1, alpha 1.
+    #[test]
+    fn bump_override_mips_are_unit() {
+        let (a, b) = (Vec3::new(0.8, 0.0, 0.6), Vec3::new(-0.6, 0.0, 0.8));
+        let (data, levels) = normal_mips(4, 2, vec![a, b, a, b, a, b, a, b]);
+        assert_eq!((levels, data.len()), (3, (8 + 2 + 1) * 4));
+        for (i, texel) in data.chunks_exact(4).enumerate() {
+            let n = Vec3::new(texel[0] as f32, texel[1] as f32, texel[2] as f32) / 127.5 - 1.0;
+            assert!((n.length() - 1.0).abs() < 0.01, "{i}: {n}");
+            assert_eq!(texel[3], 255);
+        }
+        let n = |o: usize| Vec3::new(data[o * 4] as f32, data[o * 4 + 1] as f32, data[o * 4 + 2] as f32) / 127.5 - 1.0;
+        assert!(n(8).abs_diff_eq((a + b).normalize(), 0.01) && n(10).abs_diff_eq((a + b).normalize(), 0.01));
+    }
+
+    /// The strength on the slopes about their mean, and green turned over.
+    #[test]
+    fn bump_override_strength_and_green() {
+        let normals = |lean: f32| vec![Vec3::new(0.1, 0.2 + lean, 1.0).normalize(), Vec3::new(-0.1, -0.2 + lean, 1.0).normalize()];
+        let same = |got: Vec3, want: Vec3| got.abs_diff_eq(want.normalize(), 1e-4);
+        let (_, kept) = shaped_normal_map(2, 1, normals(0.0), 1.0, false);
+        assert!(same(kept[0], Vec3::new(0.1, 0.2, 1.0)) && same(kept[1], Vec3::new(-0.1, -0.2, 1.0)));
+        let (_, shaped) = shaped_normal_map(2, 1, normals(0.05), 3.0, true);
+        assert!(same(shaped[0], Vec3::new(0.3, -0.6, 1.0)) && same(shaped[1], Vec3::new(-0.3, 0.6, 1.0)), "{shaped:?}");
+    }
+
+    /// The steep lines at the edges go, with a row more each side, the rest
+    /// untouched; a map without them is left alone.
+    #[test]
+    fn bump_override_edge_rows() {
+        let (gentle, steep) = (Vec3::new(0.05, 0.0, 1.0).normalize(), Vec3::new(0.0, 2.0, 1.0).normalize());
+        let mut rows = vec![gentle; 32];
+        assert_eq!(repair_edge_rows(1, 32, &mut rows), 0);
+        assert!(rows.iter().all(|n| *n == gentle));
+        for row in [0, 30, 31, 16] {
+            rows[row] = steep;
+        }
+        // (row 16 is relief, not an edge)
+        assert_eq!(repair_edge_rows(1, 32, &mut rows), 5);
+        assert!(rows.iter().enumerate().all(|(row, n)| n.abs_diff_eq(if row == 16 { steep } else { gentle }, 1e-5)));
+    }
+
+    #[test]
+    fn hunter_armour_is_told_from_flesh_by_colour() {
+        // (the worms' orange is flesh; blue plates, the shield's warm grey
+        // and black are armour)
+        assert!(hunter_armour_amount([180, 90, 30]) < 0.01);
+        assert!(hunter_armour_amount([30, 45, 80]) > 0.99);
+        assert!(hunter_armour_amount([59, 52, 48]) > 0.99);
+        assert!(hunter_armour_amount([0, 0, 0]) > 0.99);
+        // (a near-black orange's hue is noise)
+        assert!(hunter_armour_amount([3, 1, 0]) > 0.99);
+        // (a dark brown is flesh)
+        assert!(hunter_armour_amount([60, 35, 15]) < 0.01);
+    }
+
+    #[test]
+    fn hunter_metal_lifts_the_armour_to_its_mean() {
+        // two armour greys (mean 40) and an orange of flesh
+        let base = image(3, 1, &[[20, 20, 20, 255], [60, 60, 60, 0], [180, 90, 30, 255]]);
+        let (w, h, out, srgb) = hunter_metal(&base, None, true, params());
+        assert_eq!((w, h, srgb), (3, 1, true));
+        // (the armour's mean 140, its pattern kept; the alpha kept)
+        assert_eq!(&out[0..4], &[70, 70, 70, 255]);
+        assert_eq!(&out[4..8], &[210, 210, 210, 0]);
+        // (the flesh untouched)
+        assert_eq!(&out[8..12], &[180, 90, 30, 255]);
+        // tinted: the grey times the tint
+        let tinted = HunterMetalParams { tint: Some([255, 0, 128]), ..params() };
+        let (_, _, out, _) = hunter_metal(&base, None, true, tinted);
+        assert_eq!(&out[0..3], &[70, 0, 35]);
+    }
+
+    #[test]
+    fn hunter_metal_roughness_is_metal_on_armour_alone() {
+        let base = image(2, 1, &[[30, 45, 80, 255], [180, 90, 30, 255]]);
+        // (red full on both: the armour's edge polished, the flesh's mask full)
+        let mask = image(2, 1, &[[255, 0, 0, 255], [255, 0, 0, 255]]);
+        let (_, _, out, srgb) = hunter_metal(&base, Some(&mask), false, params());
+        assert!(!srgb);
+        // armour: roughness 0.3 * 0.5, metal, no coat mask
+        assert_eq!(&out[0..4], &[0, 38, 255, 255]);
+        // flesh: the masked flesh roughness, no metal
+        assert_eq!(&out[4..8], &[255, 102, 0, 255]);
+        // the torso's worms' blue takes a plate out of the armour
+        let worms = image(2, 1, &[[0, 0, 255, 255], [0, 0, 0, 255]]);
+        let (_, _, out, _) = hunter_metal(&base, Some(&worms), false, HunterMetalParams { worms: true, ..params() });
+        assert_eq!(&out[0..4], &[0, 153, 0, 255]);
     }
 }

@@ -92,9 +92,21 @@ fn srgb_decode(encoded: vec3<f32>) -> vec3<f32> {
     return select(high, low, encoded <= vec3(0.04045));
 }
 
+// the camera's mip bias for the maps (an upscaler's below DLAA, as
+// bevy_pbr's own maps take it: crate::material::mip_bias): none with
+// HALO_MIP_BIAS_OFF (HALO_RT_MIP_BIAS=0, the old), HALO_MIP_BIAS_CENTI
+// hundredths of a level added (HALO_RT_MIP_BIAS=<n>)
+@if(HALO_MIP_BIAS_CENTI) const MIP_BIAS_OFFSET: f32 = f32(constants::HALO_MIP_BIAS_CENTI) / 100.0;
+@if(!HALO_MIP_BIAS_CENTI) const MIP_BIAS_OFFSET: f32 = 0.0;
+@if(HALO_MIP_BIAS_OFF) const MIP_BIAS_CAMERA: f32 = 0.0;
+@if(!HALO_MIP_BIAS_OFF) const MIP_BIAS_CAMERA: f32 = 1.0;
+fn mip_bias() -> f32 {
+    return view.mip_bias * MIP_BIAS_CAMERA + MIP_BIAS_OFFSET;
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-    let sample = textureSample(map, map_sampler, in.uv);
+    let sample = textureSampleBias(map, map_sampler, in.uv, mip_bias());
     if decal.mode.z > 0.5 && sample.a < 0.5 {
         discard;
     }

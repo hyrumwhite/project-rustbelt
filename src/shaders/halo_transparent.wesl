@@ -232,6 +232,18 @@ fn final_input(registers: ptr<function, array<vec4<f32>, 16>>, input: u32, alpha
     return select(value, 1.0 - value, (input & 0x20u) != 0u);
 }
 
+// the camera's mip bias for the maps (an upscaler's below DLAA, as
+// bevy_pbr's own maps take it: crate::material::mip_bias): none with
+// HALO_MIP_BIAS_OFF (HALO_RT_MIP_BIAS=0, the old), HALO_MIP_BIAS_CENTI
+// hundredths of a level added (HALO_RT_MIP_BIAS=<n>)
+@if(HALO_MIP_BIAS_CENTI) const MIP_BIAS_OFFSET: f32 = f32(constants::HALO_MIP_BIAS_CENTI) / 100.0;
+@if(!HALO_MIP_BIAS_CENTI) const MIP_BIAS_OFFSET: f32 = 0.0;
+@if(HALO_MIP_BIAS_OFF) const MIP_BIAS_CAMERA: f32 = 0.0;
+@if(!HALO_MIP_BIAS_OFF) const MIP_BIAS_CAMERA: f32 = 1.0;
+fn mip_bias() -> f32 {
+    return view.mip_bias * MIP_BIAS_CAMERA + MIP_BIAS_OFFSET;
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var registers: array<vec4<f32>, 16>;
@@ -239,16 +251,18 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         registers[i] = vec4<f32>(0.0);
     }
     let present = combiners[slot.index.x].modes.y;
+    // (the 2D maps' mip bias: see mip_bias)
+    let bias = mip_bias();
     if (present & 1u) != 0u {
         if combiners[slot.index.x].fade.z > 0.5 {
             registers[8] = to_gamma(textureSample(cube0, cube0_sampler, first_map_direction(in)));
         } else {
-            registers[8] = to_gamma(textureSample(map0, map0_sampler, uv_for(0u, first_map_uv(in))));
+            registers[8] = to_gamma(textureSampleBias(map0, map0_sampler, uv_for(0u, first_map_uv(in)), bias));
         }
     }
-    if (present & 2u) != 0u { registers[9] = to_gamma(textureSample(map1, map1_sampler, uv_for(1u, in.uv))); }
-    if (present & 4u) != 0u { registers[10] = to_gamma(textureSample(map2, map2_sampler, uv_for(2u, in.uv))); }
-    if (present & 8u) != 0u { registers[11] = to_gamma(textureSample(map3, map3_sampler, uv_for(3u, in.uv))); }
+    if (present & 2u) != 0u { registers[9] = to_gamma(textureSampleBias(map1, map1_sampler, uv_for(1u, in.uv), bias)); }
+    if (present & 4u) != 0u { registers[10] = to_gamma(textureSampleBias(map2, map2_sampler, uv_for(2u, in.uv), bias)); }
+    if (present & 8u) != 0u { registers[11] = to_gamma(textureSampleBias(map3, map3_sampler, uv_for(3u, in.uv), bias)); }
     // vertex colours: no fade and no lighting tint
     registers[4] = vec4<f32>(1.0);
     registers[5] = vec4<f32>(1.0);

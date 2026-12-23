@@ -76,6 +76,9 @@ To find anything still left to the game's picture, run with `HALO_RT_OVERLAY_DEB
   - each of the Warthog's four lamps casting its own light (since 13 December; `HALO_RT_HOG_LAMPS=0` the old single spot); known: the upper pair lights the bonnet white
   - the escape pod leaving the Autumn at the end of a10 moving every frame (since 15 December; `HALO_DELTA_TIME_ANIMATED_ROOT=0` the old); look for: another scripted vehicle (a Pelican, a dropship) drawn in the wrong place or jumping in a cutscene
   - the picture settling sooner after a cutscene's cut, a level load or a BSP switch (since 15 December; `HALO_RT_CUT_KEEPS_CACHE=0` and `SOLARIK_COLD_CELLS=0` the old); look for: the last shot's light lingering after a cut to a distant place, a frame-rate dip for half a second after a cut
+  - b30's cliffs and b40's and c40's canyon walls with the user's normal maps (since 22 December; `HALO_RT_BUMP_OVERRIDE=0` the old); look for: blotches where the sun grazes them, c40's canyons at night
+  - the energy sword's light at a fifth (since 23 December; `HALO_RT_LIGHT_DIM="energy sword dynamic=1"` the old); look for: fireflies still on the weapon in hand, a sword that lights too little
+  - steady edges against the sky (since 23 December; `HALO_RT_SKY_OVERLAY_INSET=0` the old); look for: a soft or missing star right beside an edge, a rim along a silhouette in motion
   - a glow that trails a moving light or hangs after a light goes out (it should not: the history is clamped to each frame's light)
   - a soft mottle while firing in thick fog (known: a muzzle flash is one frame's light)
   - glows that look too strong right in front of glowing surfaces

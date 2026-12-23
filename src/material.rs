@@ -297,6 +297,93 @@ impl MaterialExtension for HaloEnvironment {
     fn deferred_fragment_shader() -> ShaderRef {
         SHADER.into()
     }
+
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        push_mip_bias_defs(descriptor);
+        Ok(())
+    }
+}
+
+/// How the project's camera shaders bias their maps' mip level (see
+/// [`mip_bias`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MipBias {
+    /// The camera's own (`view.mip_bias`: an upscaler's, as Bevy's PBR maps
+    /// take it).
+    Camera,
+    /// None (the old).
+    Off,
+    /// The camera's plus this many levels.
+    Offset(f32),
+}
+
+/// The mip bias of the maps the project's camera shaders read for a surface
+/// (`halo_environment.wesl`'s base, detail, bump and self-illumination
+/// maps, `halo_transparent.wesl`'s 2D maps, `halo_decal.wesl`'s map; not
+/// the lightmap, the cube maps, the plasma's noise volumes, nor
+/// `sky_water.wesl`'s ripples, whose fade follows its own mip level from
+/// the pixel's derivatives). DLSS below DLAA renders at a fraction of
+/// the window and puts a negative `MipBias` on the camera (DLSS's suggested
+/// bias, log2 of the render's width over the window's) so the textures are
+/// read at the window's detail; Bevy's own PBR maps take it
+/// (`view.mip_bias`), but these shaders sampled without it, a mip too
+/// coarse at Performance (a30's cliffs, crisp at DLAA, smeared at
+/// Performance at 2560x1440, December 2026). Now they take the camera's.
+/// `HALO_RT_MIP_BIAS=0` the old (no bias); `HALO_RT_MIP_BIAS=<n>` adds n
+/// levels to the camera's (-0.5 sharper, 0.5 softer; hundredths); an
+/// unparsable value warns and is the camera's. Read once, as shader defs
+/// (one pipeline for every material: [`push_mip_bias_defs`]).
+pub fn mip_bias() -> MipBias {
+    static BIAS: std::sync::LazyLock<MipBias> = std::sync::LazyLock::new(|| {
+        let text = std::env::var("HALO_RT_MIP_BIAS").ok();
+        let bias = parse_mip_bias(text.as_deref());
+        if let Some(text) = text.filter(|t| bias == MipBias::Camera && !t.trim().is_empty()) {
+            warn!("HALO_RT_MIP_BIAS={text}: expected 0 or a number of mip levels; the camera's bias");
+        }
+        if bias != MipBias::Camera {
+            info!("mip bias in the camera's Halo shaders: {bias:?}");
+        }
+        bias
+    });
+    *BIAS
+}
+
+/// [`mip_bias`]'s variable: unset (or unparsable) the camera's, `0` none, a
+/// number of levels (clamped to -4 to 4, to hundredths) added to it.
+fn parse_mip_bias(text: Option<&str>) -> MipBias {
+    match text.and_then(|t| t.trim().parse::<f32>().ok()).filter(|n| n.is_finite()) {
+        None => MipBias::Camera,
+        Some(n) if n == 0.0 => MipBias::Off,
+        Some(n) => {
+            let n = (n.clamp(-4.0, 4.0) * 100.0).round() / 100.0;
+            if n == 0.0 { MipBias::Camera } else { MipBias::Offset(n) }
+        }
+    }
+}
+
+/// [`mip_bias`] as shader defs: `HALO_MIP_BIAS_OFF`, or
+/// `HALO_MIP_BIAS_CENTI` (the offset in hundredths of a level); none for the
+/// camera's own.
+fn mip_bias_defs(bias: MipBias) -> Vec<bevy::shader::ShaderDefVal> {
+    use bevy::shader::ShaderDefVal;
+    match bias {
+        MipBias::Camera => Vec::new(),
+        MipBias::Off => vec![ShaderDefVal::Bool("HALO_MIP_BIAS_OFF".into(), true)],
+        MipBias::Offset(n) => vec![ShaderDefVal::Int("HALO_MIP_BIAS_CENTI".into(), (n * 100.0).round() as i32)],
+    }
+}
+
+/// Adds [`mip_bias`]'s shader defs to a pipeline's fragment shader (the
+/// same for every material of a kind, so no pipeline of its own).
+pub fn push_mip_bias_defs(descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor) {
+    if let Some(fragment) = descriptor.fragment.as_mut() {
+        fragment.shader_defs.extend(mip_bias_defs(mip_bias()));
+    }
 }
 
 /// `HaloCombiner` in `halo_transparent.wesl`: a slot of the
@@ -715,6 +802,7 @@ impl Material for HaloTransparentMaterial {
         key: bevy::pbr::MaterialPipelineKey<Self>,
     ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
         use bevy::render::render_resource::{BlendComponent, BlendFactor, BlendOperation, BlendState, Face};
+        push_mip_bias_defs(descriptor);
         descriptor.primitive.cull_mode = if key.bind_group_data.one_sided { Some(Face::Back) } else { None };
         if key.bind_group_data.decal
             && let Some(depth_stencil) = descriptor.depth_stencil.as_mut()
@@ -1004,6 +1092,65 @@ impl Material for GlassSkyMask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mip_bias_parses_its_variable() {
+        assert_eq!(parse_mip_bias(None), MipBias::Camera);
+        assert_eq!(parse_mip_bias(Some("0")), MipBias::Off);
+        assert_eq!(parse_mip_bias(Some(" 0.0 ")), MipBias::Off);
+        assert_eq!(parse_mip_bias(Some("-0.5")), MipBias::Offset(-0.5));
+        assert_eq!(parse_mip_bias(Some("9")), MipBias::Offset(4.0));
+        assert_eq!(parse_mip_bias(Some("0.001")), MipBias::Camera);
+        assert_eq!(parse_mip_bias(Some("sharp")), MipBias::Camera);
+        assert!(mip_bias_defs(MipBias::Camera).is_empty());
+        assert_eq!(mip_bias_defs(MipBias::Offset(-0.5)), vec![bevy::shader::ShaderDefVal::Int("HALO_MIP_BIAS_CENTI".into(), -50)]);
+    }
+
+    /// `halo_transparent.wesl` and `halo_decal.wesl` composed with each of
+    /// [`mip_bias`]'s def sets and validated by naga, as the pipeline cache
+    /// would: Bevy's view from Solarik's fork of bevy_render; bevy_pbr's
+    /// vertex output and view binding stood in for by stubs of the fields
+    /// they read (`halo_environment.wesl` takes the same helper, but imports
+    /// too much of bevy_pbr to compose here).
+    #[test]
+    fn mip_bias_shaders_validate() {
+        use bevy::shader::{ShaderCache, ShaderCacheSource, ShaderDefVal};
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let forward_io = "struct VertexOutput {\n    @builtin(position) position: vec4<f32>,\n    @location(0) world_position: vec4<f32>,\n    @location(1) world_normal: vec3<f32>,\n    @location(2) uv: vec2<f32>,\n    @location(3) color: vec4<f32>,\n}\n";
+        let bindings = "import bevy_render::view::View;\n@group(0) @binding(0) var<uniform> view: View;\n";
+        let mut cache: ShaderCache<String, ()> = ShaderCache::new((), |_, source, _| match source {
+            ShaderCacheSource::Wgsl(source) => Ok(source),
+            _ => panic!("WESL must produce WGSL"),
+        });
+        let mut assets = Assets::<Shader>::default();
+        let mut add = |source: String, path: &'static str| {
+            let shader = Shader::from_wesl(source, path);
+            let id = assets.add(shader.clone()).id();
+            cache.set_shader(id, shader);
+            id
+        };
+        add(std::fs::read_to_string(manifest.join("bevy_solarik/vendor/bevy_render/src/view.wesl")).unwrap(), "embedded://bevy_render/view.wesl");
+        add(forward_io.to_string(), "embedded://bevy_pbr/render/forward_io.wesl");
+        add(bindings.to_string(), "embedded://bevy_pbr/render/mesh_view_bindings.wesl");
+        let shaders = [
+            add(std::fs::read_to_string(manifest.join("src/shaders/halo_transparent.wesl")).unwrap(), "embedded://halo_rt/shaders/halo_transparent.wesl"),
+            add(std::fs::read_to_string(manifest.join("src/shaders/halo_decal.wesl")).unwrap(), "embedded://halo_rt/shaders/halo_decal.wesl"),
+        ];
+        for id in shaders {
+            for bias in [MipBias::Camera, MipBias::Off, MipBias::Offset(-0.5)] {
+                let mut defs = mip_bias_defs(bias);
+                defs.push(ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3));
+                defs.push(ShaderDefVal::Bool("VERTEX_COLORS".into(), true));
+                let source = cache.get(0, id, &defs).unwrap_or_else(|e| panic!("{defs:?}: {e}"));
+                let module = wgpu::naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{defs:?}: {}", e.emit_to_string(&source)));
+                wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{defs:?}: {}", e.emit_to_string(&source)));
+                assert!(source.contains("textureSampleBias"), "{defs:?}");
+                assert!(source.contains("mip_bias"), "{defs:?}");
+            }
+        }
+    }
 
     #[test]
     fn depth_bias_clamp_text() {

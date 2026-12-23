@@ -134,6 +134,18 @@ struct HaloEnvironment {
 @group(constants::MATERIAL_BIND_GROUP) @binding(116) var lightmap_page: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(117) var lightmap_sampler: sampler;
 
+// the camera's mip bias for the maps below (an upscaler's below DLAA, as
+// bevy_pbr's own maps take it: crate::material::mip_bias): none with
+// HALO_MIP_BIAS_OFF (HALO_RT_MIP_BIAS=0, the old), HALO_MIP_BIAS_CENTI
+// hundredths of a level added (HALO_RT_MIP_BIAS=<n>)
+@if(HALO_MIP_BIAS_CENTI) const MIP_BIAS_OFFSET: f32 = f32(constants::HALO_MIP_BIAS_CENTI) / 100.0;
+@if(!HALO_MIP_BIAS_CENTI) const MIP_BIAS_OFFSET: f32 = 0.0;
+@if(HALO_MIP_BIAS_OFF) const MIP_BIAS_CAMERA: f32 = 0.0;
+@if(!HALO_MIP_BIAS_OFF) const MIP_BIAS_CAMERA: f32 = 1.0;
+fn mip_bias() -> f32 {
+    return view.mip_bias * MIP_BIAS_CAMERA + MIP_BIAS_OFFSET;
+}
+
 // periodic_functions.c's periodic_function_evaluate: the function's table at
 // time * 25.6, between its samples (the slides wrapping round)
 fn periodic(function: u32, time: f32) -> f32 {
@@ -211,6 +223,8 @@ fn fragment(
     var pbr_input = pbr_input_from_standard_material(in, is_front);
 
     let time = globals.time;
+    // (the maps' mip bias: see mip_bias)
+    let bias = mip_bias();
     var uv = in.uv;
     if (halo.modes.w & 8u) != 0u {
         uv += vec2<f32>(
@@ -219,7 +233,7 @@ fn fragment(
         );
     }
     if (halo.modes.w & 4u) != 0u {
-        let map = textureSample(self_illumination_map, self_illumination_sampler, uv);
+        let map = textureSampleBias(self_illumination_map, self_illumination_sampler, uv, bias);
         let periods = halo.illumination_periods;
         let phases = halo.illumination_phases;
         let primary_value = periodic(halo.illumination_functions.x, (time + phases.x) / periods.x);
@@ -245,10 +259,10 @@ fn fragment(
         }
         pbr_input.material.emissive = vec4<f32>(pbr_input.material.emissive.rgb * min(ratio, vec3<f32>(16.0)), pbr_input.material.emissive.a);
     }
-    let base = textureSample(base_map, base_sampler, uv);
-    let primary = textureSample(primary_detail_map, primary_detail_sampler, uv * halo.detail_scales.xy);
-    let secondary = textureSample(secondary_detail_map, secondary_detail_sampler, uv * halo.detail_scales.zw);
-    let micro = textureSample(micro_detail_map, micro_detail_sampler, uv * halo.micro_scale.xy);
+    let base = textureSampleBias(base_map, base_sampler, uv, bias);
+    let primary = textureSampleBias(primary_detail_map, primary_detail_sampler, uv * halo.detail_scales.xy, bias);
+    let secondary = textureSampleBias(secondary_detail_map, secondary_detail_sampler, uv * halo.detail_scales.zw, bias);
+    let micro = textureSampleBias(micro_detail_map, micro_detail_sampler, uv * halo.micro_scale.xy, bias);
 
     var colour: vec3<f32>;
     if (halo.modes.w & 16u) != 0u {
@@ -274,7 +288,7 @@ fn fragment(
     }
     pbr_input.material.base_color = vec4<f32>(to_linear(colour), pbr_input.material.base_color.a);
 
-    let bump = textureSample(bump_map, bump_sampler, uv * halo.micro_scale.zw);
+    let bump = textureSampleBias(bump_map, bump_sampler, uv * halo.micro_scale.zw, bias);
     if (halo.modes.w & 2u) != 0u {
         pbr_input.material.base_color.a = bump.a;
     }

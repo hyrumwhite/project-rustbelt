@@ -4,6 +4,7 @@
 //! again at the next start. While the panel is open the mouse is the
 //! viewer's, not the game's.
 
+use crate::dynamic_exposure::{apply_dynamic_exposure, dynamic_exposure_override, DynamicExposure, DynamicExposureChoice, ExposureLevel};
 use crate::fog::LitFog;
 use crate::LightingSettings;
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -22,9 +23,10 @@ impl Plugin for OptionsPlugin {
         app.init_resource::<OptionsPanel>()
             .init_resource::<PressedButtons>()
             .init_resource::<ToneMapperChoice>()
+            .init_resource::<DynamicExposureChoice>()
             .add_systems(Startup, spawn_panel)
             .add_systems(Update, (toggle_panel, test_options, press_buttons, log_test_options, label_rows, apply_saved, show_stats).chain())
-            .add_systems(Update, apply_tone_mapper.after(press_buttons))
+            .add_systems(Update, (apply_tone_mapper, apply_dynamic_exposure).after(press_buttons))
             .add_systems(Last, save_settings);
         #[cfg(feature = "nrc")]
         app.add_systems(Update, sync_nrc.after(press_buttons));
@@ -528,6 +530,9 @@ pub struct SavedSettings {
     /// The tone mapper ([`ToneMapperChoice`]; `tone_mapper` in the file, by
     /// [`ToneMapper::name`]).
     pub tone_mapper: ToneMapper,
+    /// Dynamic exposure ([`DynamicExposureChoice`]; `dynamic_exposure` in the
+    /// file, by [`ExposureLevel::name`]).
+    pub dynamic_exposure: ExposureLevel,
 }
 
 /// Lit fog's strength before any is chosen.
@@ -571,6 +576,7 @@ impl SavedSettings {
             lit_fog_strength: LIT_FOG_STRENGTH,
             nrc: false,
             tone_mapper: ToneMapper::default(),
+            dynamic_exposure: ExposureLevel::default(),
         }
     }
 
@@ -601,6 +607,7 @@ impl SavedSettings {
                 "lit_fog_strength" => settings.lit_fog_strength = number.filter(|s| *s > 0.0).unwrap_or(settings.lit_fog_strength),
                 "nrc" => settings.nrc = flag,
                 "tone_mapper" => settings.tone_mapper = ToneMapper::by_name(value).unwrap_or(settings.tone_mapper),
+                "dynamic_exposure" => settings.dynamic_exposure = ExposureLevel::by_name(value).unwrap_or(settings.dynamic_exposure),
                 _ => {}
             }
         }
@@ -611,7 +618,7 @@ impl SavedSettings {
     fn text(&self) -> String {
         let l = &self.lighting;
         format!(
-            "# halo_rt's options (F10 in the viewer)\nemissive = {}\nsun = {}\nsky = {}\nexposure = {}\nrestir = {}\ndlss_rr = {}\ndlss_quality = {}\nstats = {}\nlit_fog = {}\nlit_fog_strength = {}\nnrc = {}\ntone_mapper = {}\n",
+            "# halo_rt's options (F10 in the viewer)\nemissive = {}\nsun = {}\nsky = {}\nexposure = {}\nrestir = {}\ndlss_rr = {}\ndlss_quality = {}\nstats = {}\nlit_fog = {}\nlit_fog_strength = {}\nnrc = {}\ntone_mapper = {}\ndynamic_exposure = {}\n",
             l.emissive_scale,
             l.sun_scale,
             l.sky_scale,
@@ -623,7 +630,8 @@ impl SavedSettings {
             self.lit_fog,
             self.lit_fog_strength,
             self.nrc,
-            self.tone_mapper.name()
+            self.tone_mapper.name(),
+            self.dynamic_exposure.name()
         )
     }
 
@@ -661,6 +669,7 @@ enum Row {
     Emissive,
     Exposure,
     ToneMapper,
+    DynamicExposure,
     LitFog,
     LitFogStrength,
     Nrc,
@@ -692,6 +701,7 @@ fn spawn_panel(mut commands: Commands) {
         Row::Emissive,
         Row::Exposure,
         Row::ToneMapper,
+        Row::DynamicExposure,
         Row::LitFog,
         Row::LitFogStrength,
         Row::Nrc,
@@ -806,13 +816,14 @@ fn flip_panel(panel: &mut OptionsPanel, root: &mut Node, cursor: &mut bevy::wind
 struct PressedButtons(Vec<OptionButton>, Vec<&'static str>);
 
 /// The buttons `HALO_RT_TEST_OPTIONS` names, by name.
-const TEST_BUTTONS: [(&str, OptionButton); 6] = [
+const TEST_BUTTONS: [(&str, OptionButton); 7] = [
     ("lit_fog", OptionButton(Row::LitFog, 0)),
     ("lit_fog_strength+", OptionButton(Row::LitFogStrength, 1)),
     ("lit_fog_strength-", OptionButton(Row::LitFogStrength, -1)),
     ("nrc", OptionButton(Row::Nrc, 0)),
     ("stats", OptionButton(Row::Stats, 0)),
     ("tone_mapper", OptionButton(Row::ToneMapper, 0)),
+    ("dynamic_exposure", OptionButton(Row::DynamicExposure, 0)),
 ];
 
 /// What a `HALO_RT_TEST_OPTIONS` entry presses: a button, or F10.
@@ -837,7 +848,7 @@ fn parse_test_press(entry: &str) -> Result<(u32, &'static str, TestPress), Strin
 /// `HALO_RT_TEST_OPTIONS="<frame>:<name>[;<frame>:<name>...]"`: the panel's
 /// buttons pressed by script at frames of Bevy's `FrameCount` (names
 /// `lit_fog`, `lit_fog_strength+`, `lit_fog_strength-`, `nrc`, `stats`,
-/// `tone_mapper`), and
+/// `tone_mapper`, `dynamic_exposure`), and
 /// `panel` the panel opened or closed as F10 does; an entry that doesn't
 /// parse is left out with a warning. Read once.
 fn test_presses() -> &'static [(u32, &'static str, TestPress)] {
@@ -886,6 +897,7 @@ fn log_test_options(
     lit_fog: Option<Res<LitFog>>,
     nrc: Res<NrcToggle>,
     tone_mapper: Res<ToneMapperChoice>,
+    dynamic_exposure: Res<DynamicExposureChoice>,
 ) {
     if pressed.1.is_empty() {
         return;
@@ -895,12 +907,13 @@ fn log_test_options(
         format!("lit fog {}, strength {}", if lit.on { "on" } else { "off" }, strength_text(lit.strength))
     });
     info!(
-        "test options at frame {}: pressed {names}: panel {}, {lit}, NRC {}, stats text {}, tone mapper {}",
+        "test options at frame {}: pressed {names}: panel {}, {lit}, NRC {}, stats text {}, tone mapper {}, dynamic exposure {}",
         frames.0,
         if panel.open { "open" } else { "closed" },
         if nrc.on { "on" } else { "off" },
         if panel.show_stats { "on" } else { "off" },
-        tone_mapper.0.name()
+        tone_mapper.0.name(),
+        dynamic_exposure.0.name()
     );
 }
 
@@ -911,6 +924,7 @@ fn press_buttons(
     mut lit_fog: Option<ResMut<LitFog>>,
     mut nrc: ResMut<NrcToggle>,
     mut tone_mapper: ResMut<ToneMapperChoice>,
+    mut dynamic_exposure: ResMut<DynamicExposureChoice>,
     #[cfg(feature = "nrc")] nrc_availability: Option<Res<bevy_solarik::SolarikNrcAvailability>>,
     #[cfg(feature = "dlss")] camera: Query<(Entity, Option<&mut Dlss<DlssRayReconstructionFeature>>), With<SolarikLighting>>,
     #[cfg(feature = "dlss")] dlss_supported: Option<Res<DlssRayReconstructionSupported>>,
@@ -933,6 +947,8 @@ fn press_buttons(
             // (applied by apply_tone_mapper, unless HALO_RT_TONEMAP holds
             // the run's)
             Row::ToneMapper => tone_mapper.0 = tone_mapper.0.next(),
+            // (applied by apply_dynamic_exposure, unless the run has its own)
+            Row::DynamicExposure => dynamic_exposure.0 = dynamic_exposure.0.next(),
             Row::Stats => {
                 panel.show_stats = !panel.show_stats;
                 panel.stats_pressed = true;
@@ -1004,6 +1020,7 @@ fn label_rows(
     lit_fog: Option<Res<LitFog>>,
     nrc: Res<NrcToggle>,
     tone_mapper: Res<ToneMapperChoice>,
+    (dynamic_exposure, exposed): (Res<DynamicExposureChoice>, Query<&DynamicExposure>),
     first_reveal: Option<Res<crate::reveal::FirstReveal>>,
     #[cfg(feature = "nrc")] nrc_availability: Option<Res<bevy_solarik::SolarikNrcAvailability>>,
     #[cfg(feature = "dlss")] dlss: Query<Option<&Dlss<DlssRayReconstructionFeature>>, With<SolarikLighting>>,
@@ -1047,6 +1064,11 @@ fn label_rows(
                     if tonemap_override_punchy() { "punchy " } else { "" }
                 ),
             },
+            Row::DynamicExposure => {
+                let now = exposed.iter().find_map(DynamicExposure::reading).map(|r| format!(" ({:+.1} stops now)", r.stops)).unwrap_or_default();
+                let held = if dynamic_exposure_override().is_some() { " (this run's own in force)" } else { "" };
+                format!("Dynamic exposure: {}{held}{now}", dynamic_exposure.0.name())
+            }
             Row::LitFog => match lit_fog.as_deref() {
                 Some(lit) => format!("Lit fog: {}", on_off(lit.on)),
                 None => "Lit fog: - (needs the game's fog)".to_string(),
@@ -1153,6 +1175,7 @@ fn save_settings(
     lit_fog: Option<Res<LitFog>>,
     nrc: Res<NrcToggle>,
     tone_mapper: Res<ToneMapperChoice>,
+    dynamic_exposure: Res<DynamicExposureChoice>,
     #[cfg(feature = "dlss")] dlss: Query<Option<&Dlss<DlssRayReconstructionFeature>>, With<SolarikLighting>>,
     #[cfg(feature = "dlss")] dlss_supported: Option<Res<DlssRayReconstructionSupported>>,
 ) {
@@ -1206,6 +1229,8 @@ fn save_settings(
         // run's: the resource starts from the file, so it changes only when
         // the row is turned)
         tone_mapper: tone_mapper.0,
+        // (the same: saved, whatever the run's own)
+        dynamic_exposure: dynamic_exposure.0,
     };
     if *last == current {
         return;
@@ -1236,6 +1261,21 @@ mod tests {
             let settings = SavedSettings::parse(&format!("lit_fog = true\nlit_fog_strength = {bad}\n"));
             assert!(settings.lit_fog);
             assert_eq!(settings.lit_fog_strength, LIT_FOG_STRENGTH, "{bad}");
+        }
+    }
+
+    /// A file from before dynamic exposure loads it off, as does a name it
+    /// doesn't know; each level reads back the same.
+    #[test]
+    fn settings_text_dynamic_exposure() {
+        let old = "# halo_rt's options (F10 in the viewer)\nexposure = 9.2\nnrc = false\ntone_mapper = AgX punchy\n";
+        let settings = SavedSettings::parse(old);
+        assert_eq!((settings.tone_mapper, settings.dynamic_exposure), (ToneMapper::AgxPunchy, ExposureLevel::Off));
+        assert_eq!(SavedSettings::parse("dynamic_exposure = bright\n").dynamic_exposure, ExposureLevel::Off);
+        for level in ExposureLevel::ALL {
+            let settings = SavedSettings { dynamic_exposure: level, ..SavedSettings::defaults() };
+            assert!(settings.text().contains(&format!("\ndynamic_exposure = {}\n", level.name())));
+            assert!(SavedSettings::parse(&settings.text()) == settings);
         }
     }
 

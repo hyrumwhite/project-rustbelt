@@ -21,6 +21,7 @@ mod cpu_times;
 mod combiners;
 mod decals;
 mod display;
+mod dynamic_exposure;
 mod rt_skinning;
 mod effects;
 mod lens_flares;
@@ -614,10 +615,11 @@ fn main() -> AppExit {
         // black against the real-time picture)
         app.add_systems(Update, (apply_lighting, apply_level_exposure, follow_camera_sky).chain());
     } else {
-        app.add_plugins(options::OptionsPlugin);
+        app.add_plugins((options::OptionsPlugin, dynamic_exposure::DynamicExposurePlugin));
         // (F10's tone mapper from the start, before the camera's first
         // frame; HALO_RT_TONEMAP still wins for a run: options::apply_tone_mapper)
         app.insert_resource(options::ToneMapperChoice(saved.as_ref().map(|s| s.tone_mapper).unwrap_or_default()));
+        app.insert_resource(dynamic_exposure::DynamicExposureChoice(saved.as_ref().map(|s| s.dynamic_exposure).unwrap_or_default()));
         if let Some(saved) = saved {
             app.insert_resource(options::PendingSettings(saved));
         }
@@ -673,11 +675,11 @@ fn reset_history_on_cuts(
     mut detector: Local<Option<camera_cuts::CutDetector>>,
     time: Res<Time<Real>>,
     frames: Res<CaptureFrames>,
-    camera: Single<(&Transform, Option<&mut SolarikLighting>, Option<&mut Pathtracer>), With<Camera3d>>,
+    camera: Single<(&Transform, Option<&mut SolarikLighting>, Option<&mut Pathtracer>, Option<&mut dynamic_exposure::DynamicExposure>), With<Camera3d>>,
     #[cfg(feature = "dlss")] mut dlss: Query<&mut Dlss<DlssRayReconstructionFeature>, With<Camera3d>>,
 ) {
     static CUT_LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("HALO_RT_CUT_LOG").is_some());
-    let (transform, lighting, pathtracer) = camera.into_inner();
+    let (transform, lighting, pathtracer, exposure) = camera.into_inner();
     let detector = detector.get_or_insert_with(|| camera_cuts::CutDetector::new(std::env::var_os("HALO_RT_CUT_DISTANCE_ONLY").is_some()));
     let step = detector.step(transform.translation, *transform.forward(), time.delta_secs());
     static TEST_CUT: std::sync::LazyLock<Option<(u32, u32, Option<u32>)>> = std::sync::LazyLock::new(|| {
@@ -742,6 +744,11 @@ fn reset_history_on_cuts(
     }
     if !cut && !reset.0 {
         return;
+    }
+    // (the next shot at its own exposure at once; not at a change of area
+    // alone, where the view goes on)
+    if cut && let Some(mut exposure) = exposure {
+        exposure.cuts = exposure.cuts.wrapping_add(1);
     }
     static CUT_KEEPS_CACHE: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("HALO_RT_CUT_KEEPS_CACHE").map_or(true, |v| v != "0"));
@@ -1287,6 +1294,8 @@ fn setup_camera(
         CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
         Msaa::Off,
         Exposure { ev100: settings.exposure_ev100 },
+        // (F10's dynamic exposure, off until options says)
+        dynamic_exposure::DynamicExposure::default(),
         // (the sky's layers' phase, before Solarik's lighting: no steps, no
         // copies; LevelBuilder::spawn_sky)
         bevy::pbr::ScreenSpaceTransmission { steps: 0, ..default() },
@@ -1843,7 +1852,7 @@ fn print_camera(keys: Res<ButtonInput<KeyCode>>, camera: Single<&Transform, With
 fn capture(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
-    camera: Single<&Transform, With<Camera3d>>,
+    camera: Single<(&Transform, Option<&dynamic_exposure::DynamicExposure>), With<Camera3d>>,
     link: Option<Res<bridge::BridgeLink>>,
     diagnostics: Option<Res<bevy::diagnostic::DiagnosticsStore>>,
     shown_lights: Option<Res<lights::ShownLights>>,
@@ -1866,11 +1875,12 @@ fn capture(
         warn!("capture: can't make {}: {error}", directory.display());
         return;
     }
+    let (camera, exposure) = camera.into_inner();
     let game = link.as_ref().and_then(|link| link.latest.as_ref());
     let level = game.and_then(|g| g.scenario_name.rsplit('\\').next()).filter(|l| !l.is_empty()).unwrap_or("viewer").to_string();
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let path = directory.join(format!("{level}_{stamp}.png"));
-    let place = format!("{level} at tick {}, {}", game.map_or(0, |g| g.game_tick), camera_argument(&camera));
+    let place = format!("{level} at tick {}, {}", game.map_or(0, |g| g.game_tick), camera_argument(camera));
     info!("capture: {} - {place}", path.display());
     // (and beside it: a packaged run's log goes nowhere)
     let times = [cpu_times::latest(), diagnostics.as_deref().map(gpu_times), diagnostics.as_deref().map(node_cpu_times)]
@@ -1897,6 +1907,7 @@ fn capture(
         .chain(play_trace::note_line())
         // (follow mode's display: crate::display)
         .chain(display.map(|display| display.note_line()))
+        .chain(exposure.and_then(dynamic_exposure::DynamicExposure::note_line))
         .chain(times)
         .chain(game_log)
         .chain(sources)

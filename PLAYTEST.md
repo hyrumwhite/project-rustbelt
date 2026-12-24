@@ -79,6 +79,7 @@ To find anything still left to the game's picture, run with `HALO_RT_OVERLAY_DEB
   - b30's cliffs and b40's and c40's canyon walls with the user's normal maps (since 22 December; `HALO_RT_BUMP_OVERRIDE=0` the old); look for: blotches where the sun grazes them, c40's canyons at night
   - the energy sword's light at a fifth (since 23 December; `HALO_RT_LIGHT_DIM="energy sword dynamic=1"` the old); look for: fireflies still on the weapon in hand, a sword that lights too little
   - steady edges against the sky (since 23 December; `HALO_RT_SKY_OVERLAY_INSET=0` the old); look for: a soft or missing star right beside an edge, a rim along a silhouette in motion
+  - dynamic exposure in F10 (since 23 December, off by default; the row shows the stops in force, F9's note the meter's reading; `HALO_RT_DYNAMIC_EXPOSURE=0` off for a run); look for: rooms still too dark or snow still washed out at medium, brightness that visibly pumps when turning past a window or in a firefight, a jump at a cutscene's cut, night levels (c10, c40, a50's canyon) lifted too much, more noise in lifted dark rooms, a cost over about 0.2 ms at 2560x1440 (`dynamic_exposure` in the GPU times)
   - a glow that trails a moving light or hangs after a light goes out (it should not: the history is clamped to each frame's light)
   - a soft mottle while firing in thick fog (known: a muzzle flash is one frame's light)
   - glows that look too strong right in front of glowing surfaces

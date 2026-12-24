@@ -77,7 +77,7 @@ fi
 cd "$REPO" || exit 1
 if [ -n "${VIEWER:-}" ]; then
     # (the viewer passes --simulation on as HALO_RUST_SIMULATION, and the DLL by HALO_SIM_DLL)
-    export HALO_SIM_DLL="$(winpath "$dll")" HALO_RT_STATS=0 HALO_RT_DISPLAY=fixed
+    export HALO_SIM_DLL="$(winpath "$dll")" HALO_RT_STATS=0 HALO_RT_DYNAMIC_EXPOSURE=${HALO_RT_DYNAMIC_EXPOSURE:-0} HALO_RT_DISPLAY=fixed
     env | grep -E '^(HALO_|SOLARIK_|APPDATA)' | sort > "$out/env.txt"
     timeout ${TIMEOUT:-600} ./target/release/halo_rt.exe "$map" --opence 'opence\build\windows\halo.exe' \
         --simulation "${simulation:-none}" ${SHOTS:+--screenshot "$(winpath "$out")\x.png" $SHOTS} > "$out/log.txt" 2>&1
